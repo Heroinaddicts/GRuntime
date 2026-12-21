@@ -1,0 +1,430 @@
+GRuntime 第一阶段公共协议
+
+范围
+已实现独立 Runtime 工厂、场景和节点树、组件工厂、生命周期、变换和节点事件。
+Transform、RectTransform、Image、Canvas、Text、Button、Mesh、MeshRenderer、Camera 为实际内部组件。
+Canvas 是普通 GameObject 挂载 ICanvasComponent，没有独立 Canvas 对象类型。
+已实现独立 3D Renderer；宿主只传入原生窗口描述与预处理资源提供者，Runtime 内部管理 GRHI；不依赖 Qt、Foundation 或 Editor。
+旧无参数 Render 保留为空入口。实际视口使用显式 RenderView。
+Tests 的 Object/Image/ExportFixture 只是测试替身，不属于发布的 Runtime 实现。
+
+组件创建
+调用方只调用 IGameObject::AddComponent<IImageComponent>() 等接口，不创建实现对象。
+模板把 typeid(接口) 交给 Runtime，内部工厂创建 ImageComponent 等实现并返回接口。
+工厂注册和对象组件容器都按接口类型匹配，使用 type_info 值相等，不依赖 RTTI 地址。
+同接口第一版只允许一个组件，重复添加返回已有对象。未知类型返回 nullptr。
+登记与归属完成后调用 OnCreate；构造/初始化失败回滚且清理；销毁前 OnRelease 一次。
+工厂、登记、回滚和 Update 调度已实现；内置组件按接口匹配，外部不能注册任意实现。
+序列化使用 GetTypeName 的稳定类型标识，不保存 type_info/hash_code。
+
+地形植被
+每个地形块按刷源在普通节点上挂载 ITerrainVegetationComponent。TerrainVegetationData 保存源资源引用、静态网格部件、材质槽和植株列表。组内 ID 属于植株，场景 FileID 属于节点和组件。
+部件世界矩阵按「组节点世界矩阵 × 植株局部矩阵 × 部件局部矩阵」计算。矩阵按列存储。内置 Preview/Lit 材质支持实例颜色绘制与方向光、聚光灯阴影，部件保留投影模式与接收阴影选项。自定义 Shader 需要声明并实现兼容的实例顶点输入，目前不支持。
+SetData 在主线程校验并整体替换组数据，GetData 返回的借用值在下一次成功替换或移除组件时失效。场景与 Prefab 使用同一种组件文档；各组 ID 独立，空材质槽使用默认材质。
+RenderStatistics.VisibleVegetationInstances 统计主相机可见的独立植株；InstancedInstances 统计实例化绘制的网格节。同一株的多个部件、材质槽只计作一株。
+TerrainVegetationPart.MinDistance 和 MaxDistance 使用米。按植株原点至当前相机的世界距离，选择 [MinDistance, MaxDistance) 内的部件。两个数须有限且非负，MaxDistance 为 0 表示无上限，非零时必须大于 MinDistance。两者均为 0 的部件始终参与绘制。
+原型中任一部件指定距离范围时，全组按显式范围选部件，不生成或选用自动简化网格。相邻范围在边界处仅显示后一档。颜色、方向光投影、聚光灯投影及拾取按同一距离范围过滤。
+未指定距离范围时，含至少 2,048 个三角形的普通静态植被部件可从已解码网格按材质槽生成两档简化几何。源网格修订时，渲染资源缓存一并淘汰派生几何。
+自动选档按整株包围盒中心至当前相机的距离计算。小于 60 米使用源网格，60 米至 80 米使用中档，80 米起使用远档。颜色和阴影使用所选档。普通自动简化部件仍按源三角形拾取，带 AlphaClip 或 Billboard 的部件使用已显示档位的三角形及 UV。
+可通过 dynamic_cast<IVegetationLODView*> 查询视口的可选扩展。SetVegetationLODEnabled(false) 可用于原精度对照。GetVegetationLODStatistics().VisibleInstances 按原、中、远三档返回具有可简化部件的可见株数。
+Tests/VegetationBenchmark.md 说明如何用自包含夹具运行万株 GPU 基准，验证大坐标平移、剔除与自动 LOD。
+接口与模块使用同一套头文件、兼容编译器/标准库和 RTTI 配置。
+
+项目脚本与模块创建
+GameLogic 工厂通过接收 IGRuntime* 的构造函数创建 Script 和 Module 实例。
+生成模板将构造函数设为私有，并授权对应类型的 Internal::GameplayFactory<T>。
+实例借用当前执行会话的 Runtime。脚本工厂在调用构造函数前绑定所属 GameObject。
+构造函数只绑定实例状态。脚本依赖同批装配结果的逻辑放在 OnInitialized，
+模块查找其他模块的逻辑放在 Initialize 或之后的阶段。
+GameLogic 的创建回调显式接收 Runtime 指针。当前 Runtime ABI 为 7，脚本模块 ABI 为 18，宿主和项目动态库须使用匹配的 SDK 重新构建。
+
+脚本执行域与回调
+每个 Runtime 默认使用 ScriptExecutionDomain::Standalone。宿主在所属线程、执行已停止且 Runtime 空闲时调用 SetScriptExecutionDomain(domain, error)，用 GetScriptExecutionDomain() 查询。非法值、构造或执行期间的设置返回 false 并保留原值。EndExecution 后保留当前选择。
+脚本和模块可公开声明或继承 static constexpr ScriptTarget GameSproutScriptTarget = ScriptTarget::Server 或 ScriptTarget::Client。自动绑定填充 ScriptTypeInfo.Target 和 GameModuleRegistration.Target，手工注册可直接设置这两个值。未声明时为 Any，在所有域运行。
+Standalone 允许全部目标。Server 允许 Any 和 Server，Client 允许 Any 和 Client。Runtime 在调用项目构造函数前检查目标。场景、Prefab 和按类型 ID 添加的脚本保留组件数据和启用状态。被排除的脚本不启动，切换执行域后重新启动时再判断。AddComponent<T>() 遇到被排除的类型直接返回 nullptr，不添加组件。
+IScriptComponent::GetLiveScript() 仅借用已存在的 const IScript*，不会触发构造或初始化。未启动、禁用、请求停止、失败或移除后返回 nullptr。读到实例不代表已完成 OnInitialized，不跨回调或结构修改保留指针。
+脚本可覆盖 DispatchScriptLifecycle(IGRuntime*, ScriptLifecyclePhase, const std::function<void()>& invoke)，在当前线程同步执行一次 invoke()，不得保存。默认实现直接调用。阶段为 OnCreate、OnInitialized、EarlyUpdate、FixedUpdate、Update、LateUpdate、External 和 OnRelease。External 覆盖 Runtime 分发的脚本所属 UI 点击、物理订阅和 IScriptDispatcher 回调。
+IsInvokingScript(this) 只在当前线程最内层脚本分发期间对所属 Runtime 返回 true，包括钩子和 OnRelease。内层构造、析构和字段桥接期间不会借用外层身份。离开内层后恢复仍在执行的外层，异常退出亦然。nullptr 和分发之外的查询返回 false。
+回调失败时钩子完成本地清理后应重抛。漏调、重复调用和未完成的调用均按失败处理。初始化失败会中止本次启动，帧或订阅回调失败会停止该实例。OnRelease 可能发生在初始化完成前。若释放钩子在调用前失败，Runtime 仍尝试一次 OnRelease，已进入的释放回调不会重试，随后销毁实例。
+
+向现有脚本派发回调
+在所属线程通过 dynamic_cast<IScriptDispatcher*>(&runtime) 查询可选扩展。每次调用前从本世界组件重新取得 GetLiveScript() 借用。裸地址可能被后续实例复用，禁止跨回调或重启缓存指针。传入空回调、失效或异世界目标、执行域不匹配、场景不参与模拟、节点不活跃或脚本尚未进入 OnCreate 时，两种调用均返回 false 并写入 error，不会启动或启用脚本。
+InvokeScript(target, invoke, error) 在目标已初始化且没有未结束的对象构造批次时同步执行 invoke(IScript&)，按 External 阶段维护 IsInvokingScript 和结构修改屏障。回调异常或生命周期钩子未正常完成时停止该实例并返回 false。回调可能移除自身或其他对象，即使返回 true 也需要重新查询目标。
+PostScript(target, invoke, error) 可从 OnCreate 排队。true 表示已接收。每个 Runtime 最多保留 4096 个待执行项，队满时返回 false 并保留先前任务。下一次有正时间增量或固定步的 AdvanceFrame（含 Update）或显式 FixedUpdate 以帧入口时的序号为界，在初始组件批次处理完毕后、常规帧回调或固定步前按入队顺序执行。回调再投递留到下一轮。Update(0)、EndFrame 和 ProcessPendingEvents 不消耗队列。
+交付时重新核验对象、组件、激活代次及同步派发条件。不满足条件即丢弃。异步异常按脚本失败处理，可查询 GetScriptError()。禁用、停止或销毁目标会释放针对该实例的待执行回调。结束执行或成功注销任一脚本类型时清空整条队列，防止卸载模块后继续持有其代码。闭包只捕获可跨帧保留的值，不能依赖发送方、外部借用或目标指针仍然有效。
+
+启动时读取已装配脚本
+需要在脚本开始修改场景前读取作者身份时，在 BeginExecution 前通过 RegisterListener 注册同时公开继承 IRuntimeListener 和 IScriptPreparationListener 的监听器。每次启动成功装配首批脚本和作者字段、恢复引用后，Runtime 在所属线程同步调用一次 OnScriptsPrepared(std::string& error)，随后才进入首个脚本 OnCreate。没有待初始化组件的启动也会通知。普通帧、后续构造批次和重新启用组件不重复通知。
+派发期间 IsExecuting() 为 true。监听器只读查询，需保留的身份复制为值，不修改世界或保留借用指针。可在回调中注销自身或其他监听器，新注册的监听器从下次启动接收此通知。返回 false 时建议写明错误。拒绝或抛异常会停止本次分发并走 BeginExecution 的失败清理，下一次启动会重新装配。监听器由注册方持有，销毁前须 UnregisterListener。
+
+按组件延迟激活
+脚本可公开继承 IScriptActivationGate，实现 bool IsScriptActivationReady(const IGRuntime*) const noexcept。此查询必须只读、可重复调用，不能修改世界。普通脚本不需要此扩展。
+脚本通过执行域检查并完成构造与作者字段装配后，Runtime 在进入 OnCreate 前检查就绪状态。返回 false 时该实例保留在组件中，可经 GetLiveScript() 借用。等待期间不会每帧重复查询，也不会执行 OnCreate、OnInitialized、帧回调或脚本订阅。若始终未进入 OnCreate 就停止，Runtime 清理订阅并析构，不调用业务 OnRelease。
+在 Runtime 所属线程通过 dynamic_cast<IScriptActivation*>(component) 查询 IScriptComponent 的扩展。先以 IsScriptActivationPending() 确认等待，完成数据应用再调用 ResumeScriptActivation(error)。非所属线程、回调内、未等待、重复请求和数据未就绪均返回 false。拒绝不销毁等待实例。
+正常放行按现有装配队列同步提交。可用 BeginConstruction 和 EndConstruction 包住多次放行，按批次统一执行 OnCreate，再执行 OnInitialized。批内返回 true 表示已入队，须同时检查 EndConstruction 的结果。未激活的层级须等待层级生效。回调可能移除对象或组件，提交后重新查询。回调抛错按初始化失败处理。脚本禁用后重新启用会创建新实例，需重新检查就绪状态。
+
+场景身份与动态模板
+场景装配期间发布作者对象和组件 FileID。使用 QuerySceneObjectByFileID 和 QuerySceneComponentByFileID 在指定场景查回对象或组件，脚本返回 IScriptComponent。GetSceneObjectFileID、GetSceneComponentFileID 反查 FileID。脚本 InstanceID 和组件运行时序号各有自己的作用域，不能代替 FileID。监听器只收到注册后产生的事件，订阅后应主动获取一次当前快照。
+动态模板使用新分配的场景 FileID。对活跃场景中的原始实例节点调用 GetPrefabOrigin(object, resource, rootRuntimeId, sourceId)，可在 OnCreate 之前获得原始资源、实例根运行时 ID 和模板内对象 ID。InstantiatePrefabData 只携带字节，成功时资源引用为空。作者对象和后加节点查询失败，输出不变。
+换父不会重写原始来源，原根被销毁后存活的子节点仍携带原根 ID。使用该 ID 前应重新查询对象。来源跟随本次运行时实例，未写入场景或模板。跨会话和跨 Runtime 不能复用运行时 ID。
+
+所有权与节点树
+Runtime 持有场景，场景持有对象，对象持有组件；外部指针只借用，不自行 delete。
+所有节点/组件接口在所属宿主线程调用，不以智能指针或引用计数替代线程规则。
+IObject 继续作为私有继承的内部约束；并不自动赋予其他内部类基类转换权限。
+场景是特殊根，不能挂到普通对象下。AddChild 支持挂载临时对象和同场景内重挂，拒绝循环及带有其他场景 FileID 的子树。
+RemoveChild 与 SetParent(nullptr) 使整棵子树脱离场景，默认在 EndFrame 回收。要将对象移到场景根请调用 scene->AddChild。销毁场景中的对象使用 IScene::DestroyGameObject，包含子树。
+可从 IGRuntime* 经 dynamic_cast<IDetachedObjectRetention*> 查询可选保留接口。先按实例 ID 用 QueryGameObject 重新取得对象，仅在所属线程、回调和遍历之外对无父级的脱离根调用 HoldDetachedObject(object, true, error)。重复设置幂等，失败返回 false 并写入 error。
+保留期间子树没有场景归属，场景 FileID 仍被占用但无法查询。新模板按本场景对象与组件的最大已占用 FileID 继续分配，编号耗尽会拒绝实例化。
+脱离场景时暂停脚本更新，清空注册字段中指向该子树的对象和组件指针，以及子树内脚本的外部引用。在原场景重新挂回会自动解除保留，按作者字段的 FileID 恢复可解析的引用。运行时临时指针不自动恢复。
+已初始化且未被停用的脚本继续运行，脱离期间被禁用后重新启用的脚本要等挂回才重新初始化。挂入临时父对象同样解除保留。
+调用 HoldDetachedObject(object, false, error) 后，无父级的脱离根在下一次可回收的 EndFrame 释放。保留不会延长对象在 Runtime 销毁后的寿命。
+SetSiblingIndex 同步调整当前父节点内的顺序，超界放到末尾，不修改父节点/变换/组件。
+场景根、待销毁节点、Runtime 更新/遍历/事件回调期间拒绝，不排队；同位置返回 true 不发事件。
+顺序实际改变通过 SiblingOrderChanged 通知，ParentID 与 OldParentID 相同。
+回调/遍历中请求的重挂载、移除与销毁在最外层调用结束后统一执行，执行后相关借用指针失效。
+创建对象立即分配可用接口，但其挂载在遍历结束后执行；添加组件立即登记，当前遍历快照不包含新项。
+延迟操作返回 true 表示请求已接受；执行时再次校验，约束失效通过 OperationFailed 事件报告。
+AdvanceFrame(deltaSeconds, fixedStepCount, fixedDeltaSeconds) 是宿主唯一完整帧入口：
+全体 EarlyUpdate → 0～多次（OnBeforeFixedStep → 模块和组件 FixedUpdate → Jolt 模拟/回写/碰撞通知 → OnAfterFixedStep）→ 表现插值 → 全体 Update
+→ 独立 Animator 求值/IK/RootMotion/动画通知 → 全体 LateUpdate → 场景和属性通知。
+EarlyUpdate 是 GameSprout 自定义的帧前置脚本回调；LateUpdate 使用 Unity 同名约定。
+Update(delta) 等价于 AdvanceFrame(delta,0,0)；FixedUpdate(delta) 是独立固定步入口，
+不执行 Early/Update/Late。宿主如需 Early 先于物理，必须调用 AdvanceFrame。
+
+固定步监听与运行时服务
+在所属线程通过 dynamic_cast<IFixedStepRuntime*>(runtime) 取得可选接口。RegisterFixedStepListener 借用监听器，拒绝空指针、重复注册和非所属线程调用。按注册顺序同步调用，回调中 IsExecuting() 为 true，不能重入推进帧。新增或重新注册的监听器从下一步开始，UnregisterFixedStepListener 立即生效，在前事件退订也会取消本步后事件。监听关系跨 BeginExecution/EndExecution 保留，销毁监听器或卸载代码前必须退订。
+两个事件都只在调用期间借用 FixedStepEvent。Step 是当前 Runtime 内从 1 递增的步号，跨执行会话连续，DeltaSeconds 是本步秒数。零步帧、非法参数、构建中、非所属线程或重入请求不派发、不消耗步号。显式 FixedUpdate 和两种 AdvanceFrame 使用同一序列。
+Success 仅在后事件中有意义。前事件、固定步脚本、模块、组件或物理通知报告错误，物理跳过或失败时均为 false。重复物理错误即使合并诊断也逐步返回失败。监听器抛异常或未配对构建范围会报告 OperationFailed，继续派发给其他监听器。前事件失败不取消模拟，后事件异常不改变该步已发布的结果。后事件读取 GetWorldMatrix 获取真实物理位姿，表现插值在本帧所有步骤结束后才发布。
+通过 dynamic_cast<IRuntimeServiceRegistry*>(runtime) 查询可选的单世界服务注册表。RegisterRuntimeService 复制非空名称并借用 IRuntimeService 指针，拒绝空指针和同名覆盖。FindRuntimeService 只在所属线程返回当前注册的借用指针，未找到返回 nullptr。不同 Runtime 可以独立使用同名服务。
+服务在脚本回调中可查询，包括 OnRelease。服务拥有者在重置、析构或卸载代码前按原名和原指针调用 UnregisterRuntimeService，指针不匹配不删除。非所属线程不能注册或移除。Runtime 销毁时只清空记录，服务由其拥有者释放。
+
+只有已初始化、位于活跃且允许模拟场景中的组件参加帧回调；只遍历登记集合，不扫描静态节点。
+帧开始冻结组件身份，阶段之间提交结构命令；帧回调中新建的组件初始化后下一帧才参加帧回调。
+待删除、失活、已移除或初始化失败的组件立即失去后续阶段资格，不保留跨阶段裸指针。
+无效时间或重入调用整体拒绝；有固定步时 fixedDeltaSeconds 必须为有限正数。
+零 delta 可刷新 Animator 预览和事件，但不调用用户脚本帧回调；暂停仅处理必要事件。
+帧回调内的 BeginConstruction/EndConstruction 必须配对；泄漏时恢复深度、报错并隔离脚本，不能冻结后续帧。
+动画阶段后及 Late/帧尾初始化后各派发一次固定通知批次，保证宿主绘制前提交本帧通知，不递归排空。
+新虚接口要求 Runtime、宿主、GameLogic 使用同一 SDK 重新构建，不改变场景/Prefab 文件格式。
+组件回调异常不打断其他组件，通知回调异常不打断其他监听者；调用方不能在回调中 delete Runtime。
+删除通过迭代完成，不递归销毁整棵子树。所有内存显式释放，不使用智能指针。
+
+刚体平移扫掠
+在 Runtime 所属线程通过 dynamic_cast<IRigidbodySweep*>(body) 查询 IRigidbodyComponent 的可选扩展。
+指针随原组件失效。Sweep(displacement, safeFraction, error) 用世界空间位移（Vector3d，米）平移当前朝向的实体形状，
+包括挂接到该刚体的子物体碰撞体。查询忽略自身和触发器，按各碰撞体的层及最近同步的碰撞矩阵过滤。
+成功返回 true，safeFraction 在 [0,1] 内，1 表示全程畅通。可用 displacement * safeFraction 计算允许的位移。
+查询本身不移动刚体、不消耗待处理的移动命令、不推进模拟。它读取最近同步的物理位姿，不读取显示插值。
+BeginExecution 在首批脚本初始化后准备物理世界。FixedUpdate 中可先查询再调用 MoveKinematic，目标在随后的物理步骤生效。
+新增刚体或更改形状后等下一次物理同步，也可在回调及构建范围外调用 SynchronizePhysics。
+世界或刚体尚未准备、组件失活或待移除、位移非有限或后端无法扫掠时返回 false，比例置零并在 error 中说明原因。
+
+场景形状查询
+在所属线程从 IGRuntime 借用 IPhysicsShapeQueries 扩展，用 CastShape 平移独立的球、胶囊或盒子，或用 OverlapShape 检查初始穿透。
+返回 true 表示有命中。false 时清空结果，error 为空表示正常未命中。运行中读取最近一次同步快照，跳过失效的目标。
+PhysicsQuerySettings 显式指定层、触发器和忽略对象，不依赖碰撞矩阵。几何、筛选、排序、生命周期及复验见 Physics/ShapeQueries.md。
+
+刚体显示插值
+RigidbodySettings::Interpolate 默认为 false，可在 Rigidbody Inspector 中启用，或调用 IRigidbodyComponent::SetInterpolate。
+自定义宿主使用四参数 AdvanceFrame，第四参数为固定步剩余时间除以固定步长，范围 0 到 1。
+动态和运动学刚体在最近两次物理完成位姿之间插值，显示姿态延后一个固定步。三参数帧入口和独立 FixedUpdate 使用当前模拟位姿，适用于单步查看。
+GetWorldMatrix、刚体状态和物理射线仍读取模拟位姿。跟随相机、特效等显示逻辑可在 Update 或 LateUpdate 用
+ITransformComponent::GetPresentationWorldMatrix 读取与网格绘制一致的世界位姿，普通子节点继承父刚体的显示位姿。
+ICameraComponent::GetPresentationViewMatrix 提供使用显示位置和旋转的视图，缩放的处理与 GetViewMatrix 相同。
+Teleport、修改变换、移除刚体或禁用场景模拟时重置历史。显示插值不会移动碰撞体或写入场景变换。
+Transform 固有、唯一、不能移除；场景根固定为单位变换。
+保留世界变换的重挂载遇到不可逆矩阵或 TRS 无法表达的剪切时拒绝，保持原层级。
+
+游戏日志
+项目 Script 和 Module 可调用 runtime->Log(RuntimeLogLevel::Debug, "message")。
+RuntimeScriptModule.h 也提供 GS_DEBUG、GS_TRACE 和 GS_ERROR，支持 printf 格式，
+例如 GS_DEBUG(runtime, "I am %s", "max") 或 GS_TRACE(runtime, "开始运行")。
+日志正文使用 UTF-8，级别包括 Debug、Trace、Warning、Error，文件和行号默认取调用位置。
+宿主在 Runtime 所属线程注册日志监听，销毁监听者前注销。Runtime 同步传递记录，
+包括停止游戏时的释放日志。回调需要在调用结束后使用记录时应先复制。
+
+几何数据与空间
+Vector2/3/4、Mat3/4、Quaternion、Color、Rect、Bounds、Plane、Ray、Viewport 各自独立头文件。
+Math/WorldMath.h 定义双精度世界点 WorldPoint、位移 Vector3d、矩阵 Mat4d、世界包围盒 WorldBounds 与世界射线 WorldRay。
+GetLocalPosition 使用 Vector3d。GetLocalMatrix、GetWorldMatrix、GetPresentationWorldMatrix 和相机视图使用 Mat4d。
+世界矩阵的 Translation() 返回 WorldPoint。两点相减得到 Vector3d，可在扣除视图原点后调用 RuntimeMath::TryNarrow 写入 float。
+TryNarrow 拒绝非有限或超出 float 范围的值，失败时保留输出。单位四元数、局部缩放和相机投影使用 float。
+Math/TransformMath.h 公开有限值检查、TRS组合、仿射求逆、TRS分解；RuntimeMath.h仅是内部转发。
+这些是 CPU 几何数据，不直接代表 Shader 缓冲布局：例如 Vector3 为 12 字节，
+Shader 的 float3 字段可能有不同对齐要求，上传结构必须依照反射布局显式打包。
+Mat4 和 Mat4d 均按列连续存储，下标为 (行, 列)，使用列向量，内存最后一列存平移。
+局部矩阵 = T * R * S；世界矩阵 = ParentWorld * Local；裁剪坐标 = P * V * M * position。
+Quaternion 存 XYZW，单位四元数表示旋转，默认 (0,0,0,1)。角度统一弧度。
+世界/局部空间：Unity 左手系、+X 右、+Y 上、+Z 前、1 单位 = 1 米。
+相机视图空间前方 -Z；View = Scale(1,1,-1) * WorldToLocalNoScale，忽略相机及父级缩放对朝向的影响。
+模型资源顶点与对象局部变换都应在导入阶段统一；不要在 Runtime 每帧重复换基。
+
+坐标约定转换
+CoordinateSystem 声明手性、向上轴、前向轴和每单位米数；上/前轴必须正交。
+CoordinateConversion::TryCreate 生成源到目标的换基 C 与其逆矩阵；失败不修改输出。
+ConvertPosition 包含单位缩放；ConvertDirection 只转换方向轴，不缩放长度。
+ConvertNormal 对本工具的正交换基适用；模型自身非均匀缩放需另用逆转置法线矩阵。
+ConvertRotation 对单位四元数换基并处理反射；不要任意逐项翻转四元数分量。
+ConvertTransform 返回 C * M * inverse(C)，用于局部节点、骨骼等两端空间都变更的变换。
+ConvertBounds 转中心和非负半尺寸；ConvertPlane 转法线和距离；ConvertRay 不缩放方向，
+射线参数距离要使用 ConvertDistance；这些约定的原点重合，不处理任意坐标原点偏移。
+ReversesWinding=true 时，导入器需要交换每个三角形的两个索引，并同步处理切线 W 的手性。
+转换工具只提供数据与标记，不会自行修改网格或导入数据库。
+
+投影、屏幕与 UV
+规范相机投影采用 NDC X/Y [-1,1]、Y 向上。透视和正交相机均使用 Reverse-Z，近裁剪面对应 1，远裁剪面对应 0。
+TryMakePerspective、TryMakeOrthographic、TryMakeLookAt 校验参数，失败保留原输出。
+ICameraComponent::GetProjectionMatrix 和 GetRenderedCamera 的矩阵采用相同约定。深度裁剪区间仍为 0 ≤ clip.z ≤ clip.w。
+TryReconstructViewDepth 接收相机投影矩阵和 [0,1] 内的深度值，输出观察空间轴向距离 -view.z（米），失败保留原输出。
+传入投影矩阵前不要乘 View。倾斜反射裁剪面需要像素 XY，不能仅从深度值恢复。拾取射线距离从射线起点沿单位方向计量。
+AdaptProjection 用于实际图形后端所需的深度范围/Y 修正；适配一次，不能按平台盲目重复翻转。
+Y 翻转影响图元绕序时应同步前面/剔除约定。具体 SDL/GRHI 接入时验证。
+Viewport 屏幕原点在左上，X 向右/Y 向下，单位物理像素；NdcToScreen/ScreenToNdc 负责换算。
+屏幕连续坐标边界映射到 [左,左+宽] 与 [上,上+高]，不额外加半像素；宿主负责逻辑像素/DPI。
+UI 布局 X 右/Y 上，Canvas 管理布局单位到屏幕像素/世界米的映射。
+Runtime 贴图 UV 约定左上 (0,0)，U 向右/V 向下；资源管线与后端适配应统一遵守。
+纹理 UV 翻转与世界坐标换基是独立问题，不由 CoordinateConversion 隐式处理。
+Color 使用线性 RGB，默认白色；sRGB 采样解码和输出编码由纹理/渲染设置负责。
+
+资源引用
+ResourceReference 保存 GUID 字符串与 LocalID，不保存贴图像素、Meta 指针或 GRHI 对象。
+图像的色调、UV 等实例参数归组件；Renderer 根据资源提供者读取产物并持有自己的 GPU 缓存。
+
+游戏 UI
+脚本通过公开 RuntimeUIApi.h 使用 ITextComponent 和 IButtonComponent。它也由 GRuntimeApi.h 引入。
+用 AddComponent 或 GetComponent 访问接口。动态创建时，在 Canvas 对象及每个可见控件节点添加 RectTransform，再配置锚点、尺寸和位置。
+Panel 是拉伸锚点的 Image。Button 可以由 Image 背景、Button 行为和 Text 子节点装配。
+Text::SetText 接受 UTF-8。GetFont/SetFont 绑定预处理 Font 资源的 GUID 和 LocalID；空引用使用内置基础字形。
+中文等字符使用包含对应字形的字体资产。Font 导入设置的 CustomCharacters 决定图集中烘焙的字符。
+Button::RegisterClick 返回注销用的 token。脚本可在 OnInitialized 注册，停用或销毁脚本实例时 Runtime 清理该实例的订阅。
+场景和 Prefab 保存组件配置及字体身份。点击订阅在每次运行时由游戏代码注册。
+独立宿主开启 RenderView::DrawUI，使用 SetInputViewportMetrics(scene, metrics) 在提交输入和渲染前公布内容矩形、目标像素尺寸、安全区、DPI 和朝向。脚本用 ScreenPointToUILocal、UILocalPointToScreen 和 HitTestUIRect 与实际画面使用同一布局。
+继续通过 SubmitInputEvent 发送 FocusGained、MouseMove、MouseButtonDown/Up 等输入，并在 AdvanceFrame 后完成输入帧。
+点击由 Runtime 在游戏帧开始派发。失焦、暂停或切换目标场景会释放按下状态。同一场景的尺寸和 DPI 变化会刷新布局，并保留有效的指针捕获。
+屏幕 UI 使用渲染目标大小计算布局。CanvasScaleSettings 支持固定像素、随屏幕大小和固定物理尺寸，默认按参考分辨率等比缩放并完整显示。独立根 Canvas 按创建顺序绘制，Canvas 内遵循节点顺序。
+根 Canvas 的矩形随目标大小变化。子控件的 Transform 绕 Z 的旋转和 XY 缩放围绕 RectTransform 的 Pivot 生效，并传给子控件。
+编辑视口可设置 RenderView::UIPreviewObjectID，在当前视口内显示所选 Canvas 及边界。UIScreenPreviewLayoutSize 指定 Game 渲染目标尺寸，没有时使用 Canvas 参考宽高比。
+PickUIScreenPreview 与 GetUIScreenPreviewGeometry 使用同一套预览布局。前者返回命中节点 ID，后者提供变换后的四角、Pivot 和编辑坐标基，均不改变游戏输入或节点状态。
+UI 布局及渲染缓存由 Runtime 管理。GRHI 负责缓冲、纹理、混合和提交。Editor 和独立宿主使用相同 Runtime API。
+本阶段接入 ScreenSpace Canvas、Image、Text、Button 和指针点击。
+
+显式 3D RenderView
+包含 RuntimeRenderApi.h，调用 Runtime::CreateViewport(NativeWindow,provider,error) 或 CreateOffscreenRenderer(width,height,provider,error)。
+返回 IRuntimeViewport 由使用者 delete；借用 Runtime 与 provider，必须先销毁 viewport 再销毁这两个依赖。全部在宿主线程调用。
+Runtime 内部按需创建共享 Device，多个 viewport 各自持有自己的 Surface 或离屏目标。宿主 SDK 不暴露 GRHI 对象或头文件。
+窗口呈现使用独立可选扩展 auto* control = dynamic_cast<IPresentationControl*>(viewport)。返回的指针仅在 viewport 存活期间借用。
+在窗口线程、Render 和 Runtime 回调之外调用 control->SupportsPresentationMode(mode)，确认支持后用 control->SetPresentationMode(mode,error) 请求切换。
+每个窗口默认 PresentationMode::VSync。Mailbox 按刷新显示最近一帧，Immediate 可立即呈现且可能撕裂。两者的支持情况取决于当前窗口和后端。
+GetPresentationMode() 返回已确认模式。离屏、已失效、执行中或后端没有该能力时返回 Unavailable。切换失败返回 false 和 error，宿主决定如何处理。
+未支持或非法请求保留原模式。后端重配失败可能使已确认模式失效，此时应重新设置或重建视口。
+RenderView::WaitForSurface 仅控制取帧策略。实际呈现节奏还受设备处理和系统调度影响。
+RenderView 指定 Scene、观察相机 View/Projection/Position、网格、调试绘制和本帧渲染选项，渲染目标绑定在 viewport 内部。
+离屏 viewport 通过 Resize 调整像素尺寸，任一维度为零时暂停绘制；ReadPixels 返回紧密 RGBA8 字节。
+Qt 宿主在原生窗口即将销毁时先删除 viewport，句柄重建后重新 CreateViewport；Runtime 不销毁宿主窗口。
+Renderer 从实际目标像素宽高计算投影，不采用 Scene::GetMainCamera 替换 Editor 临时观察相机。
+不推进 Update，不创建相机节点，不修改场景/Undo；回调/遍历/重入中拒绝 Render。
+隐藏 Surface 的 Unavailable 是成功跳过，Statistics.Width/Height=0，不遗留未提交命令。
+Mesh/Renderer/Transform 从 Runtime 唯一节点树提取；禁用层级、不可见 Renderer 和奇异变换安全跳过。
+每个对象有独立的 Layer（0 至 31，默认 0）。Renderer 按 RenderView.Camera.Projection.CullingMask 中对应的位筛选网格和植被组。视口 Raycast 使用调用方传入的 cullingMask，默认包含全部层。Grid 独立于游戏节点。
+深度 D32、固定方向光+环境光、BaseColor/顶点色/纹理、材质槽与 Section 索引绘制已经接入。
+非均匀缩放使用世界矩阵逆转置法线；负缩放同步改变剔除绕序，双面材质关闭剔除。
+内置 Lit 支持方向光级联阴影，是否启用和级联设置由场景中的方向光决定。
+MeshRenderData 的 float32/UInt32 原始字节直接上传，不重排顶点；按 stride/offset 创建布局。
+静态网格可用 TerrainMaterials 声明整片地形的基础材质与最多四个目标层。空数组沿用普通材质槽和顶点色。
+第 0 项覆盖分段材质。基础引用为空或加载失败时回退到原槽，槽不可用时使用默认材质。只有基础材质时可以省略 Color。
+有目标层时，ColorOffset 指向 Float32x4 线性权重，RGBA 依次对应第 1 至 4 项，未声明通道为 0，权重非负且总和至多为 1。
+绘制使用内置 Preview 或 Lit。每个目标按自己的贴图和光照着色，再按插值后的权重混合，余量和不可用目标的份额归基础材质。
+网格描述器 TerrainMaterials 数组里的空项使用 JSON null，绑定项使用 Guid 和 LocalID。RenderMeshPreview 和发布的 Mesh 共用这套契约。
+UV/Color 缺省 -1 使用独立顶点 Shader 入口，不读取不存在的属性；无 UV 时忽略纹理采样。
+MeshComponent 的加载后 Bounds 是派生缓存，不发场景修改事件、不保存；改资源或加载失败时清理。
+Provider 只返回已预处理 typed 数据，不能返回 FBX/PNG 源文件。GetRevision 变化后重新加载资源/GPU缓存。
+合法但 Missing 的绑定不使用占位模型冒充，加载失败跳过该对象/材质分段并保留 GetLastError 诊断。
+Render 返回 true 表示本帧提交或成功跳过；仍应读取非空诊断，了解被跳过的资源。
+空材质槽使用默认白色，无纹理使用 1x1 白采样；这不代替缺失的已绑定资源。
+Grid 是世界 Y=0、X/Z 各 [-50,50] 米参考线；多 View 复用按尺寸缓存的深度目标，最多保留四种尺寸。
+内置 Renderer/Shaders/Preview.hlsl 接收 Unity 世界数据，View 转到右手 -Z-forward 相机空间，列主序 P*V*M。
+内置 Lit 的 AlphaClip 默认关闭，AlphaCutoff 默认为 0.5，取值范围 [0,1]。开启后，底色纹理、BaseColor 和顶点色三者的 Alpha 乘积低于阈值时丢弃片元，等于阈值时保留。缺少纹理或顶点色时对应系数为 1。地形绘制权重不参与裁剪，覆盖轮廓由底层决定。
+Billboard 默认关闭，仅适用于已制作多方向侧面及顶部面片的网格。它按面片原始法线和观察方向过滤，保持原几何不旋转。本地法线 Y 大于 0.5 的面片按顶面处理。斜视时顶面和侧面可同时可见，不使用随帧随机抖动。
+颜色、深度与两种灯光的投影共用裁剪规则。射线拾取忽略被裁去的区域并继续查找后方几何。拾取使用本场景最近成功提交的相机，无可用相机时使用射线起点与方向。CPU 根据投影估计纹理 mip，硬件各向异性过滤可能使阈值边缘存在差异。
+主视图和平面反射使用 D32_FLOAT，清深度为 0，默认通过条件为 GreaterEqual。地形叠层仍使用 Equal 且不写深度。
+方向光及聚光灯阴影保留近 0 远 1，清深度为 1，使用 LessEqual。阴影采样比较和偏移沿用阴影图约定。
+离线 SDL_shadercross 生成 SPIRV/MSL/DXIL 并嵌入发布 DLL；正常运行不依赖 ShaderCompiler/Slang/编译工具。
+RuntimeGenerateShaders 显式重新生成，或运行 GenerateShaders.py --shadercross 工具路径。
+自定义网格 Shader 使用 GameSproutDraw 时，顶点 b0/space1 必须是 256 字节，依次为四个列主序 float4x4：
+Model、ViewProjection、NormalMatrix 和 ObjectToClip，偏移为 0、64、128、192。缺少第四个矩阵时拒绝绘制并报告着色器错误。
+Model 和 ViewProjection 仍表示局部到绝对世界、绝对世界到裁剪空间，Frame.CameraPosition 为绝对世界点，供世界空间着色使用。
+顶点使用 mul(ObjectToClip, float4(localPosition, 1)) 投影。CPU 先用 double 抵消相机与物体的公共平移，最后才打包 float。
+自定义顶点直接输出远裁剪面时写 clip.z = 0，近裁剪面写 clip.z = clip.w。显式输出 SV_Depth 时使用相机的反向深度。
+ShaderPassData::DepthCompare 始终按观察距离描述。Less 是更近，Greater 是更远，默认 LessEqual 是更近或等距。
+Runtime 创建相机管线时只转换一次 Less / Greater 及其含等号变体。Equal、NotEqual、Never、Always 保持原义。模板和导入器不转换。
+RenderCamera.Position 为 WorldPoint，View 为绝对 Mat4d。RenderedCamera.ViewProjection 为绝对 Mat4d，
+RelativeViewProjection 的输入为相对 Camera.Position 的位移。相机移动只切换视图的相对坐标，不改写场景节点。
+Runtime.RendererGPU 使用实际 GRHI/Metal 离屏像素验证矩阵/纹理/sRGB、四种属性布局、depth、法线、负/零缩放、grid/resize与缓存。
+
+项目抗锯齿
+RuntimeProjectSettings.AntiAliasing 使用 AntiAliasingMode，默认 Off。SSAA2x 水平采样两次，SSAA4x 使用 2×2 网格。ValidateProjectSettings 和 SetProjectSettings 拒绝其他枚举值，失败后保留原设置。成功后各视口从下一次绘制开始使用新设置。
+主画面按项目档位渲染。RGBA16F 和 D32_FLOAT 临时目标合计最多 192 MiB，单边不超过 8192 像素。超限或无法分配时按 SSAA4x、SSAA2x、Off 的顺序逐档降低，不写回项目。场景内容、相机距离和植被数量均不参与选档。
+颜色在线性空间合并后按场景 HDR 设置应用曝光、色调映射和调色。深度测试调试图元使用最近样本的反向深度。相机尺寸、屏幕 UI、平面反射的分辨率基准及 CaptureLinearColor 离屏捕获均保持原生输出尺寸。显式线性捕获直接按原生分辨率渲染。
+IVegetationEffectsView 的 DistanceAAStrength 默认 0，可在 [0,1] 调整远处植被的透明裁剪边缘。该值只作用于超采样颜色和植被阴影的覆盖率，原生颜色保留材质阈值。拾取按实际采样网格估计纹理 mip，半覆盖时以材质阈值判定。
+Runtime.AntiAliasingGPU 使用不含植被的离屏场景检查采样网格、档位切换、预算回退与曝光。直接运行 RuntimeAntiAliasingChecks 或 RuntimeFoliageCoverageChecks，在 Runtime 二进制目录参数后加 --uhd 可额外检查 2560×1440、3840×2160 和 4096×2050。
+
+天空环境与 HDR
+IScene::GetEnvironmentLighting 和 SetEnvironmentLighting 使用完整场景设置。SkyEnvironment 引用预处理的 .environment。AmbientLightMode::SkyEnvironment 采用资源的漫反射 SH9。天空旋转以 +Y 为轴并同时作用于天空背景、天空漫反射与材质环境反射。SkyIntensity 调整背景，Intensity 调整漫反射，ReflectionIntensity 调整镜面环境反射。Atmosphere.Enabled 与 DrawSky 控制天空绘制。
+HDREnabled 启用 FP16 线性场景色合成。ExposureEV 范围 -16 至 16，增加 1 表示线性亮度乘二。Tonemap 支持 None、Neutral、ACES、Hable。Hable 以线性白点 1 归一化。环境图层可通过 ColorGrading.LookupTexture 引用线性导入的二维调色纹理，宽为 N²、高为 N，沿水平方向排列蓝色切片。HDR 解析在色调映射后按显示空间 RGB 查询调色表。曝光应用于场景世界绘制，屏幕空间 UI 在合成完成后叠加。GameSprout/Lit 可通过 MaterialRenderData::EnvironmentReflections 开关环境反射，默认启用。
+普通 Texture 产物包含 mip 链，Runtime 同步加载和后台预取均可上传完整子资源。SamplerSettings 暴露 MipFilter 与 MaxAnisotropy。资源导入侧可选点采样、双线性或三线性，以及 1 到 16 的各向异性级别。
+
+局部烘制反射探针
+EnvironmentLightingSettings::ReflectionProbes 是场景拥有的 ReflectionProbeSettings 列表。Environment 引用已烘制的 .environment，CapturePosition 是烘制相机的世界原点。Center 与 Size 分别是世界轴对齐影响盒的中心和三个轴的完整范围，单位为米。BoxProjection 使用命中影响盒的位置校正反射方向。
+每个 Lit 绘制按接收者 CullingMask 和包围盒选一个探针。重叠时优先较大的 Priority；同优先级优先覆盖对象中心的探针，再比较归一化距离。BlendDistance 以米为单位，从盒内边缘渐显局部探针，盒外使用全局天空。Intensity 单独控制该探针亮度。材质 EnvironmentReflections 关闭时跳过局部探针和天空的镜面反射。
+按探针设置、资源版本和接收物变换缓存选择。Renderer 只上传局部探针的反射 mip 链，并在使用同一 Runtime 设备和 Provider 的 Scene 与 Game 视口间复用 GPU 纹理。RenderView::EnableReflectionProbes 默认开启，可在离线捕获场景时关闭，避免将旧探针反馈到新探针。RenderStatistics::ReflectionProbeDrawCalls 统计使用局部探针的主视口颜色批次。
+
+平面反射
+EnvironmentLightingSettings::PlanarReflection 提供一个世界 Y 高度的水平镜面。默认关闭。需要物体使用内置 Lit 材质并启用 MaterialRenderData::PlanarReflection。平面的 Height 单位是米，Strength 范围 0 到 1，控制保留多少镜面画面。表面法线、Metallic 和 Roughness 决定可见倒影强度与柔化。
+ResolutionScale 范围 0.125 到 1，按视口等比例缩小，默认 0.5。MaxResolution 为反射目标最大边长，默认 1024 像素，范围 128 到 4096。MaxDistance 单位是米，限制近处接收者和镜面取景范围。LayerMask 与相机可见层取交集，控制哪些对象进入倒影。
+RenderView::EnablePlanarReflections 可关闭视口的额外绘制。仅在上方视角存在可见接收者时生成倒影。反射相机裁剪水面以下几何，跳过参与平面反射的水面材质，复用主视口阴影图集。线性 FP16 倒影在主视口统一应用曝光和色调映射。RenderStatistics::PlanarReflectionDrawCalls、PlanarReflectionWidth 和 PlanarReflectionHeight 分别报告额外绘制和目标大小。
+
+烘焙间接光体积
+将预烘制的 .irradiance 引用放入 IScene::SetEnvironmentLighting 的 IndirectLightVolumes。每个 BakedIndirectVolume 使用世界 AABB 的 Center 和 Size，单位为米。Intensity 接受 0 到 16，0 关闭该体积。BlendDistance 从盒内边界向内部渐变，0 使用硬边界。多个体积重叠时，较高 Priority 覆盖较低 Priority，边缘按各自距离混合。
+每个场景最多使用 8 个体积。每个网格在 X、Y、Z 轴各包含 1 到 32 个样点，端点均匀分布，单样点轴使用轴中心。格点为世界空间线性 E/pi 的 SH9，系数基底和全局环境光相同，以 X 最快的顺序排列。自定义资源提供者通过 LoadIndirectLighting 提供这一数据。
+Lit 在每像素对样点做三线性插值，体积内使用预烘制的漫反射，体积外回到全局环境漫反射。动态物体沿途也能接收烘焙间接光。同一设备、Provider 与资源组合的视口复用 GPU 图集，调整强度和盒范围无需重新上传。RenderView::EnableBakedIndirectLighting 默认开启，可在重烘培时关闭旧体积。
+
+方向光阴影设置
+方向光的 LightShadowSettings::CacheStaticCasters 默认关闭。通过 ILightComponent::SetShadows 开启后，带 StaticFlags::ShadowCasterStatic 的非蒙皮网格进入静态层，其他网格和蒙皮网格进入动态层。
+通过 IGameObject::SetStaticFlags 标记投影物体，保留节点原有的其他标记。静态投影物体的变换、几何或投影状态变化后会重新生成静态层。仅动态物体移动时复用静态层。
+StaticUpdateMode 默认为 AutomaticIncremental。级联投影能按整纹素平移时，保留重叠深度，只重绘新增边缘。FullCascade 完整重绘失效级联，其他级联仍可复用。
+CascadeSplits 全零时自动分割。手动设置时，从近到远填入 CascadeCount - 1 个严格递增的 0 到 1 之间的分数，其余元素填零。分割范围从相机近裁剪面到阴影距离与相机远裁剪距离的较小值。
+FadeStart 是有效最大阴影距离的比例，默认 0.9，1 表示在最大距离直接截止。Soft 开启后可通过 FilterQuality 选择 Low（4 次采样）、Medium（9 次，默认）或 High（25 次）。
+ILightComponent::RequestShadowRefresh() 请求每个使用该方向光的视口在下一次成功绘制阴影时重建所有级联。连续请求会合并，临时不可绘制的视口会在恢复后执行。请求通过场景视觉事件通知按需绘制的宿主。
+
+点光源和聚光灯
+ILightComponent::SetSettings 接受 LightType::Point 和 LightType::Spot。两者使用 Transform 世界位置、线性 HDR 颜色和相对强度，照度按距离平方衰减并在 Range 米处平滑归零。
+聚光灯沿 Transform 局部 +Z 朝向照射。SetSpotAngles 接受以度为单位的完整内锥角和外锥角，外锥角范围 1 到 179 度，内锥角范围 0 到外锥角。
+内置 Lit 按物体 Layer 和网格世界包围范围选择局部光源，每个绘制对象最多接收四个局部光源。使用同一组光源的实例仍可合批。
+聚光灯的 Shadows 使用同一视口图集。Resolution 表示单灯瓦片边长。Distance 和 FadeStart 控制距相机的有效阴影范围，NearPlane 控制聚光灯投影的近裁剪面，必须小于 Range。
+读取 IScene::GetEnvironmentLighting() 中的 SpotShadows，修改后用 SetEnvironmentLighting 保存场景预算。MaxLights 范围 0 到 4，默认 2。MaxResolution 默认 1024，接受 256、512、1024、2048、4096。Editor 的环境照明与天空窗口提供这两项设置。
+宿主通过 RenderView::MaxSpotShadowLights 和 MaxSpotShadowResolution 限制当前视口预算，默认 4 盏与 4096 像素。实际预算取场景与宿主限制的较小值。数量或宿主分辨率设为 0 时关闭聚光灯阴影。
+有可见接收物的聚光灯按 Priority 和相机距离取得瓦片。相同灯具投影与投射物复用瓦片，RequestShadowRefresh 请求下一次绘制重建对应瓦片。
+点光源支持实时照明。实时阴影支持方向光和聚光灯。聚光灯的阴影瓦片不分级联与静态层。
+Editor 方向光 Inspector 的「实时阴影」提供缓存开关及高级设置。节点的 Static 菜单提供「Shadow Caster Static」。这些设置会保存进场景，手动重建按钮只发出一次视觉刷新请求。
+
+网格投射和接收阴影
+IMeshRendererComponent 和 ISkinnedMeshRendererComponent 提供 GetShadowCastingMode / SetShadowCastingMode 和 GetReceiveShadows / SetReceiveShadows。SkinnedMeshRenderer 访问同一对象的 MeshRenderer 设置，场景与 Prefab 只保存一份。
+投射默认 On，沿用材质的面剔除。Off 跳过投影绘制，TwoSided 在阴影通道绘制两面，ShadowsOnly 只保留投影并从相机绘制及视口拾取中移除。仍可通过 Hierarchy 选中对象。
+接收默认开启，关闭时内置 Lit 仍计算光照并跳过阴影采样。自定义 Shader 需要相应的投射与接收通道。Visible 控制整个网格渲染器，关闭后也停止投影。
+
+骨骼网格实例化
+动画和装备沿用现有 Mesh、MeshRenderer、SkinnedMeshRenderer 和 Animator。模型导入后可直接播放 Clip 或 Controller，并用 SetAnimatorObjectID 将共用骨架的装备绑定到同一个 Animator。
+运行中通过 IMeshComponent::SetMesh 和 IMeshRendererComponent::SetMaterials 更换装备网格与材质。各网格按自己的骨骼顺序和逆绑定矩阵求值。
+内置不透明颜色和实时阴影分别对兼容的网格分段做实例化。每个实例读取独立的姿态；材质的 EnableGPUInstancing 或视口的 RenderView::EnableGPUInstancing 可关闭该路径。
+自定义动画求值器可用 ISkinnedMeshRendererComponent::SetSkinPose 写入网格局部空间的骨骼矩阵。数据按 Mesh 骨骼顺序排列，需包含逆绑定矩阵，矩阵数须匹配网格骨骼数。传空值恢复 Animator 绑定。Runtime 拷贝矩阵并仅在运行期间保留。
+128 根骨骼是内置单实例蒙皮 Uniform 的容量。超出时内置颜色和实时阴影使用顶点存储缓冲读取姿态，关闭实例合批时也支持这条路径。容量取决于网格数据和缓冲区限制。
+RenderStatistics 的 SkinnedInstancedDrawCalls 和 SkinnedInstancedInstances 统计颜色通道中的蒙皮合批与实例数。InstanceSkinPaletteUploadBytes 统计本帧骨骼矩阵和寻址数据的上传字节数。
+
+宿主控制阴影复用
+RenderView::ReuseShadowsWhileNavigating 默认 false，镜头改变时按当前视角更新阴影。
+自定义宿主可以给每次 Render 调用传入 `view.ReuseShadowsWhileNavigating = cameraNavigationActive;`。
+true 时，同一 viewport 可以复用上次提交的阴影图及采样参数。开启分层时，动态投影物体仍会更新，并沿用缓存的级联位置。
+首次绘制或缓存失效仍会生成阴影。超出旧图覆盖范围的部分可能暂时无阴影，导航结束时以 false 提交一帧更新覆盖。
+GetStatistics().ShadowMapUpdates 和 ShadowDrawCalls 报告本帧各层合计的重建次数和阴影绘制数。开启分层时可分别读取 StaticShadowMapUpdates、DynamicShadowMapUpdates、StaticShadowDrawCalls 和 DynamicShadowDrawCalls。
+GameSprout Editor 在 Scene 工具栏提供「导航时复用阴影」，覆盖镜头拖动及滚动缩放。编辑器扩展可通过 ISceneViewUI 读写这个选项。
+拖拽物体时，编辑宿主可在变换实际改变后给 RenderView::TransformPreviewObjectID 传入节点 ID。Runtime 将该节点和子节点的阴影单独更新。采用 AutomaticIncremental 且已有阴影图可用时，首次移动仅修补投影物进出主层影响的区域。提交最终变换帧后传 0，下一次阴影失效时按方向光设置重建。
+
+临时调试几何与Mesh拾取
+RenderView.DebugDraw 同步借用 DebugDrawList；世界坐标 Lines/Triangles 各自带线性 Tint 和 DepthTest。
+调试几何不创建节点、不修改场景或资产，沿用公开坐标规范。最多1,048,576个顶点，输入先完整校验。
+实际使用彩色顶点Buffer与内置HLSL绘制：深度测试批次在前，关闭深度的overlay在后；同层先填充再线框。
+调试图元始终不写深度，支持普通Alpha混合，线宽当前为后端标准1像素。
+GetRenderedCamera 返回最近成功提交帧的显式Camera/ViewProjection、SceneID和实际物理像素宽高。
+Render失败或Surface不可用后快照失效，宿主不得继续使用旧尺寸计算鼠标射线。
+Raycast 接收 WorldRay，归一化 Direction，按世界米比较精确三角形命中。SceneRaycastHit 包含双精度距离、WorldPoint、几何法线、ObjectID、SectionIndex、TriangleIndex。植被额外返回 PartIndex 和该组内的稳定 InstanceID，普通网格 InstanceID 为零。
+CPU位置与索引仅在资源首次载入或Revision变化时解包缓存，完整交错Bytes上传GPU后释放；查询不会重复解码源资源。
+相交在对象局部空间以double计算，不再次归一化逆变换后的方向，保持非均匀父缩放下世界距离可比较。
+返回法线按世界三角形绕序计算，保留镜像变换的符号；拾取为双面，不依赖物理Collider。
+跳过非激活层级、Visible=false、奇异变换及缺失Mesh/Material/Texture分段；当前默认Layer0受mask最低位控制。
+GetWorldBounds 返回双精度 WorldBounds。先对被 section 引用的网格顶点求本地 AABB，用仿射基的绝对值变换半尺寸。植被组取全部有效实例和部件的包围盒并集。普通网格中心等于模型矩阵乘本地中心，适用于聚焦非激活/不可见对象及稳定的Center操作轴。
+AppendSelectionOutline 将实际Mesh边按顶点索引去重后追加到调试列表，失败不改变已有列表。
+这些查询借用同一Runtime/provider及Runtime内部设备，在宿主线程调用，回调/遍历/Render内拒绝重入。
+当前拾取直接遍历候选三角形，没有BVH；线框生成针对单个选中对象，不把调试数据存入场景。
+Runtime.RendererGPU同时覆盖最近/精确拾取、父旋转与镜像非均匀缩放、资源删除与不可见过滤、真实GPU工具overlay/深度遮挡。
+
+验证
+cmake -S GameSprout/GRuntime -B /tmp/gruntime-build -DGRUNTIME_BUILD_TESTS=ON
+cmake --build /tmp/gruntime-build
+ctest --test-dir /tmp/gruntime-build --output-on-failure
+也可单独配置 Tests/CMakeLists.txt，只消费公共 Api 目标，不构建 Runtime 实现。
+
+Linux 无图形服务器
+独立构建时使用 cmake -S GameSprout/GRuntime -B <build> -DGAMESPROUT_SERVER_ONLY=ON -DCMAKE_BUILD_TYPE=Release
+然后执行 cmake --build <build> --target GRuntime。默认生成 <build>/sdk/libGRuntime.so。
+可用 GRUNTIME_OUTPUT_DIRECTORY 显式指定输出目录。离线构建用 FETCHCONTENT_SOURCE_DIR_GAMESPROUT_JOLT 指向
+与 GPhysics/CMakeLists.txt 固定版本一致的 Jolt 源码根目录，该目录下需有 Build/CMakeLists.txt 和 Jolt/。
+服务器沿用相同公共 ABI 和完整模拟实现，静态链接 GPhysics 与 Jolt。构建需 GRHI 公共头，无需 GRHI 或 SDL 动态库。
+创建窗口或离屏视口会失败并写入错误。宿主消费预建 SDK 时同样传入 GAMESPROUT_SERVER_ONLY=ON，
+以 GRUNTIME_BINARY_DIRECTORY 指向库目录并调用 GRuntimeDeploy。Tracy 默认关闭，启用时随库部署。
+打开 GRUNTIME_BUILD_TESTS 后，运行 Runtime.ServerOnly 检查独立部署与物理步进，
+运行 Runtime.NativeScripts 检查原生脚本的加载与执行。
+
+动态加载入口
+GRuntimeExport.h 的 inline Export(dlPath) 接受 UTF-8 动态库目录。
+按平台寻找 GRuntime.dll、libGRuntime.dylib 或 libGRuntime.so，
+动态加载先校验 GetGRuntimeAbiVersion 与 RuntimeABIVersion，再通过 CreateGRuntime 创建实例。工厂为 C 链接、noexcept。
+RuntimeProjectSettings.AntiAliasing 及外置植被资源接口属于当前 SDK。宿主、Runtime、资源提供方和 GameLogic 须同步重建。
+缺少版本入口或版本不符时，Export 返回 nullptr，加载错误为 IncompatibleRuntimeAbi。MSVC 还校验 STL 和 CRT 选项。
+导出使用 GRUNTIME_API/GRUNTIME_CALL，匹配 CMake 的
+GRUNTIME_EXPORTS，避免和 Foundation/GRHI 宏冲突。
+路径无效、库不存在、工厂符号缺失、工厂返回空指针时返回 nullptr；失败释放本次库引用。
+成功时保持库加载到进程结束，不缓存工厂创建的对象、不进行热卸载。
+调用方停止使用相关场景/对象/组件后，在宿主线程 delete 返回的 Runtime 对象。
+正式动态库已导出 CreateGRuntime，每次调用创建独立实例，不共享场景状态。
+Runtime.DynamicExport 使用独立测试动态库验证成功、失败、中文/相对路径、多实例与析构。
+
+Editor 共享节点树
+GameObject::GetInstanceID 返回所属 Runtime 内单调递增的运行身份，销毁后不复用。
+QueryGameObject 用运行 ID 查询节点，销毁后返回 nullptr；此 ID 与资产 GUID/LocalID 独立。
+IRuntimeListener 接收创建、销毁、重挂载、改名、启用状态、组件增删及属性变化。
+事件独立保存场景/节点/父节点 ID、旧父节点 ID、名称和组件稳定类型，不借用销毁对象。
+事件在 Update 尾部固定批次派发；回调产生的事件下轮派发，不回放注册前排队的事件。
+先订阅再查询初始树，在所属线程释放监听者前注销，允许回调中注销/注册监听者。
+Editor 的 Hierarchy/Inspector 通过公共 API 查询和响应事件；Scene 工具在同一批运行对象上预览变换，由 SceneManager 合并拖拽撤销记录。
+Runtime.Implementation 通过真实动态库验证多实例、层级/组件、TRS、相机、延迟命令与事件。
+
+场景主相机
+IScene::SetMainCamera(ICameraComponent*) 设置本场景主相机，nullptr 取消选择。
+GetMainCamera 返回借用组件指针；只能选择当前场景内仍有效的相机，跨场景选择失败且保留原值。
+相机组件、相机对象或其祖先被删除后，场景自动清除主相机；不保存失效的组件地址。
+主相机变化通过场景根节点的 MainCameraChanged 事件通知 Editor，实际派发仍在 Update 尾部。
+源 .scene 的 MainCameraID 使用文件内部对象 ID，实例化时映射到实际相机组件，不能直接当 InstanceID 使用。
+
+Runtime.PublicSdkBoundary 仅使用 Runtime/Api 包含目录编译所有公共渲染和资源接口，禁止间接包含 GRHI 头文件。
+
+游戏状态同步
+显式包含 RuntimeStateSync.h，使用 GRuntime::StateSync。工具是 C++20 头文件值类型，
+在所属线程使用，不保存引擎指针。项目负责网络身份、消息校验、传输、生成角色和回收席位。
+为每个输入流保存一个 Sequence32。先校验来源、实例、实体代次与消息内容，再调用 Accept(sequence)。
+首次接受任意 uint32_t 序号，之后按模 2^32 前进。重复、旧序号和恰好间隔半圈的序号均返回 false。
+每个实体代次独立保存 PoseBuffer<32>，根据项目身份映射到本端 GetInstanceID()，再用 QueryGameObject 查找。
+重连和重生时丢弃旧代次报文并清空相应历史。不同世界内相同的运行时 ID 不代表同一个网络实体。
+
+对已按固定步长推进的世界，用一个 FixedStepClock<Hertz> 记录已完成的模拟步数，Hertz 与模拟频率一致。
+每完成一步只调用一次 Step()，本步所有对象共用返回的 uint64_t tick。不要为计数再次推进物理。
+通过 OnAfterFixedStep 计数时，仅在事件的 Success 为 true 时调用 Step()。一帧可能完成零步或多步。
+仅自行管理可变帧率的宿主需要 Accumulate(seconds, maxSteps)，它返回要执行的步数，超额整步丢弃，
+Fraction() 保留不足一步的余量。每实际完成一步再调用 Step()。Clear() 重置步数和余量。
+发送模拟位姿时读 GetWorldMatrix()。GetPresentationWorldMatrix() 可能含刚体显示插值，时间会有差异。
+
+接收端调用 poses.Push(tick, position, rotation)，位置为以米计的 WorldPoint，朝向为世界空间 Quaternion。
+tick 必须严格递增，位置必须有限，朝向必须可归一化。拒绝时历史保持不变。容量至少 2，满时淘汰最旧样本。
+用连续推进的服务器时间估计减去缓冲延迟得到 renderTick，单位为步。不要仅在新包到达时推进显示时间。
+声明 Pose pose 后调用 poses.Sample(renderTick, pose)。成功时 pose.Position 为双精度线性插值，pose.Rotation 为短弧插值。
+超出历史范围时保持最近端点，历史为空或采样时刻非有限时返回 false 且保留输出。超大 tick 可用
+SampleAt(wholeTick, fraction, pose) 将非负整数步与 [0,1) 的小数分开。空历史与首个 tick 为零可通过 Size() 区分。
+
+Host Start 在 BeginExecution 完成后才调用，初始脚本的 OnCreate、OnInitialized 不能依赖尚未传入的本机玩家编号。
+Host Stop 先于 EndExecution，释放项目状态前应解除脚本对该状态的引用。
+项目在脚本 EarlyUpdate 收集按键边沿和鼠标增量。客户端 Host Tick 在 CompleteInputFrame 和 EndFrame 后执行，
+此时边沿已清除。收到的状态可在下一帧应用。加载预制体或模型放在 Runtime 回调外的 Host Start 或 Tick。
+普通显示节点若直接挂在单位场景根，可用 SetLocalPosition(pose.Position - WorldPoint{}) 和 SetLocalRotation。
+有父变换时先转到父局部空间。运动学刚体在固定步前用 MoveKinematic 提交世界位姿，瞬移用 Teleport。
+让同步根、物理与动画各有明确写入者，避免根运动在同一帧再次推进同步节点。
+独立算法见 Tests/RuntimeStateSyncChecks.cpp，三个独立运行世界间的应用见 Tests/RuntimeStateSyncWorldChecks.cpp。

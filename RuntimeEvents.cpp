@@ -1,0 +1,221 @@
+#include "GRuntime.h"
+#include "GameObject.h"
+#include "Scene.h"
+#include "Components/TransformComponent.h"
+#include <algorithm>
+#include <limits>
+#include <string_view>
+
+namespace GRuntime {
+namespace {
+bool HasWorldRenderer(const GameObjectState& object) {
+    return std::any_of(object.Components.begin(), object.Components.end(), [](const auto& component) {
+        const auto& type = component.Pointer->GetComponentType();
+        return type == typeid(IMeshRendererComponent) || type == typeid(ITerrainVegetationComponent) || type == typeid(ILightComponent) ||
+            type == typeid(IAnimatorComponent);
+    });
+}
+
+bool SubtreeHasWorldRenderer(const GameObjectState& object) {
+    if (HasWorldRenderer(object)) return true;
+    std::vector<const GameObjectState*> pending(object.Children.begin(), object.Children.end());
+    while (!pending.empty()) {
+        const auto* child = pending.back();
+        pending.pop_back();
+        if (HasWorldRenderer(*child)) return true;
+        pending.insert(pending.end(), child->Children.begin(), child->Children.end());
+    }
+    return false;
+}
+
+bool AffectsWorldSnapshot(const GameObjectState& object, SceneNodeEventType type) {
+    switch (type) {
+    case SceneNodeEventType::Create:
+    case SceneNodeEventType::Destroy:
+        // Attach/detach emit per-node events, including each descendant.
+    case SceneNodeEventType::LayerChanged:
+    case SceneNodeEventType::StaticFlagsChanged:
+        return HasWorldRenderer(object);
+    case SceneNodeEventType::Reparent:
+    case SceneNodeEventType::ActiveChanged:
+    case SceneNodeEventType::SiblingOrderChanged:
+        return SubtreeHasWorldRenderer(object);
+    default:
+        return true;
+    }
+}
+}
+
+void Runtime::NotifyTransformChange(GameObjectState& object) {
+    if(object.Initializing||!IsInScene(&object))return;
+    // The setter dirties the physics transform before publishing this event.
+    // Only collider and rigid body edits require a physics structure update.
+    auto& scene=*object.SceneOwner;
+    const auto* screenCanvas=_UICanvasObjects.empty()?nullptr:FindUIScreenCanvasRoot(*object.Object);
+    if(screenCanvas&&screenCanvas!=object.Object)scene.InvalidateUI();
+    if(!screenCanvas||SubtreeHasWorldRenderer(object)||AffectsAnimationBindings(object,true))
+        scene.InvalidateRenderSnapshot(object.ID);
+    else scene.InvalidateVisual();
+    RecordNodeChange(object,SceneNodeEventType::ComponentChanged,nullptr,0,true);
+}
+
+void Runtime::Notify(GameObjectState& object,SceneNodeEventType type,const char* component,std::uint64_t oldParent,
+    bool rendererMaterialsOnly) {
+    if(type==SceneNodeEventType::OperationFailed)_FixedStepFailed=true;
+    if(_ShuttingDown || object.Initializing || !object.SceneOwner) return;
+    if(type==SceneNodeEventType::Destroy) {
+        // Explicit destruction has already set PendingDestroy, and detachment
+        // emits the old scene's removal before clearing its parent/scene data.
+        // Follow committed parents without treating those destruction flags as
+        // membership loss; a merely intended scene on PendingAttach is not enough.
+        const GameObjectState* root=&object;
+        for(;;) {
+            if(root->PendingAttach) return;
+            if(!root->Parent) break;
+            root=root->Parent;
+        }
+        if(root->Object!=object.SceneOwner || Find(root->Object)!=root) return;
+    } else if(!IsInScene(&object)) return;
+    NotifyPhysicsChange(object,type,component);
+    if(type!=SceneNodeEventType::Rename && type!=SceneNodeEventType::TagChanged && type!=SceneNodeEventType::OperationFailed) {
+        const std::string_view componentType = component ? component : "";
+        const bool transform=type==SceneNodeEventType::ComponentChanged&&componentType=="GRuntime.Transform";
+        const bool mesh=type==SceneNodeEventType::ComponentChanged&&componentType=="GRuntime.Mesh";
+        const bool materials=rendererMaterialsOnly&&type==SceneNodeEventType::ComponentChanged&&
+            componentType=="GRuntime.MeshRenderer";
+        const auto* screenCanvas = transform && !_UICanvasObjects.empty() ? FindUIScreenCanvasRoot(*object.Object) : nullptr;
+        if (screenCanvas && screenCanvas != object.Object)
+            object.SceneOwner->InvalidateUI();
+        if(componentType=="GRuntime.RectTransform" || componentType=="GRuntime.Canvas" ||
+           componentType=="GRuntime.Image" || componentType=="GRuntime.Text" ||
+           componentType=="GRuntime.Button") {
+            object.SceneOwner->InvalidateUI();
+            // Removing the last UI component can make a dormant mesh eligible
+            // for incremental activation, even when extraction gave it no slot.
+            if(type==SceneNodeEventType::ComponentRemoved && object.BuiltinTransform &&
+               object.Components.size()==4 && !object.Object->IsActiveInHierarchy() &&
+               object.Object->GetComponent<IMeshComponent>() && object.Object->GetComponent<IMeshRendererComponent>())
+                object.SceneOwner->InvalidateRenderSnapshot();
+        } else {
+            // Keep the viewport event for editor overlays even when this edit
+            // leaves the shared world geometry, lighting and shadows intact.
+            bool worldChanged = screenCanvas ? SubtreeHasWorldRenderer(object) : AffectsWorldSnapshot(object, type);
+            if (!worldChanged && (type == SceneNodeEventType::Create || type == SceneNodeEventType::Destroy ||
+                type == SceneNodeEventType::Reparent || screenCanvas)) {
+                // An animator can bind to nodes outside its own hierarchy.
+                // The bound bone may only have its intrinsic Transform.
+                worldChanged=AffectsAnimationBindings(object,screenCanvas||type==SceneNodeEventType::Reparent);
+            }
+            if(worldChanged) {
+                // A plain mesh leaf has no child renderers, animation, lights or
+                // vegetation to rediscover when toggling its own active state.
+                const bool rendererChanged=materials||(type==SceneNodeEventType::ActiveChanged&&
+                    object.Children.empty()&&object.Components.size()==3&&object.BuiltinTransform&&
+                    object.Object->GetComponent<IMeshComponent>()&&object.Object->GetComponent<IMeshRendererComponent>());
+                const auto kind=mesh?RenderObjectChangeKind::Mesh:
+                    (rendererChanged?RenderObjectChangeKind::Renderer:RenderObjectChangeKind::Transform);
+                object.SceneOwner->InvalidateRenderSnapshot(transform||mesh||rendererChanged?object.ID:0,kind);
+            } else object.SceneOwner->InvalidateVisual();
+            if (!_UICanvasObjects.empty() &&
+                (type==SceneNodeEventType::Create || type==SceneNodeEventType::Destroy ||
+                 type==SceneNodeEventType::Reparent || type==SceneNodeEventType::ActiveChanged ||
+                 type==SceneNodeEventType::SiblingOrderChanged))
+                object.SceneOwner->InvalidateUI();
+        }
+    }
+    RecordNodeChange(object,type,component,oldParent);
+}
+
+void Runtime::RecordNodeChange(GameObjectState& object,SceneNodeEventType type,const char* component,
+    std::uint64_t oldParent,bool builtinTransform) {
+    const auto authoringBatch=_ConstructionDepth?_ConstructionAuthoringBatch:_CommandAuthoringBatch;
+    object.SceneOwner->RecordAuthoringChange(object.ID,type,component,authoringBatch,builtinTransform);
+    if(object.HasPropertyObservers)MarkObjectPropertiesChanged(object.ID,RuntimePropertyChange::Authored);
+    // A listener registered after this edit never receives its notification.
+    if(_Listeners.empty())return;
+    // 通知失败不能破坏已提交的对象/组件状态，事件本身不借用节点或组件指针。
+    try {
+        SceneNodeEvent event;
+        event.Type=type;
+        event.SceneID=object.SceneOwner->GetInstanceID();
+        event.ObjectID=object.ID;
+        event.ParentID=object.Parent?object.Parent->ID:0;
+        event.OldParentID=oldParent;
+        event.Name=object.Name;
+        if(component)event.ComponentType=component;
+        if(type==SceneNodeEventType::OperationFailed) event.Error="Deferred operation no longer satisfies hierarchy/transform constraints";
+        _Events.push_back({++_EventSequence,std::move(event),builtinTransform});
+    } catch (...) {}
+}
+bool Runtime::RegisterListener(IRuntimeListener* listener) {
+    if(!listener || _ShuttingDown || _NextListener==std::numeric_limits<std::uint64_t>::max()) return false;
+    for(const auto& entry:_Listeners) if(entry.second.Pointer==listener) return false;
+    _Listeners.emplace(++_NextListener,Listener{listener,_EventSequence,_AnimationSequence});
+    return true;
+}
+void Runtime::UnregisterListener(IRuntimeListener* listener) {
+    for(auto it=_Listeners.begin();it!=_Listeners.end();) {
+        if(it->second.Pointer==listener) it=_Listeners.erase(it);else ++it;
+    }
+}
+void Runtime::DispatchEvents() {
+    // 固定本轮批次；回调产生的新通知保留到下一次 Update，避免无限递归派发。
+    std::deque<EventRecord> batch;
+    batch.swap(_Events);
+    struct NodeListener {std::uint64_t ID;IRuntimeListener* Pointer;std::uint64_t AfterSequence;};
+    std::vector<NodeListener> nodeListeners;
+    const auto lastListener=_NextListener;
+    if(!batch.empty()) {
+        nodeListeners.reserve(_Listeners.size());
+        for(const auto& [id,listener]:_Listeners)
+            nodeListeners.push_back({id,listener.Pointer,listener.AfterSequence});
+    }
+    // Keep the fixed built-in component name out of each queued record. The
+    // dispatched value still carries an owned string for callers that copy it.
+    std::string transformType;
+    for(auto& record:batch) {
+        if(std::any_of(_ParkedScenes.begin(),_ParkedScenes.end(),[&](const auto* scene) {
+            return scene->GetInstanceID()==record.Event.SceneID;
+        }))continue;
+        if(record.BuiltinTransform) {
+            try {
+                if(transformType.empty())transformType=TransformComponent::TypeName;
+            } catch (...) {continue;}
+            record.Event.ComponentType.swap(transformType);
+        }
+        RuntimeOperation operation(*this);
+        // A registration made by this batch starts after its newest sequence.
+        // Listener IDs never repeat. Resolve by ID after any change to the
+        // registrations, since an earlier callback can unregister a listener.
+        for(const auto& listener:nodeListeners) {
+            if(record.Sequence<=listener.AfterSequence)continue;
+            IRuntimeListener* target;
+            if(_NextListener!=lastListener || _Listeners.size()!=nodeListeners.size()) {
+                const auto found=_Listeners.find(listener.ID);
+                if(found==_Listeners.end())continue;
+                target=found->second.Pointer;
+            } else target=listener.Pointer;
+            try {target->OnSceneNodeEvent(record.Event);} catch (...) {}
+        }
+        if(record.BuiltinTransform)record.Event.ComponentType.swap(transformType);
+    }
+    // Snapshot identities before calling listeners; callbacks may unsubscribe or
+    // request deferred destruction. Clear first so newly invalidated poses wait
+    // for the next boundary rather than recursively notifying this one.
+    std::vector<std::uint64_t> visualScenes;
+    for(std::size_t index=0;index<GetSceneCount();++index)
+        if(auto* scene=dynamic_cast<Scene*>(GetScene(index));scene&&scene->TakeVisualInvalidation())
+            visualScenes.push_back(scene->GetInstanceID());
+    for(const auto sceneID:visualScenes) {
+        if(!Find(sceneID))continue;
+        std::vector<std::uint64_t> listeners;
+        for(const auto& entry:_Listeners)listeners.push_back(entry.first);
+        RuntimeOperation operation(*this);
+        for(const auto id:listeners) {
+            const auto found=_Listeners.find(id);
+            if(found==_Listeners.end())continue;
+            try {found->second.Pointer->OnSceneVisualChanged(sceneID);}catch(...) {}
+        }
+    }
+}
+}
