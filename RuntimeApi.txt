@@ -36,7 +36,7 @@ GameLogic 工厂通过接收 IGRuntime* 的构造函数创建 Script 和 Module 
 实例借用当前执行会话的 Runtime。脚本工厂在调用构造函数前绑定所属 GameObject。
 构造函数只绑定实例状态。脚本依赖同批装配结果的逻辑放在 OnInitialized，
 模块查找其他模块的逻辑放在 Initialize 或之后的阶段。
-GameLogic 的创建回调显式接收 Runtime 指针。当前 Runtime ABI 为 7，脚本模块 ABI 为 18，宿主和项目动态库须使用匹配的 SDK 重新构建。
+GameLogic 的创建回调显式接收 Runtime 指针。当前 Runtime ABI 为 8，脚本模块 ABI 为 19，宿主和项目动态库须使用匹配的 SDK 重新构建。
 
 脚本执行域与回调
 每个 Runtime 默认使用 ScriptExecutionDomain::Standalone。宿主在所属线程、执行已停止且 Runtime 空闲时调用 SetScriptExecutionDomain(domain, error)，用 GetScriptExecutionDomain() 查询。非法值、构造或执行期间的设置返回 false 并保留原值。EndExecution 后保留当前选择。
@@ -86,7 +86,7 @@ SetSiblingIndex 同步调整当前父节点内的顺序，超界放到末尾，�
 创建对象立即分配可用接口，但其挂载在遍历结束后执行；添加组件立即登记，当前遍历快照不包含新项。
 延迟操作返回 true 表示请求已接受；执行时再次校验，约束失效通过 OperationFailed 事件报告。
 AdvanceFrame(deltaSeconds, fixedStepCount, fixedDeltaSeconds) 是宿主唯一完整帧入口：
-全体 EarlyUpdate → 0～多次（OnBeforeFixedStep → 模块和组件 FixedUpdate → Jolt 模拟/回写/碰撞通知 → OnAfterFixedStep）→ 表现插值 → 全体 Update
+全体 EarlyUpdate → 0～多次（OnBeforeFixedStep → 模块和组件 FixedUpdate → 当前物理后端模拟/回写/碰撞通知 → OnAfterFixedStep）→ 表现插值 → 全体 Update
 → 独立 Animator 求值/IK/RootMotion/动画通知 → 全体 LateUpdate → 场景和属性通知。
 EarlyUpdate 是 GameSprout 自定义的帧前置脚本回调；LateUpdate 使用 Unity 同名约定。
 Update(delta) 等价于 AdvanceFrame(delta,0,0)；FixedUpdate(delta) 是独立固定步入口，
@@ -262,6 +262,13 @@ RenderCamera.Position 为 WorldPoint，View 为绝对 Mat4d。RenderedCamera.Vie
 RelativeViewProjection 的输入为相对 Camera.Position 的位移。相机移动只切换视图的相对坐标，不改写场景节点。
 Runtime.RendererGPU 使用实际 GRHI/Metal 离屏像素验证矩阵/纹理/sRGB、四种属性布局、depth、法线、负/零缩放、grid/resize与缓存。
 
+项目物理后端
+RuntimeProjectSettings.PhysicsBackend 新建时采用 GRuntime::DefaultPhysicsBackend。编译目标为 macOS 时选 PhysicsBackend::Jolt，其他目标（包括 iOS）选 PhysicsBackend::PhysX（NVIDIA PhysX CPU）。显式项目值优先，裁剪掉默认引擎时不会自动改选。每个 Runtime 独立选择，同一进程可并存不同后端。
+在所属线程用 SetProjectSettings 应用设置。后端非法、未编入或无法初始化时返回 false 并写入 error，保留全部原设置。首次使用物理前即使使用默认值也应检查设置结果。
+通过 dynamic_cast<const IPhysicsBackendProbe*>(&runtime) 取得可选接口，调用 IsPhysicsBackendAvailable(backend,error) 可独立检查候选后端，无需改变当前设置。它会实际探测初始化能力，不应在每帧调用。
+执行停止后，在所属线程的安全点用 CanApplyProjectSettings 预检整份设置，再用 SetProjectSettings 立即切换。此前的查询、碰撞调试绘制和烹制器获取都不阻止切换。执行期间、构造中和回调重入时拒绝切换。
+切换保留场景、未保存的编辑、组件和订阅，释放旧物理世界和缓存。下次同步、查询、调试绘制或开始播放时按需重建。已复制的静态烹制函数保持原格式，新任务须重新获取烹制器。详细调用和缓存规则见 Physics/PhysicsBackends.md。
+
 项目抗锯齿
 RuntimeProjectSettings.AntiAliasing 使用 AntiAliasingMode，默认 Off。SSAA2x 水平采样两次，SSAA4x 使用 2×2 网格。ValidateProjectSettings 和 SetProjectSettings 拒绝其他枚举值，失败后保留原设置。成功后各视口从下一次绘制开始使用新设置。
 主画面按项目档位渲染。RGBA16F 和 D32_FLOAT 临时目标合计最多 192 MiB，单边不超过 8192 像素。超限或无法分配时按 SSAA4x、SSAA2x、Off 的顺序逐档降低，不写回项目。场景内容、相机距离和植被数量均不参与选档。
@@ -359,7 +366,8 @@ Linux 无图形服务器
 然后执行 cmake --build <build> --target GRuntime。默认生成 <build>/sdk/libGRuntime.so。
 可用 GRUNTIME_OUTPUT_DIRECTORY 显式指定输出目录。离线构建用 FETCHCONTENT_SOURCE_DIR_GAMESPROUT_JOLT 指向
 与 GPhysics/CMakeLists.txt 固定版本一致的 Jolt 源码根目录，该目录下需有 Build/CMakeLists.txt 和 Jolt/。
-服务器沿用相同公共 ABI 和完整模拟实现，静态链接 GPhysics 与 Jolt。构建需 GRHI 公共头，无需 GRHI 或 SDL 动态库。
+启用 PhysX 时，离线构建还需以 FETCHCONTENT_SOURCE_DIR_GAMESPROUT_PHYSX 指向包含 physx/include 的 SDK 源码根目录。
+GPHYSICS_ENABLE_JOLT 和 GPHYSICS_ENABLE_PHYSX 控制编入的后端，至少启用一个。服务器沿用相同公共 ABI 和模拟实现，静态链接 GPhysics 和所选 CPU 后端。构建需 GRHI 公共头，无需 GRHI 或 SDL 动态库。
 创建窗口或离屏视口会失败并写入错误。宿主消费预建 SDK 时同样传入 GAMESPROUT_SERVER_ONLY=ON，
 以 GRUNTIME_BINARY_DIRECTORY 指向库目录并调用 GRuntimeDeploy。Tracy 默认关闭，启用时随库部署。
 打开 GRUNTIME_BUILD_TESTS 后，运行 Runtime.ServerOnly 检查独立部署与物理步进，
@@ -369,7 +377,7 @@ Linux 无图形服务器
 GRuntimeExport.h 的 inline Export(dlPath) 接受 UTF-8 动态库目录。
 按平台寻找 GRuntime.dll、libGRuntime.dylib 或 libGRuntime.so，
 动态加载先校验 GetGRuntimeAbiVersion 与 RuntimeABIVersion，再通过 CreateGRuntime 创建实例。工厂为 C 链接、noexcept。
-RuntimeProjectSettings.AntiAliasing 及外置植被资源接口属于当前 SDK。宿主、Runtime、资源提供方和 GameLogic 须同步重建。
+RuntimeProjectSettings.PhysicsBackend、AntiAliasing 及外置植被资源接口属于当前 SDK。宿主、Runtime、资源提供方和 GameLogic 须同步重建。
 缺少版本入口或版本不符时，Export 返回 nullptr，加载错误为 IncompatibleRuntimeAbi。MSVC 还校验 STL 和 CRT 选项。
 导出使用 GRUNTIME_API/GRUNTIME_CALL，匹配 CMake 的
 GRUNTIME_EXPORTS，避免和 Foundation/GRHI 宏冲突。

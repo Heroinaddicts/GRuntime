@@ -1,12 +1,15 @@
 #include "GameObject.h"
 #include "GRuntime.h"
 #include "Physics/MeshColliderGeometry.h"
+#include "Physics/PhysicsBackend.h"
 #include "Physics/RuntimePhysicsSystem.h"
 #include "Scene.h"
 #include <string_view>
+#include <utility>
 
 namespace GRuntime {
 namespace {
+template<GPhysics::PhysicsBackend Backend>
 bool CookMeshCollision(const MeshCollisionBakeInput &input, CookedMeshCollisionData &output,
                        std::string &error) {
     output={};
@@ -17,13 +20,38 @@ bool CookMeshCollision(const MeshCollisionBakeInput &input, CookedMeshCollisionD
         return false;
     }
     std::string unsupported;
-    GPhysics::CookMeshArtifact(geometry,false,output.Triangle,unsupported);
-    GPhysics::CookMeshArtifact(geometry,true,output.Convex,unsupported);
+    GPhysics::CookMeshArtifact(geometry,false,output.Triangle,unsupported,Backend);
+    GPhysics::CookMeshArtifact(geometry,true,output.Convex,unsupported,Backend);
     return true;
 }
 }
 MeshCollisionCooker Runtime::GetMeshCollisionCooker() const {
-    return {&CookMeshCollision,GPhysics::MeshArtifactFormat()};
+    std::string error;
+    if (!EnsurePhysicsBackend(error)) return {};
+    const auto backend = NativePhysicsBackend(_ProjectSettings.PhysicsBackend);
+    const auto format = GPhysics::MeshArtifactFormat(backend);
+    if (!format) return {};
+    switch (backend) {
+    case GPhysics::PhysicsBackend::Jolt: return {&CookMeshCollision<GPhysics::PhysicsBackend::Jolt>,format};
+    case GPhysics::PhysicsBackend::PhysX: return {&CookMeshCollision<GPhysics::PhysicsBackend::PhysX>,format};
+    }
+    return {};
+}
+bool Runtime::EnsurePhysicsBackend(std::string& error) const {
+    if (!IsOwnerThread() || _ShuttingDown) {
+        error = "Physics requires a live Runtime on its owner thread";
+        return false;
+    }
+    if (_PhysicsBackendReady) return true;
+    if (!IsPhysicsBackendAvailable(_ProjectSettings.PhysicsBackend,error)) return false;
+    _PhysicsBackendReady = true;
+    return true;
+}
+bool Runtime::EnsurePhysicsSystem(std::string& error) {
+    if (!EnsurePhysicsBackend(error)) return false;
+    if (!_PhysicsSystem)
+        _PhysicsSystem = new RuntimePhysicsSystem(*this, NativePhysicsBackend(_ProjectSettings.PhysicsBackend));
+    return true;
 }
 void Runtime::InvalidatePhysicsTransform(const GameObjectState& object) {
     if (_PhysicsSystem && object.SceneOwner)
@@ -61,8 +89,7 @@ bool Runtime::SynchronizePhysics(std::string& error) {
     RefreshObservedScriptProperties();DispatchObjectPropertyChanges();return true;
 }
 bool Runtime::PreparePhysics(std::string &error) {
-    if (!_PhysicsSystem)
-        _PhysicsSystem = new RuntimePhysicsSystem(*this);
+    if (!EnsurePhysicsSystem(error)) return false;
     RuntimeOperation operation(*this);
     return _PhysicsSystem->Prepare(error);
 }
@@ -75,11 +102,9 @@ void Runtime::ResetPhysicsPresentation(std::uint64_t scene,const GameObjectState
 bool Runtime::StepPhysics(float delta) {
     if (!_ScriptExecutionEnabled)
         return false;
-    if (!_PhysicsSystem)
-        _PhysicsSystem = new RuntimePhysicsSystem(*this);
     std::string error;
     RuntimeOperation operation(*this);
-    const bool success = _PhysicsSystem->Step(delta, error);
+    const bool success = EnsurePhysicsSystem(error) && _PhysicsSystem->Step(delta, error);
     if (!success && error != _LastPhysicsError) {
         _LastPhysicsError = error;
         for (Scene *scene : _Scenes) {
@@ -96,12 +121,23 @@ bool Runtime::StepPhysics(float delta) {
     // Repeated diagnostics are coalesced, but every step has its own result.
     return success;
 }
+void Runtime::DiscardPhysicsBackend() {
+    // Detach before clearing published transforms so invalidation cannot touch
+    // a retiring world. Contacts are delivered synchronously. Only diagnostics
+    // from failed physics steps can still be in the scene notification queue.
+    delete std::exchange(_PhysicsSystem, nullptr);
+    _LastPhysicsError.clear();
+    std::erase_if(_Events, [](const EventRecord &record) {
+        return record.Event.Type == SceneNodeEventType::OperationFailed &&
+               record.Event.ComponentType == "GRuntime.Physics";
+    });
+    ++_PhysicsBackendRevision;
+}
 void Runtime::ResetPhysics(bool releaseSystem) {
+    if (_PhysicsSystem) _PhysicsSystem->Reset();
     if (releaseSystem) {
         delete _PhysicsSystem;
         _PhysicsSystem = nullptr;
-    } else if (_PhysicsSystem) {
-        _PhysicsSystem->Reset();
     }
     _LastPhysicsError.clear();
 }
@@ -115,12 +151,11 @@ bool Runtime::Raycast(IScene *scene, const WorldRay &ray, double distance, Physi
                       const PhysicsQuerySettings &settings, std::string &error) {
     hit = {};
     error.clear();
-    if (_ShuttingDown || _ConstructionDepth) {
-        error = "Physics queries are unavailable during construction or shutdown";
+    if (!IsOwnerThread() || _ShuttingDown || _ConstructionDepth) {
+        error = "Physics queries require the Runtime owner thread outside construction and shutdown";
         return false;
     }
-    if (!_PhysicsSystem)
-        _PhysicsSystem = new RuntimePhysicsSystem(*this);
+    if (!EnsurePhysicsSystem(error)) return false;
     RuntimeOperation operation(*this);
     return _PhysicsSystem->Raycast(scene, ray, distance, hit, settings, error);
 }
@@ -132,9 +167,8 @@ bool Runtime::CastShape(IScene *scene, const PhysicsQueryShape &shape, Vector3d 
         error = "Shape queries require the Runtime owner thread outside construction and shutdown";
         return false;
     }
+    if (!EnsurePhysicsSystem(error)) return false;
     RuntimeOperation operation(*this);
-    if (!_PhysicsSystem)
-        _PhysicsSystem = new RuntimePhysicsSystem(*this);
     return _PhysicsSystem->CastShape(scene, shape, displacement, hits, settings, error);
 }
 } // namespace GRuntime

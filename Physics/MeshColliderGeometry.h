@@ -6,7 +6,7 @@ namespace GRuntime {
 // CPU-only decoding shared by simulation and debug geometry. Input is already
 // prepared mesh bytes; neither path opens source assets or depends on GRHI.
 // Unity-style world coordinates do not require a second vertex/index conversion
-// for Jolt. Authored triangle fronts retain their numerical cross-product normal.
+// for GPhysics. Authored triangle fronts retain their numerical cross-product normal.
 bool DecodeMeshColliderGeometry(const MeshRenderData &,GPhysics::MeshGeometry &,std::string &error);
 bool DecodeMeshColliderGeometry(const MeshCollisionBakeInput &,GPhysics::MeshGeometry &,std::string &error);
 // Bake the complete invertible affine transform, including mirror/nonuniform

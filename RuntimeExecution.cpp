@@ -10,6 +10,9 @@ bool Runtime::BeginExecution(std::string& error) {
     if(IsExecuting()||_ShuttingDown||_ScriptExecutionEnabled||_ConstructionDepth||!_ActiveGameModules.empty()) {
         error="Runtime is busy or gameplay execution is already active";return false;
     }
+    // Fail before running module or script initialization if the default or
+    // configured backend cannot start on this host.
+    if(!EnsurePhysicsBackend(error))return false;
     bool success=false;
     try {
         success=StartGameModules(error)&&SetScriptExecutionState(true,error);

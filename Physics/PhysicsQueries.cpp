@@ -108,15 +108,8 @@ RuntimePhysicsSystem::SceneWorld *RuntimePhysicsSystem::QueryWorld(IScene *scene
         }
         return found->second;
     }
-    auto *&world = _Worlds[scene->GetInstanceID()];
-    if (!world) {
-        world = new SceneWorld;
-        if (!world->Backend.Initialize(error, &_CookedMeshes)) {
-            delete world;
-            world = nullptr;
-            return nullptr;
-        }
-    }
+    auto *world = EnsureWorld(scene, error);
+    if (!world) return nullptr;
     // Queries in edit mode synchronize geometry, but neither integrate time nor
     // publish simulated poses or collision notifications.
     return Synchronize(scene, *world, 0, error) ? world : nullptr;

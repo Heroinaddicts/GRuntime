@@ -9,6 +9,7 @@
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
+#include <string_view>
 
 namespace {
 void Check(bool condition,const std::string& message){if(!condition)throw std::runtime_error(message);}
@@ -58,7 +59,12 @@ int main(int argc,char** argv) {
     using namespace GRuntime;
     IGRuntime* runtime=nullptr;IRuntimeViewport* renderer=nullptr;Provider provider;std::string error;
     try {
-        Check(argc==2,"Pass SDK binary directory");runtime=Export(argv[1]);Check(runtime,"Cannot load Runtime");
+        Check(argc==3&&(std::string_view(argv[2])=="Jolt"||std::string_view(argv[2])=="PhysX"),
+              "Pass SDK binary directory and Jolt or PhysX");
+        runtime=Export(argv[1]);Check(runtime,"Cannot load Runtime");
+        auto project=runtime->GetProjectSettings();
+        project.PhysicsBackend=std::string_view(argv[2])=="Jolt"?PhysicsBackend::Jolt:PhysicsBackend::PhysX;
+        Check(runtime->SetProjectSettings(project,error),error);
         renderer=runtime->CreateOffscreenRenderer(1200,600,&provider,error);
         if(!renderer){delete runtime;std::cout<<"SKIP collider GPU unavailable: "<<error<<'\n';return 77;}
         auto* scene=runtime->CreateScene("Collider debug scene");
@@ -75,6 +81,8 @@ int main(int argc,char** argv) {
         auto* convex=convexObject->AddComponent<IMeshColliderComponent>();Check(convex&&convex->SetShape({MeshReference,true}),"Convex collider fixture");
         ColliderDebugOptions options;DebugDrawList draw;
         Check(renderer->AppendColliderWireframes(scene,options,draw)&&draw.Lines.empty(),"Unselected default drew every collider");
+        auto other=project;
+        other.PhysicsBackend=project.PhysicsBackend==PhysicsBackend::Jolt?PhysicsBackend::PhysX:PhysicsBackend::Jolt;
         options.SelectedObjectID=boxObject->GetInstanceID();
         Check(renderer->AppendColliderWireframes(scene,options,draw)&&draw.Lines.size()==12,"Selected Box must have twelve exact edges without a MeshRenderer");
         for(const auto& line:draw.Lines)Check(Near(std::fabs(line.From.X+4),.5f)&&Near(std::fabs(line.From.Y),.75f)&&Near(std::fabs(line.From.Z),.5f),"Box wire does not match its shape");
@@ -89,6 +97,20 @@ int main(int argc,char** argv) {
         const auto loads=provider.MeshLoads;
         for(unsigned pass=0;pass<3;++pass){draw={};Check(renderer->AppendColliderWireframes(scene,options,draw),renderer->GetLastError());}
         Check(provider.MeshLoads==loads,"Repeated debug draw reloaded unchanged mesh");
+        auto* probe=dynamic_cast<const IPhysicsBackendProbe*>(runtime);
+        Check(probe,"Missing backend probe");
+        if(probe->IsPhysicsBackendAvailable(other.PhysicsBackend,error)) {
+            for(const auto* settings:{&other,&project}) {
+                Check(runtime->SetProjectSettings(*settings,error),error);
+                draw={};
+                Check(renderer->AppendColliderWireframes(scene,options,draw)&&draw.Lines.size()==6,
+                      "Switching backend lost the cached collider's actual hull");
+                Check(provider.MeshLoads==loads,"Switching physics reloaded unchanged rendering resources");
+            }
+        } else {
+            Check(!runtime->SetProjectSettings(other,error)&&!error.empty()&&runtime->GetProjectSettings()==project,
+                  "An unavailable backend changed live debug settings");
+        }
         convexObject->GetTransform()->SetLocalScale({-2,1,.5f});
         draw={};Check(renderer->AppendColliderWireframes(scene,options,draw)&&draw.Lines.size()==6,"Mirrored nonuniform convex debug transform failed");
         for(const auto& line:draw.Lines)Check(line.From.X>=2.79f&&line.From.X<=5.21f&&line.From.Z>=-.26f&&line.From.Z<=.31f,"Cooked hull world transform is wrong");

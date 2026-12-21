@@ -3,8 +3,8 @@
 #include <iostream>
 #include <stdexcept>
 
-static_assert(GRuntime::ScriptModuleAPI{}.Version >= 18,
-    "Targeted native scripts and lifecycle dispatch require GameLogic ABI 18");
+static_assert(GRuntime::ScriptModuleAPI{}.Version >= 19,
+    "Physics backend settings require GameLogic ABI 19");
 
 static void Check(bool condition,const char* error) {if(!condition) throw std::runtime_error(error);}
 #include "RuntimeScriptFieldRestoreChecks.h"

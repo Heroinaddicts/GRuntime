@@ -10,7 +10,7 @@
 namespace GRuntime {
 class RuntimePhysicsSystem {
   public:
-    explicit RuntimePhysicsSystem(Runtime &runtime) : _Runtime(runtime) {}
+    RuntimePhysicsSystem(Runtime &runtime, GPhysics::PhysicsBackend backend) : _Runtime(runtime), _Backend(backend) {}
     ~RuntimePhysicsSystem();
     bool Prepare(std::string &error);
     bool Step(float deltaSeconds, std::string &error);
@@ -78,6 +78,7 @@ class RuntimePhysicsSystem {
     uint64_t _NextMeshRevision=0;
     bool AppendMeshCollider(BodyRequest &,MeshColliderComponent &,GPhysics::Shape &,const Mat4 &,std::string &);
     Runtime &_Runtime;
+    const GPhysics::PhysicsBackend _Backend;
     GPhysics::MeshCookCache _CookedMeshes;
     std::map<uint64_t, SceneWorld *> _Worlds;
     std::map<std::tuple<uint64_t, uint64_t, uint64_t>, uint64_t> _ColliderKeys;
@@ -89,6 +90,7 @@ class RuntimePhysicsSystem {
     std::map<std::pair<std::string,uint64_t>,uint64_t> _ResourceRevisions;
     std::map<std::pair<std::string, uint64_t>, PhysicsMaterialData> _Materials;
     void SyncResources();
+    SceneWorld *EnsureWorld(IScene *scene, std::string &error);
     IComponent *ResolveComponent(uint64_t object, uint64_t component, bool requireInitialized = true) const;
     PhysicsColliderState *ResolveCollider(const ColliderIdentity &) const;
     bool BuildRequests(IScene *, SceneWorld &, bool reuseStatic, const std::set<uint64_t> &affectedStaticBodies,

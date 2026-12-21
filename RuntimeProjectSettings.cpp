@@ -1,5 +1,6 @@
 #include "GRuntime.h"
 #include "GameObject.h"
+#include "Physics/PhysicsBackend.h"
 #include "Scene.h"
 #include <algorithm>
 
@@ -9,10 +10,20 @@ const std::string& Runtime::TagName(std::uint64_t id) const {
     static const std::string empty;
     return found==_TagNames.end()?empty:found->second;
 }
+bool Runtime::IsPhysicsBackendAvailable(PhysicsBackend backend,std::string& error) const {
+    return GPhysics::IsBackendAvailable(NativePhysicsBackend(backend),error);
+}
 bool Runtime::CanApplyProjectSettings(const RuntimeProjectSettings& input,std::string& error) const {
     error.clear();
+    if(!IsOwnerThread()) {error="Apply project settings on the Runtime owner thread";return false;}
     if(IsExecuting() || IsConstructing() || _ShuttingDown) {error="Cannot replace project settings inside a Runtime operation";return false;}
     if(!ValidateProjectSettings(input,error))return false;
+    if(input.PhysicsBackend!=_ProjectSettings.PhysicsBackend &&
+       (_ScriptExecutionEnabled || !_ActiveGameModules.empty() || _StartingScripts || _InvokingScript ||
+        _DispatchingLog || _NotifyingInputViewport || _DiscardingScriptPosts)) {
+        error="Change PhysicsBackend only when execution is stopped and Runtime is outside callbacks";
+        return false;
+    }
     if(input.NextTagID<_ProjectSettings.NextTagID){error="Tag identity high-water mark cannot move backwards";return false;}
     std::set<std::uint64_t> defined;
     for(const auto& tag:input.Tags) {
@@ -23,14 +34,16 @@ bool Runtime::CanApplyProjectSettings(const RuntimeProjectSettings& input,std::s
     }
     for(const auto& entry:_TaggedObjects)
         if(!entry.second.empty() && !defined.count(entry.first)) {error="Cannot remove a Tag referenced by a live object";return false;}
-    return true;
+    // Preflight does not create, replace, or mark any live Runtime world.
+    return (_PhysicsBackendReady && input.PhysicsBackend==_ProjectSettings.PhysicsBackend) ||
+           IsPhysicsBackendAvailable(input.PhysicsBackend,error);
 }
 bool Runtime::SetProjectSettings(const RuntimeProjectSettings& input,std::string& error) {
     if(!CanApplyProjectSettings(input,error))return false;
     std::map<std::uint64_t,std::string> names;
     std::map<std::string,std::uint64_t> identities;
     for(const auto& tag:input.Tags) {names.emplace(tag.ID,tag.Name);identities.emplace(tag.Name,tag.ID);}
-    if(input==_ProjectSettings)return true;
+    if(input==_ProjectSettings){_PhysicsBackendReady=true;return true;}
     // Build every allocating value before publication. Matrices are consumed on
     // the next physics synchronization; ray query masks remain independent.
     RuntimeProjectSettings candidate=input;
@@ -39,7 +52,11 @@ bool Runtime::SetProjectSettings(const RuntimeProjectSettings& input,std::string
         const auto next=names.find(entry.first);
         if(next!=names.end() && next->second!=entry.second)renamed.push_back(entry.first);
     }
+    // All validation and allocating setup precede retirement of the previous
+    // backend. No scene traversal, provider callback or immediate recooking.
+    if(candidate.PhysicsBackend!=_ProjectSettings.PhysicsBackend)DiscardPhysicsBackend();
     std::swap(_ProjectSettings,candidate);_TagNames.swap(names);_TagIDs.swap(identities);
+    _PhysicsBackendReady=true;
     for(const auto id:renamed) {
         const auto found=_TaggedObjects.find(id);
         if(found!=_TaggedObjects.end())for(const auto objectID:found->second)

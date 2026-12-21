@@ -20,7 +20,7 @@ bool RuntimePhysicsSystem::AppendMeshCollider(BodyRequest &request,MeshColliderC
             std::vector<std::uint8_t> bytes;
             std::string loadError;
             if(_Provider->LoadMeshCollision(settings.Mesh,settings.Convex,bytes,loadError) && !bytes.empty() &&
-                prepared.Mesh.Restore(bytes,settings.Convex,loadError))
+                prepared.Mesh.Restore(bytes,settings.Convex,loadError,_Backend))
                 prepared.Revision=++_NextMeshRevision;
             _ResourceRevisions[sourceKey]=_Provider->GetResourceRevision(settings.Mesh);
         }

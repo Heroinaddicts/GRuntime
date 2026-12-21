@@ -2,6 +2,7 @@
 #include "GRuntime.h"
 #include "GameObject.h"
 #include "Physics/PhysicsConversions.h"
+#include "Physics/PhysicsBackend.h"
 #include "Physics/MeshColliderGeometry.h"
 #include "Api/RuntimeColliderMath.h"
 #include <algorithm>
@@ -106,7 +107,8 @@ Renderer::ColliderMeshWire* Renderer::ColliderMesh(IColliderComponent& collider,
             for(const auto point:mesh->Positions)source.Vertices.push_back(PhysicsVector(point));
             source.Indices=mesh->Indices;
             if(TransformMeshColliderGeometry(source,relative,transformed,cached.Error)
-                &&GPhysics::CookMeshGeometry(transformed,convex,cooked,cached.Error)) {
+                &&GPhysics::CookMeshGeometry(transformed,convex,cooked,cached.Error,
+                    NativePhysicsBackend(_Runtime.GetProjectSettings().PhysicsBackend))) {
                 std::set<std::pair<std::uint32_t,std::uint32_t>> edges;
                 for(std::size_t triangle=0;triangle<cooked.Indices.size();triangle+=3) {
                     for(unsigned edge=0;edge<3;++edge) {
@@ -125,10 +127,16 @@ Renderer::ColliderMeshWire* Renderer::ColliderMesh(IColliderComponent& collider,
 
 bool Renderer::AppendColliderWireframes(IScene* scene,const ColliderDebugOptions& options,DebugDrawList& draw) {
     if(!BeginQuery(scene))return false;
+    std::string error;
+    if(!_Runtime.EnsurePhysicsBackend(error))return Fail(error);
     if(draw.Lines.size()>DebugVertexLimit/2||draw.Triangles.size()>DebugVertexLimit/3
        ||draw.Lines.size()*2+draw.Triangles.size()*3>DebugVertexLimit)return Fail("Existing debug draw exceeds vertex limit");
     ColliderQueryScope query(_Rendering);RuntimeOperation operation(_Runtime);
     try {
+        if(_ColliderBackendRevision!=_Runtime._PhysicsBackendRevision) {
+            _ColliderMeshes.clear();
+            _ColliderBackendRevision=_Runtime._PhysicsBackendRevision;
+        }
         SyncRevision();
         IGameObject* selected=nullptr;
         if(options.SelectedObjectID) {

@@ -18,7 +18,7 @@ Camera/render boundary:
 Asset and physics boundaries:
   FBX/OBJ source axes are converted once by the asset pipeline. Unity-exported
   native meshes, transforms, tangent frames and SH coefficients retain Unity values.
-  Jolt vectors/quaternions/angular velocities use the same numeric components.
+  GPhysics vectors/quaternions/angular velocities use the same numeric components.
   Collision mesh indices keep outward faces; odd negative scale reverses winding.
   Animation, bind poses, root motion and IK consume the prepared Unity-space data.
   Optional FBX CameraProperties.ProjectionAxes and LightProperties.LocalDirection

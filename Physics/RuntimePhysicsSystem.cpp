@@ -1,11 +1,51 @@
 #include "RuntimePhysicsSystem.h"
 #include "Components/TransformComponent.h"
 #include "GameObject.h"
+#include <memory>
 #include <set>
 
 namespace GRuntime {
+namespace {
+void ClearBodyState(RigidbodyComponent &body, bool keepPendingVelocity) {
+    if (!keepPendingVelocity || !body.LinearVelocityPending) {
+        body.LinearVelocity = {};
+        body.LinearVelocityPending = false;
+    }
+    if (!keepPendingVelocity || !body.AngularVelocityPending) {
+        body.AngularVelocity = {};
+        body.AngularVelocityPending = false;
+    }
+    body.Force = {};
+    body.Impulse = {};
+    body.HasTeleport = false;
+    body.HasKinematicTarget = false;
+    body.Sleeping = false;
+    body.WakeRequested = false;
+}
+} // namespace
 RuntimePhysicsSystem::~RuntimePhysicsSystem() {
-    Reset();
+    // EndExecution already resets the session. An edit-mode query can also
+    // leave a live world. Retire only its bindings, including inactive nodes,
+    // without traversing unrelated scenes or touching replacement components.
+    for (auto &[scene, world] : _Worlds) {
+        if (!world) continue;
+        for (const auto &[id, record] : world->Bodies) {
+            if (!record.ComponentID) continue;
+            auto *node = _Runtime.Find(id);
+            if (!node) continue;
+            // The published pose belongs to the node even if its Rigidbody
+            // was removed or replaced after the last synchronization.
+            if (auto *transform = dynamic_cast<TransformComponent *>(node->Object->GetTransform()))
+                transform->ClearPhysicsPose();
+            for (const auto &entry : node->Components) {
+                if (entry.Pointer->GetComponentInstanceID() != record.ComponentID) continue;
+                if (auto *body = dynamic_cast<RigidbodyComponent *>(entry.Pointer))
+                    ClearBodyState(*body, true);
+                break;
+            }
+        }
+        delete world;
+    }
 }
 void RuntimePhysicsSystem::InvalidateScene(uint64_t scene) {
     const auto found = _Worlds.find(scene);
@@ -28,6 +68,16 @@ void RuntimePhysicsSystem::ForgetMissingScenes() {
         } else
             ++it;
 }
+RuntimePhysicsSystem::SceneWorld *RuntimePhysicsSystem::EnsureWorld(IScene *scene, std::string &error) {
+    auto *&world = _Worlds[scene->GetInstanceID()];
+    if (!world) {
+        auto next = std::make_unique<SceneWorld>();
+        if (!next->Backend.Initialize(error, &_CookedMeshes, _Backend))
+            return nullptr;
+        world = next.release();
+    }
+    return world;
+}
 bool RuntimePhysicsSystem::Prepare(std::string &error) {
     error.clear();
     ForgetMissingScenes();
@@ -35,15 +85,8 @@ bool RuntimePhysicsSystem::Prepare(std::string &error) {
         IScene *scene = _Runtime.GetScene(i);
         if (!scene->IsSimulationEnabled())
             continue;
-        auto *&world = _Worlds[scene->GetInstanceID()];
-        if (!world) {
-            world = new SceneWorld;
-            if (!world->Backend.Initialize(error, &_CookedMeshes)) {
-                delete world;
-                world = nullptr;
-                return false;
-            }
-        }
+        auto *world = EnsureWorld(scene, error);
+        if (!world) return false;
         if (!Synchronize(scene, *world, 0, error) || !PublishTransforms(*world, false, error))
             return false;
     }
@@ -59,15 +102,8 @@ bool RuntimePhysicsSystem::Step(float delta, std::string &error) {
         IScene *scene = _Runtime.GetScene(i);
         if (!scene->IsSimulationEnabled())
             continue;
-        auto *&world = _Worlds[scene->GetInstanceID()];
-        if (!world) {
-            world = new SceneWorld;
-            if (!world->Backend.Initialize(error, &_CookedMeshes)) {
-                delete world;
-                world = nullptr;
-                return false;
-            }
-        }
+        auto *world = EnsureWorld(scene, error);
+        if (!world) return false;
         if (!Synchronize(scene, *world, delta, error))
             return false;
         // A newly changed world still drains backend removals/Exit events once.
@@ -93,17 +129,8 @@ void RuntimePhysicsSystem::Reset() {
         for (std::size_t i=0;i<object->GetChildCount();++i) pending.push_back(object->GetChild(i));
         if (auto* transform=dynamic_cast<TransformComponent*>(object->GetTransform())) transform->ClearPhysicsPose();
         for (std::size_t i=0;i<object->GetComponentCount();++i)
-            if (auto* rigid=dynamic_cast<RigidbodyComponent*>(object->GetComponentAt(i))) {
-                    rigid->LinearVelocity = {};
-                    rigid->AngularVelocity = {};
-                    rigid->LinearVelocityPending = rigid->AngularVelocityPending = false;
-                    rigid->Force = {};
-                    rigid->Impulse = {};
-                    rigid->HasTeleport = false;
-                    rigid->HasKinematicTarget = false;
-                    rigid->Sleeping = false;
-                    rigid->WakeRequested = false;
-            }
+            if (auto* rigid=dynamic_cast<RigidbodyComponent*>(object->GetComponentAt(i)))
+                ClearBodyState(*rigid, false);
     }
     for (auto& [scene,world]:_Worlds) delete world;
     _Worlds.clear();

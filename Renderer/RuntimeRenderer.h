@@ -680,6 +680,7 @@ private:
     const MeshGPU* _OutlinedMesh=nullptr;
     std::vector<std::pair<std::uint32_t,std::uint32_t>> _OutlineEdges;
     std::map<std::pair<std::uint64_t,std::uint64_t>,ColliderMeshWire> _ColliderMeshes;
+    std::uint64_t _ColliderBackendRevision=0;
     std::map<ResourceKey,TextureGPU>& _Textures;
     std::map<ResourceKey,Material>& _Materials;
     std::map<ResourceKey,ShaderGPU>& _UserShaders;

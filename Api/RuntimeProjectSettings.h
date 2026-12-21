@@ -4,6 +4,9 @@
 #include <set>
 #include <string>
 #include <vector>
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
 
 namespace GRuntime {
 inline constexpr std::uint8_t DefaultLayer = 0;
@@ -18,12 +21,22 @@ struct TagDefinition {
 };
 // Main scene sample grid, before screen-space overlays. SSAA2x is 2x1, SSAA4x is 2x2.
 enum class AntiAliasingMode : std::uint8_t { Off, SSAA2x, SSAA4x };
+// One physics backend per Runtime. Can be changed while execution is stopped.
+enum class PhysicsBackend : std::uint8_t { Jolt, PhysX };
+// Target default for new settings only. Never infer a replacement from build
+// availability or override an explicit project value. TARGET_OS_MAC includes iOS.
+#if defined(__APPLE__) && TARGET_OS_OSX
+inline constexpr PhysicsBackend DefaultPhysicsBackend = PhysicsBackend::Jolt;
+#else
+inline constexpr PhysicsBackend DefaultPhysicsBackend = PhysicsBackend::PhysX;
+#endif
 struct RuntimeProjectSettings {
     std::array<std::string,32> LayerNames;
     std::vector<TagDefinition> Tags{{0,"Untagged"}};
     std::uint64_t NextTagID = 1; // High-water mark, including deleted tags. IDs are never reused.
     std::array<std::uint32_t,32> CollisionMatrix;
     AntiAliasingMode AntiAliasing = AntiAliasingMode::Off;
+    GRuntime::PhysicsBackend PhysicsBackend = DefaultPhysicsBackend;
     RuntimeProjectSettings() {
         LayerNames[DefaultLayer]="Default";
         LayerNames[IgnoreRaycastLayer]="Ignore Raycast";
@@ -36,6 +49,11 @@ struct RuntimeProjectSettings {
 inline bool ValidateProjectSettings(const RuntimeProjectSettings& value,std::string& error) {
     error.clear();
     const auto fail=[&](const char* message){error=message;return false;};
+    switch(value.PhysicsBackend) {
+    case PhysicsBackend::Jolt:
+    case PhysicsBackend::PhysX:break;
+    default:return fail("PhysicsBackend must be Jolt or PhysX");
+    }
     switch(value.AntiAliasing) {
     case AntiAliasingMode::Off:
     case AntiAliasingMode::SSAA2x:

@@ -220,7 +220,7 @@ inline bool IGRuntime::RemoveScriptComponent(IGameObject*,std::uint64_t,std::str
 inline bool IGRuntime::SetScriptExecutionEnabled(bool,std::string& error) { error="Native scripts are unavailable"; return false; }
 
 // Fixed native library entry contract. All SDK/compiler/CRT versions must match.
-inline constexpr std::uint32_t ScriptModuleABIVersion = 18;
+inline constexpr std::uint32_t ScriptModuleABIVersion = 19;
 inline constexpr const char* ScriptModuleEntryName = "GetGameSproutGameLogic";
 struct ScriptModuleAPI {
     std::uint32_t Version = ScriptModuleABIVersion;

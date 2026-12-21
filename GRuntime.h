@@ -29,7 +29,8 @@ class RenderResourceLease;
 
 class Runtime final : public IGRuntime, public IWeatherRuntime, public IEnvironmentRuntime,
                       public IPrefabOriginRuntime, public IDetachedObjectRetention, public IFixedStepRuntime,
-                      public IRuntimeServiceRegistry, public IScriptDispatcher, public IPhysicsShapeQueries {
+                      public IRuntimeServiceRegistry, public IScriptDispatcher, public IPhysicsShapeQueries,
+                      public IPhysicsBackendProbe {
 public:
     Runtime();
     ~Runtime() override;
@@ -118,6 +119,7 @@ public:
     void CheckObservedScriptProperties(std::uint64_t objectID);
     void MarkNativeScriptPropertiesChanged() {if(!_PropertyObservations.empty())_ObservedScriptFieldsDirty=true;}
     const RuntimeProjectSettings& GetProjectSettings() const override { return _ProjectSettings; }
+    bool IsPhysicsBackendAvailable(PhysicsBackend, std::string& error) const override;
     bool CanApplyProjectSettings(const RuntimeProjectSettings&,std::string&) const override;
     bool SetProjectSettings(const RuntimeProjectSettings&,std::string&) override;
     IGameObject* FindGameObjectWithTag(const std::string&,const IScene* = nullptr) const override;
@@ -270,6 +272,9 @@ public:
     void ResetPhysicsPresentation(std::uint64_t scene, const GameObjectState* subtree=nullptr);
 
 private:
+    bool EnsurePhysicsBackend(std::string& error) const;
+    void DiscardPhysicsBackend();
+    bool EnsurePhysicsSystem(std::string& error);
     IGameObject* AssemblePrefab(IScene*,const PrefabData&,const ResourceReference&,IGameObject*,
                                std::vector<PrefabObjectMapping>&,std::string&);
     void NotifyTransformChange(GameObjectState& object);
@@ -417,6 +422,8 @@ private:
     std::set<std::pair<std::uint64_t,std::uint64_t>> _ScriptIdentities;
 
     RuntimeProjectSettings _ProjectSettings;
+    mutable bool _PhysicsBackendReady = false;
+    std::uint64_t _PhysicsBackendRevision = 0;
     std::map<std::uint64_t,std::string> _TagNames{{0,"Untagged"}};
     std::map<std::string,std::uint64_t> _TagIDs{{"Untagged",0}};
     std::map<std::uint64_t,std::set<std::uint64_t>> _TaggedObjects;

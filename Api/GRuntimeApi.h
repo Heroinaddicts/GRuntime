@@ -616,6 +616,16 @@ namespace GRuntime {
                                      std::uint64_t& sourceId) const = 0;
     };
 
+    // Optional extension obtained by dynamic_cast from a live IGRuntime.
+    // Probe a candidate SDK independently of the current execution state.
+    // No settings, worlds or caches of this Runtime change.
+    // Checks actual initialization. Use at load/save time, not every frame.
+    class GRUNTIME_PUBLIC_TYPE IPhysicsBackendProbe {
+    public:
+        virtual ~IPhysicsBackendProbe() = default;
+        virtual bool IsPhysicsBackendAvailable(PhysicsBackend backend, std::string& error) const = 0;
+    };
+
     class GRUNTIME_PUBLIC_TYPE IGRuntime {
     public:
         virtual ~IGRuntime() = default;
@@ -638,6 +648,9 @@ namespace GRuntime {
         virtual const RuntimeProjectSettings& GetProjectSettings() const = 0;
         // Host-thread safe point. Validate and replace all definitions atomically; reject deletion
         // of a Tag still referenced by any live node, including inactive/detached nodes.
+        // Backend changes require stopped execution. Preflight checks availability
+        // without modifying the live world. Commit retires backend state only,
+        // retaining scene objects and subscriptions. Physics rebuilds on demand.
         virtual bool CanApplyProjectSettings(const RuntimeProjectSettings&,std::string& error) const = 0;
         virtual bool SetProjectSettings(const RuntimeProjectSettings&,std::string& error) = 0;
         // Active attached ordinary objects only. Optional scene must belong to this Runtime.
@@ -788,8 +801,11 @@ namespace GRuntime {
             error = "Runtime does not support restoring authoring scenes";
             return false;
         }
-        // Thread-safe offline cooker. The function uses no instance state and
-        // stays callable while the Runtime module remains loaded.
+        // Acquire on the owner thread after selecting the project backend. An
+        // unavailable backend yields a null Cook and zero Format. The returned
+        // function is thread-safe, uses no instance state and stays callable
+        // while the Runtime module remains loaded. A copy keeps its original
+        // backend after a settings change. Reacquire and key caches by Format.
         // A valid render mesh may have no usable triangle mesh or convex hull.
         // Unsupported shape types leave their corresponding output empty.
         virtual MeshCollisionCooker GetMeshCollisionCooker() const { return {}; }

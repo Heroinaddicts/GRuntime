@@ -87,7 +87,7 @@ int main(int argc,char **argv) {
         floor->GetTransform()->SetLocalScale({-2,1,3});
         Check(runtime->Raycast(scene,{{0,4,0},{0,-1,0}},10,hit,query,error)&&hit.Normal.Y>.99f,"Mirrored triangle plane inverted front face: "+error);
         // Rotate a +Y plane into a +Z-facing wall. Unity's +Z forward must not
-        // introduce a second winding flip at the Runtime -> Jolt boundary.
+        // introduce a second winding flip at the Runtime -> GPhysics boundary.
         auto* wall=scene->CreateGameObject("Positive Z triangle face");
         wall->GetTransform()->SetLocalPosition({0,3,5});
         const float halfTurn=std::sqrt(.5f);

@@ -4,7 +4,7 @@
 #include <type_traits>
 #include <vector>
 
-static_assert(GRuntime::RuntimeABIVersion >= 7, "Script execution domains require Runtime ABI 7");
+static_assert(GRuntime::RuntimeABIVersion >= 8, "Physics backend settings require Runtime ABI 8");
 
 GRuntime::IGRuntime* LoadFromOtherTranslationUnit(const std::string& path);
 

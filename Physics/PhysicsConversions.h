@@ -7,7 +7,7 @@
 
 namespace GRuntime {
 // Unity-style world values stay numerically identical at the physics boundary.
-// Jolt and Unity use the same component-wise quaternion rotation/cross-product
+// GPhysics and Unity use the same component-wise quaternion rotation/cross-product
 // algebra; +Z positions, normals and velocities must not be reflected here.
 // Angular velocity uses that same quaternion convention, without a sign flip.
 inline GPhysics::Vector3 PhysicsVector(Vector3 value) {
@@ -28,7 +28,7 @@ inline GPhysics::Quaternion PhysicsRotation(Quaternion value) {
 inline Quaternion RuntimeRotation(GPhysics::Quaternion value) {
     return {value.X, value.Y, value.Z, value.W};
 }
-// Jolt's capsule is Y-aligned. Apply the collider's local axis before the pose.
+// GPhysics capsules are Y-aligned. Apply the collider's local axis before the pose.
 inline bool PhysicsCapsuleRotation(Quaternion rotation, PhysicsAxis axis, GPhysics::Quaternion &result) {
     if (axis != PhysicsAxis::X && axis != PhysicsAxis::Y && axis != PhysicsAxis::Z)
         return false;

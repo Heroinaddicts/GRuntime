@@ -17,6 +17,12 @@ public:
 void CheckDefinitions(GRuntime::IGRuntime& runtime) {
     std::string error;
     auto settings=runtime.GetProjectSettings();
+    Check(settings.PhysicsBackend==GRuntime::DefaultPhysicsBackend,"Wrong target default physics backend");
+    auto invalidBackend=settings;
+    invalidBackend.PhysicsBackend=static_cast<GRuntime::PhysicsBackend>(255);
+    Check(!GRuntime::ValidateProjectSettings(invalidBackend,error)&&error.find("PhysicsBackend")!=std::string::npos&&
+          !runtime.CanApplyProjectSettings(invalidBackend,error)&&!runtime.SetProjectSettings(invalidBackend,error)&&
+          !error.empty()&&runtime.GetProjectSettings()==settings,"Invalid physics backend was not rejected atomically");
     using Mode=GRuntime::AntiAliasingMode;
     Check(settings.AntiAliasing==Mode::Off,"Project anti-aliasing must default to Off");
     for(auto mode:{Mode::SSAA2x,Mode::SSAA4x,Mode::Off}) {

@@ -152,7 +152,7 @@ void CheckUnityWorldDirections(GRuntime::IGRuntime& runtime) {
     runtime.FixedUpdate(1.f/60);
     auto matrix=actor->GetTransform()->GetWorldMatrix();
     Check(matrix(0,2)>.999f&&std::fabs(matrix(2,2))<.001f,
-          "Authored +90 Y quaternion did not rotate local +Z toward +X through Jolt");
+          "Authored +90 Y quaternion did not rotate local +Z toward +X in the physics world");
     Check(runtime.EndExecution(error),error);
     Check(actor->GetTransform()->SetLocalRotation({}),"Cannot reset authored rotation");
     Check(runtime.BeginExecution(error),error);
@@ -624,7 +624,7 @@ int main(int argc, char **argv) {
         std::cout << "physics script subscriptions\n";
         CheckScriptSubscriptionLifetime(*runtime);
         delete runtime;
-        std::cout << "PASS Jolt physics, compound identities/materials, queries, fixed steps and safe "
+        std::cout << "PASS physics, compound identities/materials, queries, fixed steps and safe "
                      "Collider subscriptions\n";
         return 0;
     } catch (const std::exception &error) {
