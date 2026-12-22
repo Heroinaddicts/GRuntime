@@ -54,13 +54,15 @@ bool PrepareCooking(GRuntime::IGRuntime& runtime, GRuntime::PhysicsBackend backe
 
 ## 独立验证
 
-Runtime ABI 为 8，脚本模块 ABI 为 19。使用同一套头文件重建 SDK、宿主和脚本。以下命令在引擎仓库根目录执行，`<build>` 指向独立构建目录。桌面版需要相匹配的 GRHI 与 SDL 动态库。离线构建可用 `FETCHCONTENT_SOURCE_DIR_GAMESPROUT_JOLT` 和 `FETCHCONTENT_SOURCE_DIR_GAMESPROUT_PHYSX` 指向固定版本源码根目录，分别包含 `Build/CMakeLists.txt` 和 `physx/include`。
+Runtime ABI 为 8，脚本模块 ABI 为 19。使用同一套头文件重建 SDK、宿主和脚本。以下命令在引擎仓库根目录执行，将 `<build>` 换成独立构建目录的绝对路径，`<grhi>` 换成包含同架构、同配置 GRHI 与 SDL 动态库的 SDK 目录。离线构建可用 `FETCHCONTENT_SOURCE_DIR_GAMESPROUT_JOLT` 和 `FETCHCONTENT_SOURCE_DIR_GAMESPROUT_PHYSX` 指向固定版本源码根目录，分别包含 `Build/CMakeLists.txt` 和 `physx/include`。
 
 ```text
 cmake -S GameSprout/GRuntime -B <build> -DCMAKE_BUILD_TYPE=Release -DGRUNTIME_BUILD_TESTS=ON -DGAMESPROUT_SDK_DIRECTORY=<build>/sdk -DGRUNTIME_OUTPUT_DIRECTORY=<build>/sdk -DGAMESPROUT_GRHI_BINARY_DIRECTORY=<grhi> -DGPHYSICS_ENABLE_JOLT=ON -DGPHYSICS_ENABLE_PHYSX=ON
 cmake --build <build> --config Release --target RuntimePhysicsBackendChecks RuntimeColliderDebugChecks RuntimeCapsuleTraversalChecks
-ctest --test-dir <build> -C Release -R "^Runtime\.(PhysicsBackends|CapsuleTraversal\.(Jolt|PhysX)|ColliderDebugGPU|ColliderDebugPhysXGPU)$" --output-on-failure
+ctest --test-dir <build> -C Release -R "^Runtime\.(PhysicsBackends|CapsuleTraversal\.(Jolt|PhysX)|ColliderDebugGPU|ColliderDebugPhysXGPU)$" --no-tests=error --output-on-failure
 ```
+
+双后端桌面构建应发现五项测试。两项 GPU 检查在无法执行时可能以返回码 77 跳过，请单独记录跳过原因。仅通过 CPU 测试不能确认线框已正确绘制。具体条件见 [CTest 注册](../Tests/CMakeLists.txt)。
 
 [Runtime.PhysicsBackends](../Tests/RuntimePhysicsBackendChecks.cpp) 验证同一实例的 Jolt → PhysX → Jolt、回调重入拒绝、两实例并存、形状和射线命中、落球、烹制器脱离实例和跨格式回退。原生预烹制命中时，三角网格和凸包都不读取源几何。交换后端产物后，各自读取一次源几何，落球仍与地面碰撞。[碰撞线框测试](../Tests/RuntimeColliderDebugChecks.cpp) 还验证同一视口切换后的凸包边、渲染资源复用和离屏像素。
 
