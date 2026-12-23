@@ -573,6 +573,11 @@ private:
     void ClearUIDraws();
     bool Initialize();
     bool Extract(const FrameView& view,std::vector<DrawObject>& objects);
+    bool InsertAttachedMeshes(const Scene& scene);
+    struct SceneTransformBranch;
+    SceneTransformBranch& BindDrawBranch(const GameObjectState& node,CachedRenderObjectTransform* transform);
+    DrawObject ExtractMeshDraw(IGameObject& object,const IMeshComponent& mesh,const IMeshRendererComponent& renderer,
+                               const RenderObjectTransform& transform,bool inactive);
     bool RefreshStreamCells(WorldPoint eye);
     bool LayoutResidentInstances(bool streaming);
     bool UpdateSceneObjects(const Scene& scene,const std::vector<RenderObjectChange>& changes,std::vector<DrawObject>& objects);

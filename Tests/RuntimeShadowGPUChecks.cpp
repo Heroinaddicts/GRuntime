@@ -263,6 +263,19 @@ void CheckObjectShadowControls(IGRuntime& runtime,IRuntimeViewport& viewport,boo
         const auto shadowOnly=Render(viewport,view);
         Check(shadowOnly.Statistics.VisibleObjects==1&&shadowOnly.Statistics.ShadowDrawCalls>0,
             "Shadows Only did not separate camera color from shadow depth");
+        if(!skinned) {
+            Check(caster->SetParent(nullptr,false),"Cannot detach a static shadow caster");
+            const auto absent=Render(viewport,view);
+            Check(!absent.Statistics.ShadowDrawCalls,"Detached caster retained cached depth");
+            Check(scene->AddChild(caster,false),"Cannot attach a configured static caster");
+            const auto inserted=Render(viewport,view);
+            Check(!inserted.Statistics.SceneSnapshotRebuilds&&inserted.Statistics.ShadowDrawCalls&&
+                  Difference(shadowOnly,inserted)<16,"Inserting a static caster left stale depth or rebuilt the world");
+            caster->SetActive(false);
+            Check(Difference(absent,Render(viewport,view))<16,"Hidden static caster left stale depth");
+            caster->SetActive(true);
+            Check(Difference(shadowOnly,Render(viewport,view))<16,"Restored static caster lost shadow depth");
+        }
         SceneRaycastHit hit;
         Check(viewport.Raycast(scene,{{1.3f,0,5},{0,0,-1}},hit)&&hit.ObjectID==receiver->GetInstanceID(),
             "Shadows Only occluded camera picking");

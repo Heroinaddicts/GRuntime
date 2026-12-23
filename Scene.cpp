@@ -6,6 +6,9 @@
 #include <cstring>
 
 namespace GRuntime {
+namespace {
+constexpr std::size_t RenderHistoryWindow=4096;
+}
 RenderObjectTransform RenderObjectTransform::FromModel(const Mat4d& model) {
     RenderObjectTransform result;
     result.Model=model;
@@ -120,8 +123,28 @@ void Scene::InvalidateRenderSnapshot(std::uint64_t objectID,RenderObjectChangeKi
     if(!objectID) {
         _RenderStructureRevision=_RenderRevision;
         _RenderObjectChanges.clear();
+        _RenderBindingChanges.clear();
         _RenderObjectTransforms.clear();
         return;
+    }
+    if(kind!=RenderObjectChangeKind::Transform) {
+        try {
+            auto& log=_RenderBindingChanges;
+            if(!log.empty()&&log.back().ObjectID==objectID&&log.back().Kind==kind)
+                log.back().Revision=_RenderRevision;
+            else log.push_back({objectID,_RenderRevision,kind});
+            if(log.size()>RenderHistoryWindow) {
+                // Existing draws can be refreshed when an edit is lost.
+                // Missing insertions alone require rediscovering membership.
+                if(log.front().Kind==RenderObjectChangeKind::MeshAttached)
+                    _RenderStructureRevision=log.front().Revision;
+                log.pop_front();
+            }
+        } catch(...) {
+            InvalidateRenderSnapshot();
+            return;
+        }
+        if(kind==RenderObjectChangeKind::MeshAttached)return;
     }
     if(kind==RenderObjectChangeKind::Mesh)_RenderMeshRevision=_RenderRevision;
     if(kind==RenderObjectChangeKind::Renderer)_RendererRevision=_RenderRevision;
@@ -133,9 +156,8 @@ void Scene::InvalidateRenderSnapshot(std::uint64_t objectID,RenderObjectChangeKi
         return;
     }
     try {
-        constexpr std::size_t historyWindow=4096;
         _RenderObjectChanges.push_back({objectID,_RenderRevision,kind});
-        if(_RenderObjectChanges.size()>historyWindow) {
+        if(_RenderObjectChanges.size()>RenderHistoryWindow) {
             _DiscardedRenderObjectRevision=_RenderObjectChanges.front().Revision;
             _RenderObjectChanges.pop_front();
         }
@@ -143,6 +165,20 @@ void Scene::InvalidateRenderSnapshot(std::uint64_t objectID,RenderObjectChangeKi
         _DiscardedRenderObjectRevision=_RenderRevision;
         _RenderObjectChanges.clear();
     }
+}
+bool Scene::HasMeshAttachments(std::uint64_t after) const {
+    for(auto it=_RenderBindingChanges.rbegin();it!=_RenderBindingChanges.rend()&&it->Revision>after;++it)
+        if(it->Kind==RenderObjectChangeKind::MeshAttached)return true;
+    return false;
+}
+bool Scene::GetRenderBindingChanges(std::uint64_t after,std::vector<RenderObjectChange>& changes) const {
+    const auto& log=_RenderBindingChanges;
+    if(log.size()==RenderHistoryWindow&&after<log.front().Revision)return false;
+    const auto start=std::upper_bound(log.begin(),log.end(),after,
+        [](auto revision,const auto& change){return revision<change.Revision;});
+    for(auto it=start;it!=log.end();++it)
+        if(it->Kind!=RenderObjectChangeKind::MeshAttached)changes.push_back(*it);
+    return true;
 }
 bool Scene::GetRenderObjectChanges(std::uint64_t after,std::vector<RenderObjectChange>& changes) const {
     if(after>_RenderRevision||after<_RenderStructureRevision||after<_DiscardedRenderObjectRevision)return false;

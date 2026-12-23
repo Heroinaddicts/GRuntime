@@ -6,7 +6,7 @@
 #include <unordered_map>
 
 namespace GRuntime {
-enum class RenderObjectChangeKind { Transform, Mesh, Renderer };
+enum class RenderObjectChangeKind { Transform, Mesh, Renderer, MeshAttached };
 struct RenderObjectChange {
     std::uint64_t ObjectID;
     std::uint64_t Revision;
@@ -121,6 +121,11 @@ private:
     std::uint64_t _DiscardedRenderObjectRevision=1;
     std::uint64_t _UIRevision=1;
     std::deque<RenderObjectChange> _RenderObjectChanges;
+    // A pose burst must not evict the much sparser mesh, visibility and
+    // attachment edits. Readers consume a copy, never pointers into the log.
+    std::deque<RenderObjectChange> _RenderBindingChanges;
+    bool HasMeshAttachments(std::uint64_t after) const;
+    bool GetRenderBindingChanges(std::uint64_t after,std::vector<RenderObjectChange>& changes) const;
     mutable std::unordered_map<std::uint64_t,CachedRenderObjectTransform> _RenderObjectTransforms;
     std::uint64_t _AuthoringRevision=1;
     struct AuthoringRecord {

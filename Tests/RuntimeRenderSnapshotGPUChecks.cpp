@@ -87,6 +87,64 @@ void Rebuilt(const RenderStatistics& stats,const char* operation){
     Check(stats.SceneSnapshotRebuilds==1,std::string(operation)+": object snapshot was stale");
 }
 
+void CheckMeshInsertion(IGRuntime& runtime,IRuntimeViewport& viewport,IRuntimeViewport& second) {
+    auto* scene=runtime.CreateScene("Mesh insertion");
+    auto* group=scene->CreateGameObject("Earlier group");
+    auto* later=Object(*scene);
+    const auto view=View(scene);
+    Check(Render(viewport,view).DrawCalls==1&&Render(second,view).DrawCalls==1,"Cannot prime insertion snapshots");
+    auto attach=[&](IGameObject& parent,double x) {
+        auto* object=runtime.CreateGameObject("New mesh");
+        Check(object,"Cannot allocate detached mesh");
+        object->AddComponent<IMeshComponent>()->SetMesh({Guid,1});
+        Check(object->AddComponent<IMeshRendererComponent>()->SetMaterials({{Guid,12}}),"Cannot bind inserted material");
+        object->GetTransform()->SetLocalPosition({x,0,0});
+        Check(parent.AddChild(object,false),"Cannot attach a configured mesh");
+        return object;
+    };
+    auto* right=attach(*scene,.65);
+    auto* left=attach(*group,-.65);
+    const auto inserted=Render(viewport,view);
+    Check(!inserted.SceneSnapshotRebuilds&&!inserted.LightSnapshotRebuilds&&inserted.VisibleObjects==3&&
+        Pixel(viewport,-.65f)[1]>100&&Pixel(viewport)[0]>100&&Pixel(viewport,.65f)[1]>100,
+        "Attaching configured meshes rebuilt the scene or lost an inserted draw");
+    // Let the second reader fall behind the transform journal. The attachment
+    // must remain discoverable and activation must use the final hierarchy.
+    for(unsigned i=0;i<2200;++i) {
+        group->GetTransform()->SetLocalPosition({i%2?.25:0.,0,0});
+        later->GetTransform()->SetLocalPosition({i%2?0.:.1,0,0});
+    }
+    right->SetActive(false);
+    for(auto* target:{&viewport,&second}) {
+        const auto updated=Render(*target,view);
+        Check(!updated.SceneSnapshotRebuilds&&updated.VisibleObjects==2&&Pixel(*target,-.4f)[1]>100&&
+            Pixel(*target)[0]>100&&Pixel(*target,.65f)[1]==0,"Lagging reader lost an attachment or its final transform");
+    }
+    // Evict an insertion from the binding history. Only the reader which
+    // never saw this mesh needs to rediscover membership. The other refreshes
+    // its known draws, including the final state of dormant slots.
+    auto* newest=attach(*group,-.95);
+    Check(!Render(viewport,view).SceneSnapshotRebuilds,"Another insertion rebuilt the current view");
+    for(unsigned i=0;i<2200;++i) {
+        left->SetActive(i%2==0);
+        right->SetActive(i%2!=0);
+    }
+    for(auto* target:{&viewport,&second}) {
+        const auto refreshed=Render(*target,view);
+        Check(refreshed.SceneSnapshotRebuilds==(target==&second?1u:0u)&&refreshed.VisibleObjects==3&&
+            Pixel(*target,-.7f)[1]>100&&Pixel(*target,-.4f)[1]==0&&Pixel(*target,.65f)[1]>100,
+            "Binding history overflow lost a mesh or rebuilt a reader with known membership");
+    }
+    Check(scene->DestroyGameObject(newest),"Cannot remove latest insertion");
+    Check(scene->DestroyGameObject(left),"Cannot destroy inserted mesh");
+    right->SetActive(true);
+    for(auto* target:{&second,&viewport}) {
+        const auto removed=Render(*target,view);
+        Check(removed.VisibleObjects==2&&Pixel(*target,-.4f)[1]==0&&Pixel(*target,.65f)[1]>100,
+            "Destroyed mesh survived or a different attachment failed to reactivate");
+    }
+}
+
 void CheckMeshPreviews(IRuntimeViewport& viewport,IRuntimeViewport& second,IGameObject& object,const RenderView& view) {
     auto* mesh=object.GetComponent<IMeshComponent>();
     auto* renderer=object.GetComponent<IMeshRendererComponent>();
@@ -388,6 +446,8 @@ int main(int argc,char** argv){
             "Incremental transforms failed after two viewports rebound their slots");
         parent->GetTransform()->SetLocalPosition({0,0,0});
         CheckMeshPreviews(*viewport,*second,*object,view);
+        CheckMeshInsertion(*runtime,*viewport,*second);
+        Render(*viewport,view);
         delete second;second=nullptr;
 
         renderer->SetMaterial(0,{Guid,12});Check(scene->AddChild(object,false),"Cannot reparent snapshot object");

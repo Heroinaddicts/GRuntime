@@ -85,7 +85,7 @@ bool Renderer::ExtractPlanarObjects(const FrameView& view,const Renderer& source
     // A dormant cell has no draw but can re-enter solely on reflected camera motion.
     if(!_ObjectSnapshotKnown||_ObjectSceneID!=scene.GetInstanceID()||_ObjectCullingMask!=mask||
        _ObjectRequiredStaticFlags!=view.RequiredStaticFlags||!scene.HasSameRenderStructure(_ObjectSceneRevision)||
-       !_VegetationCells.empty()||!_VegetationStream.Empty()||
+       scene.HasMeshAttachments(_ObjectSceneRevision)||!_VegetationCells.empty()||!_VegetationStream.Empty()||
        _SceneObjectIndices.size()!=_SceneObjects.size()||!RefreshSceneBindings(scene))
         return Extract(view,_SceneObjects);
     if(_ObjectSceneRevision!=revision) {

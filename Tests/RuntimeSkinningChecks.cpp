@@ -76,6 +76,59 @@ static int Pixel(const std::vector<std::uint8_t>& pixels,float worldX,float worl
     return pixels[(std::size_t(y)*256+std::size_t(x))*4];
 }
 
+static void CheckInsertedSkin(GRuntime::IGRuntime& runtime,GRuntime::IRuntimeViewport& first,
+                              SkinProvider& provider,GRuntime::RenderView view) {
+    using namespace GRuntime;
+    std::string error;
+    auto* scene=runtime.CreateScene("Inserted skin");
+    auto* earlier=scene->CreateGameObject("Earlier branch");
+    const auto right=CreateCharacter(*scene,.5f);
+    const auto left=CreateCharacter(*scene,-.5f);
+    auto* rightSkin=right.Mesh->GetComponent<ISkinnedMeshRendererComponent>();
+    auto* leftSkin=left.Mesh->GetComponent<ISkinnedMeshRendererComponent>();
+    std::vector<Mat4> pose(provider.BoneCount);
+    Check(rightSkin->SetSkinPose(pose)&&leftSkin->SetSkinPose(pose),"Cannot initialize inserted palettes");
+    Check(left.Root->SetParent(nullptr,false),"Cannot stage a detached character");
+    view.Scene=scene;view.EnableGPUInstancing=true;
+    const auto viewport=[&] {
+        std::unique_ptr<IRuntimeViewport> result(runtime.CreateOffscreenRenderer(256,256,&provider,error));
+        Check(bool(result),error);
+        return result;
+    };
+    auto second=viewport();
+    Check(first.Render(view)&&second->Render(view),"Cannot prime both skin views");
+    Check(earlier->AddChild(left.Root,false),"Cannot insert a skin before the existing character");
+    Check(first.Render(view)&&!first.GetStatistics().SceneSnapshotRebuilds,"Inserting a skin rebuilt the first view");
+    // The next reader must reconstruct the insertion even after the motion
+    // journal wraps. Neither the new draw nor the shifted draw can share a slot.
+    for(unsigned i=0;i<2200;++i) {
+        earlier->GetTransform()->SetLocalPosition({i%2?0.:.1,0,0});
+        right.Root->GetTransform()->SetLocalPosition({i%2?.5:.6,0,0});
+    }
+    const auto compare=[&](float leftX,float rightX) {
+        auto cold=viewport();
+        std::vector<std::uint8_t> expected;
+        Check(cold->Render(view)&&cold->ReadPixels(expected,error),error);
+        Check(Pixel(expected,leftX)>100&&Pixel(expected,rightX)>100,"Cold reference missed an inserted skin");
+        for(auto* target:{second.get(),&first}) {
+            std::vector<std::uint8_t> actual;
+            Check(target->Render(view)&&target->ReadPixels(actual,error),error);
+            Check(!target->GetStatistics().SceneSnapshotRebuilds&&actual==expected,
+                  "Inserted and retained skin palettes diverged from cold rendering");
+            SceneRaycastHit hit;
+            Check(target->Raycast(scene,{{leftX,0,3},{0,0,-1}},hit)&&hit.ObjectID==left.Mesh->GetInstanceID()&&
+                  target->Raycast(scene,{{rightX,0,3},{0,0,-1}},hit)&&hit.ObjectID==right.Mesh->GetInstanceID(),
+                  "Inserted and retained skin pick IDs no longer match their poses");
+        }
+    };
+    pose[provider.ActiveJoint](0,3)=.30f;
+    Check(leftSkin->SetSkinPose(pose),"Cannot move inserted palette");
+    compare(-.2f,.5f);
+    pose[provider.ActiveJoint](0,3)=-.25f;
+    Check(rightSkin->SetSkinPose(pose),"Cannot move shifted palette");
+    compare(-.2f,.25f);
+}
+
 class SkinParityDigest {
 public:
     void Byte(std::uint8_t value) { Value=(Value^value)*1099511628211ULL; }
@@ -209,6 +262,35 @@ int main(int argc,char** argv) {
         Check(renderer->Render(view),renderer->GetLastError());Check(renderer->ReadPixels(pixels,error),error);
         Check(Pixel(pixels,-.5f)>100 && Pixel(pixels,.5f)>100,"Integer palette input failed to render the second bone");
         Check(provider.MeshLoads==1,"Identical meshes were loaded per instance");
+        // Hiding a rig should only change its own mesh visibility. A second
+        // viewport can first encounter the rig while it is still hidden.
+        first.Root->SetActive(false);
+        Check(renderer->Render(view),renderer->GetLastError());
+        Check(renderer->ReadPixels(pixels,error),error);
+        Check(!renderer->GetStatistics().SceneSnapshotRebuilds && Pixel(pixels,-.5f)<5 && Pixel(pixels,.5f)>100,
+              "Hiding one rig rebuilt the world or affected another character");
+        {
+            std::unique_ptr<GRuntime::IRuntimeViewport> cold(runtime->CreateOffscreenRenderer(256,256,&provider,error));
+            Check(bool(cold),error);
+            Check(cold->Render(view) && cold->ReadPixels(pixels,error),error);
+            Check(Pixel(pixels,-.5f)<5 && Pixel(pixels,.5f)>100,"Cold viewport rendered a hidden character");
+            first.Bone->GetTransform()->SetLocalPosition({.3f,0,0});
+            first.Root->SetActive(true);
+            for(auto* target:{cold.get(),renderer}) {
+                Check(target->Render(view) && target->ReadPixels(pixels,error),error);
+                Check(!target->GetStatistics().SceneSnapshotRebuilds && Pixel(pixels,-.2f)>100 &&
+                    Pixel(pixels,-.5f)<5 && Pixel(pixels,.5f)>100,"Rig activation missed its current pose or rebuilt the world");
+            }
+        }
+        first.Bone->GetTransform()->SetLocalPosition({});
+        Check(renderer->Render(view),renderer->GetLastError());
+        Check(first.Root->SetParent(nullptr,false),"Cannot detach rig");
+        Check(renderer->Render(view) && renderer->ReadPixels(pixels,error),error);
+        Check(Pixel(pixels,-.5f)<5 && Pixel(pixels,.5f)>100,"Detached rig retained draw slots");
+        Check(scene->AddChild(first.Root,false),"Cannot attach a completed rig");
+        Check(renderer->Render(view) && renderer->ReadPixels(pixels,error),error);
+        Check(!renderer->GetStatistics().SceneSnapshotRebuilds && Pixel(pixels,-.5f)>100 && Pixel(pixels,.5f)>100,
+              "Attaching a rig rebuilt the world or dropped its bone bindings");
         first.Bone->GetTransform()->SetLocalPosition({.3f,0,0});
         Check(renderer->Render(view),renderer->GetLastError());Check(renderer->ReadPixels(pixels,error),error);
         Check(Pixel(pixels,-.2f)>100 && Pixel(pixels,-.5f)<5 && Pixel(pixels,.5f)>100,"Per-instance palette moved a shared mesh or failed to move its vertex data");
@@ -338,6 +420,7 @@ int main(int argc,char** argv) {
                     "Picking did not use the large skin palette");
             }
         }
+        CheckInsertedSkin(*runtime,*renderer,provider,view);
         delete renderer;delete runtime;
         std::cout<<"PASS actual GPU skinning, shared instances and viewport pose bounds, picking/bounds/outline, variants and invalid palettes\n";return 0;
     } catch(const std::exception& error) {

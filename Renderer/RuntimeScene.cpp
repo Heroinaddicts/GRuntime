@@ -4,6 +4,7 @@
 #include "GameObject.h"
 #include "GRuntime.h"
 #include "RuntimeRenderResourceCache.h"
+#include "RuntimeRetainedMesh.h"
 #include "Scene.h"
 #include "../../Tools/FrameTiming.h"
 #include <algorithm>
@@ -13,6 +14,29 @@
 namespace GRuntime {
 namespace {
 constexpr auto InvalidTransformIndex=std::numeric_limits<std::size_t>::max();
+
+// Compare two live nodes of one scene in the same pre-order as cold extraction.
+// Sibling hints are advisory: deleting another child may have shifted the index.
+bool Before(const GameObjectState* left,const GameObjectState* right) {
+    const auto depth=[](const GameObjectState* node) {
+        std::size_t n=0;
+        for(;node->Parent;node=node->Parent)++n;
+        return n;
+    };
+    const auto index=[](const GameObjectState* node) {
+        const auto& siblings=node->Parent->Children;
+        const std::size_t hint=node->SiblingHint;
+        if(hint<siblings.size()&&siblings[hint]==node)return hint;
+        return static_cast<std::size_t>(std::find(siblings.begin(),siblings.end(),node)-siblings.begin());
+    };
+    auto a=depth(left),b=depth(right);
+    const bool ancestor=a<b;
+    while(a>b){left=left->Parent;--a;}
+    while(b>a){right=right->Parent;--b;}
+    if(left==right)return ancestor;
+    while(left->Parent!=right->Parent){left=left->Parent;right=right->Parent;}
+    return index(left)<index(right);
+}
 }
 
 void Renderer::RebaseDraw(DrawObject& draw) {
@@ -112,7 +136,8 @@ bool Renderer::UpdateDrawRenderer(DrawObject& draw,const IGameObject& node) {
     if(!renderer)return false;
     const auto& bindings=renderer->GetMaterialBindings();
     const bool inactive=!node.IsActiveInHierarchy();
-    if(draw.Inactive==inactive&&draw.Materials==bindings)return true;
+    const bool sameBindings=draw.Materials==bindings;
+    if(draw.Inactive==inactive&&sameBindings)return true;
     if(draw.Inactive&&!inactive) {
         // Re-enter using the final world transform, even if the object moved
         // while hidden or the camera crossed several render-origin tiles.
@@ -128,8 +153,10 @@ bool Renderer::UpdateDrawRenderer(DrawObject& draw,const IGameObject& node) {
     // The geometry, transforms and skin palette remain resident.
     _PreparedKnown=false;
     if(_VegetationCells.empty())_OpaqueDrawOrderKnown=false;
-    draw.Materials=bindings;
-    draw.MaterialCache.assign(bindings.size(),nullptr);
+    if(!sameBindings) {
+        draw.Materials=bindings;
+        draw.MaterialCache.assign(bindings.size(),nullptr);
+    }
     return true;
 }
 
@@ -194,30 +221,45 @@ bool Renderer::RefreshDrawObjects(const Scene& scene,std::vector<DrawObject>& ob
     // A burst of animation may outgrow the bounded journal without changing
     // membership. Read only previously extracted renderables and keep their
     // resources, skin data and batch slots attached to the existing objects.
+    if(meshChanges||rendererChanges) {
+        std::vector<RenderObjectChange> bindings;
+        if(scene.GetRenderBindingChanges(_ObjectSceneRevision,bindings)) {
+            if(!UpdateSceneObjects(scene,bindings,objects))return false;
+            meshChanges=rendererChanges=false;
+        }
+    }
     const RenderFrustum::Frustum preparedFrustum(_PreparedViewProjection);
     const bool shareTransforms=_ResourceCache.Leases>1||_Runtime._RenderResourceCaches.size()>1;
-    for(auto& draw:objects) {
+    std::size_t meshCount=objects.size();
+    for(std::size_t i=0;i<objects.size();++i) {
+        auto& draw=objects[i];
         if(draw.Vegetation) {
             auto& cell=*draw.Vegetation->Cell;
-            if(draw.InstanceIndex==cell.First) {
-                const auto* node=_Runtime.Find(draw.ObjectID);
-                if(!_Runtime.IsInScene(node)||node->SceneOwner!=&scene||
-                   !MoveVegetation(cell,node->Object->GetTransform()->GetPresentationWorldMatrix(),preparedFrustum))return false;
-            }
+            const auto count=cell.LocalTransforms.size();
+            if(i!=cell.First||!count||count>objects.size()-i)return false;
+            const auto* node=_Runtime.Find(draw.ObjectID);
+            if(!_Runtime.IsInScene(node)||node->SceneOwner!=&scene||
+               !MoveVegetation(cell,node->Object->GetTransform()->GetPresentationWorldMatrix(),preparedFrustum))return false;
+            meshCount-=count;
+            i+=count-1;
             continue;
         }
+        // An inactive slot has no transform consumers. UpdateDrawRenderer
+        // resolves its final world matrix before it becomes visible again.
+        if(draw.Inactive&&!meshChanges&&!rendererChanges)continue;
         const GameObjectState* node=nullptr;
         if(!shareTransforms||meshChanges||rendererChanges) {
             node=_Runtime.Find(draw.ObjectID);
             if(!_Runtime.IsInScene(node)||node->SceneOwner!=&scene||(meshChanges&&!UpdateDrawMesh(draw,*node->Object))||
                (rendererChanges&&!UpdateDrawRenderer(draw,*node->Object)))return false;
         }
+        if(draw.Inactive)continue;
         if(shareTransforms) {
             const auto* transform=scene.GetRenderObjectTransform(draw.ObjectID,node);
             if(!transform||!UpdateDrawTransform(draw,*transform,preparedFrustum))return false;
         } else if(!UpdateDrawTransform(draw,node->Object->GetTransform()->GetPresentationWorldMatrix(),preparedFrustum))return false;
     }
-    if(_SceneObjectIndices.size()!=objects.size()||!_VegetationCells.empty()) {
+    if(_SceneObjectIndices.size()!=meshCount) {
         for(const auto& [id,index]:_SceneObjectIndices)if(index==InvalidTransformIndex) {
             const auto* transform=scene.GetRenderObjectTransform(id);
             if(rendererChanges||!transform||transform->Valid)return false;
@@ -334,6 +376,143 @@ bool Renderer::RefreshStreamCells(WorldPoint eye) {
     return true;
 }
 
+Renderer::SceneTransformBranch& Renderer::BindDrawBranch(const GameObjectState& node,CachedRenderObjectTransform* transform) {
+    auto [entry,added]=_SceneTransformBranches.try_emplace(node.ID);
+    auto* branch=&entry->second;
+    auto& drawBranch=*branch;
+    branch->Node=&node;
+    branch->SharedTransform=transform;
+    // Retain just the paths to eligible draws, including singular ones.
+    // Map element addresses survive rehashes as the snapshot is built.
+    for(auto* parent=node.Parent;added&&parent;parent=parent->Parent) {
+        auto [parentEntry,parentAdded]=_SceneTransformBranches.try_emplace(parent->ID);
+        auto* parentBranch=&parentEntry->second;
+        parentBranch->Node=parent;
+        branch->NextSibling=parentBranch->FirstChild;
+        parentBranch->FirstChild=branch;
+        branch=parentBranch;
+        added=parentAdded;
+    }
+    return drawBranch;
+}
+
+Renderer::DrawObject Renderer::ExtractMeshDraw(IGameObject& object,const IMeshComponent& mesh,
+    const IMeshRendererComponent& renderer,const RenderObjectTransform& transform,bool inactive) {
+    DrawObject data;
+    data.ObjectID=object.GetInstanceID();data.Layer=object.GetLayer();data.Name=object.GetName();
+    data.Inactive=inactive;
+    data.ShadowMode=renderer.GetShadowCastingMode();
+    data.ReceiveShadows=renderer.GetReceiveShadows();
+    data.Skinned=object.GetComponent<ISkinnedMeshRendererComponent>()!=nullptr;
+    data.StaticShadowCaster=!data.Skinned&&
+        (object.GetStaticFlags()&StaticFlags::ShadowCasterStatic)!=StaticFlags::None;
+    SetDrawTransform(data,transform);
+    data.Mesh=mesh.GetMesh();
+    data.Materials.reserve(renderer.GetMaterialCount());
+    for(std::size_t slot=0;slot<renderer.GetMaterialCount();++slot)data.Materials.push_back(renderer.GetMaterial(slot));
+    data.MaterialCache.resize(data.Materials.size(),nullptr);
+    return data;
+}
+
+bool Renderer::InsertAttachedMeshes(const Scene& scene) {
+    GAMESPROUT_FRAME_SCOPE(Runtime, "render/extract_insert_meshes");
+    struct Insertion {const GameObjectState* Node;std::size_t At;DrawObject Draw;};
+    std::vector<Insertion> incoming;
+    const auto& log=scene._RenderBindingChanges;
+    const auto first=std::upper_bound(log.begin(),log.end(),_ObjectSceneRevision,
+        [](auto revision,const auto& entry){return revision<entry.Revision;});
+    incoming.reserve(std::count_if(first,log.end(),[](const auto& event) {
+        return event.Kind==RenderObjectChangeKind::MeshAttached;
+    }));
+    auto& objects=_SceneObjects;
+    const bool shared=_ResourceCache.Leases>1||_Runtime._RenderResourceCaches.size()>1;
+    const auto beforeNode=[&](const DrawObject& existing,const GameObjectState* node) {
+        return Before(_SceneTransformBranches.at(existing.ObjectID).Node,node);
+    };
+    std::uint32_t skipped=0;
+    for(auto it=first;it!=log.end();++it) {
+        if(it->Kind!=RenderObjectChangeKind::MeshAttached)continue;
+        const auto* node=_Runtime.Find(it->ObjectID);
+        if(!_Runtime.IsInScene(node)||node->SceneOwner!=&scene||_SceneObjectIndices.contains(node->ID))return false;
+        auto& object=*node->Object;
+        if((object.GetStaticFlags()&_ObjectRequiredStaticFlags)!=_ObjectRequiredStaticFlags)continue;
+        const auto* mesh=object.GetComponent<IMeshComponent>();
+        const auto* renderer=object.GetComponent<IMeshRendererComponent>();
+        if(!mesh||!renderer||!RetainsInactiveMesh(*node))return false;
+        if(!renderer->IsVisible()||!(_ObjectCullingMask&(1u<<object.GetLayer()))){++skipped;continue;}
+        auto* cache=shared?scene.BindRenderObjectTransform(*node):nullptr;
+        const auto transform=cache?cache->Value:RenderObjectTransform::FromModel(object.GetTransform()->GetPresentationWorldMatrix());
+        if(!transform.Valid)return false;
+        BindDrawBranch(*node,cache);
+        const auto pos=std::lower_bound(objects.begin(),objects.end(),node,beforeNode);
+        incoming.push_back({node,static_cast<std::size_t>(pos-objects.begin()),
+            ExtractMeshDraw(object,*mesh,*renderer,transform,!object.IsActiveInHierarchy())});
+    }
+    _ExtractionSkipped+=skipped;
+    if(incoming.empty())return true;
+    if(objects.size()+incoming.size()>std::numeric_limits<std::uint32_t>::max()/sizeof(InstanceVertex))return false;
+    GAMESPROUT_FRAME_COUNT(Runtime, "render/inserted_meshes", incoming.size());
+    // Merge once, preserving coplanar ties, picking order and streamed cells.
+    // A cell's instances are consecutive and all share the same host node.
+    std::sort(incoming.begin(),incoming.end(),[](const auto& a,const auto& b) {
+        return a.At!=b.At?a.At<b.At:Before(a.Node,b.Node);
+    });
+    _ObjectSnapshotKnown=false;
+    _PreparedKnown=false;
+    // With vegetation, only its immutable section ordinals are cached.
+    // Ordinary meshes are sorted and merged afresh by PrepareDraws.
+    if(_VegetationCells.empty())_OpaqueDrawOrderKnown=false;
+    _SkinPaletteLayoutDirty=true;
+    _ShadowValid=false;
+    _SpotShadowValid=false;
+    std::size_t inserted=0;
+    for(auto& host:_StreamHosts) {
+        const auto* node=_SceneTransformBranches.at(host.ID).Node;
+        while(inserted<incoming.size()&&Before(incoming[inserted].Node,node))++inserted;
+        host.First+=inserted;
+    }
+    auto oldEnd=objects.size(),next=oldEnd+incoming.size();
+    objects.resize(next);
+    for(auto it=incoming.rbegin();it!=incoming.rend();++it) {
+        while(oldEnd>it->At)objects[--next]=std::move(objects[--oldEnd]);
+        if(it->Draw.Skinned) {
+            it->Draw.SkinStateIndex=_SkinnedDraws.size();
+            _SkinnedDraws.push_back({next-1,{}});
+        }
+        objects[--next]=std::move(it->Draw);
+    }
+    for(std::size_t i=next;i<objects.size();++i) {
+        auto& draw=objects[i];
+        const auto index=static_cast<std::uint32_t>(i);
+        if(draw.Vegetation) {
+            auto& cell=*draw.Vegetation->Cell;
+            if(i==next||!objects[i-1].Vegetation||objects[i-1].Vegetation->Cell!=&cell)cell.First=index;
+            draw.PlantIndex+=index-draw.InstanceIndex;
+        } else {
+            _SceneObjectIndices[draw.ObjectID]=i;
+            _SceneTransformBranches.at(draw.ObjectID).DrawIndex=i;
+            if(draw.Skinned)_SkinnedDraws[draw.SkinStateIndex].ObjectIndex=i;
+            draw.MeshSlot=index;
+        }
+        draw.InstanceIndex=index;
+    }
+    if(!_ChangedInstanceTransforms.empty())_InstanceTransformsDirty=true;
+    if(!_VegetationStream.Empty()) {
+        for(auto& [id,cell]:_VegetationCells)cell.Retained=true;
+        if(!LayoutResidentInstances(true))return false;
+    } else if(!_InstanceTransformsDirty&&_InstanceTransformsBuffer&&
+              objects.size()<=_InstanceTransformsBuffer->GetSize()/sizeof(InstanceVertex)) {
+        // Non-streamed resident indices are exactly the dense CPU indices.
+        // Only the suffix may have moved or entered previously unused slots.
+        _ColorInstanceBatchesKnown=false;
+        _ResidentSlots=objects.size();
+        for(auto& [id,cell]:_VegetationCells)cell.ResidentFirst=static_cast<std::uint32_t>(cell.First);
+        for(auto i=next;i<objects.size();++i)_ChangedInstanceTransforms.push_back(static_cast<std::uint32_t>(i));
+    } else if(!LayoutResidentInstances(false))return false;
+    _ObjectSnapshotKnown=true;
+    return true;
+}
+
 bool Renderer::Extract(const FrameView& view,std::vector<DrawObject>& objects) {
     const auto sceneID=view.Scene->GetInstanceID();
     const auto& scene=static_cast<const Scene&>(*view.Scene);
@@ -352,7 +531,8 @@ bool Renderer::Extract(const FrameView& view,std::vector<DrawObject>& objects) {
     const bool sameStructure=_ObjectSnapshotKnown&&_ObjectSceneID==sceneID&&_ObjectCullingMask==mask&&
        _ObjectRequiredStaticFlags==view.RequiredStaticFlags&&scene.HasSameRenderStructure(_ObjectSceneRevision)&&
        RefreshSceneBindings(scene);
-    if(sameStructure&&(!refreshCells||_ExtractionDiagnostic.empty())) {
+    if(sameStructure&&(!refreshCells||_ExtractionDiagnostic.empty())&&
+        (!scene.HasMeshAttachments(_ObjectSceneRevision)||InsertAttachedMeshes(scene))) {
         std::vector<RenderObjectChange> changes;
         if(_ObjectSceneRevision==revision||
            (scene.GetRenderObjectChanges(_ObjectSceneRevision,changes)
@@ -400,7 +580,7 @@ bool Renderer::Extract(const FrameView& view,std::vector<DrawObject>& objects) {
         // Keep a dormant slot even if a formerly non-leaf node loses its
         // last non-rendering child without changing scene render structure.
         const bool inactive=!object->IsActiveInHierarchy();
-        const bool retainInactive=drawMesh&&node->BuiltinTransform&&node->Components.size()==3;
+        const bool retainInactive=drawMesh&&RetainsInactiveMesh(*node);
         if((!drawMesh&&!vegetation)||(inactive&&!retainInactive)||!(mask&(1u<<object->GetLayer()))) {
             ++_Statistics.SkippedObjects;continue;
         }
@@ -409,22 +589,7 @@ bool Renderer::Extract(const FrameView& view,std::vector<DrawObject>& objects) {
             const auto* component=object->GetTransform();
             return component?RenderObjectTransform::FromModel(component->GetPresentationWorldMatrix()):RenderObjectTransform{};
         }();
-        auto [branchEntry,added]=_SceneTransformBranches.try_emplace(node->ID);
-        auto* branch=&branchEntry->second;
-        auto* drawBranch=branch;
-        branch->Node=node;
-        branch->SharedTransform=sharedTransform;
-        // Retain just the paths to eligible draws, including singular ones.
-        // Map element addresses survive rehashes as the snapshot is built.
-        for(auto* parent=node->Parent;added&&parent;parent=parent->Parent) {
-            auto [parentEntry,parentAdded]=_SceneTransformBranches.try_emplace(parent->ID);
-            auto* parentBranch=&parentEntry->second;
-            parentBranch->Node=parent;
-            branch->NextSibling=parentBranch->FirstChild;
-            parentBranch->FirstChild=branch;
-            branch=parentBranch;
-            added=parentAdded;
-        }
+        auto* drawBranch=&BindDrawBranch(*node,sharedTransform);
         if(!transform.Valid) {
             drawBranch->DrawIndex=InvalidTransformIndex;
             _SceneObjectIndices.emplace(node->ID,InvalidTransformIndex);
@@ -451,22 +616,11 @@ bool Renderer::Extract(const FrameView& view,std::vector<DrawObject>& objects) {
         }
         if(!drawMesh)continue;
         drawBranch->DrawIndex=objects.size();
-        DrawObject data;data.ObjectID=object->GetInstanceID();data.Layer=object->GetLayer();data.Name=object->GetName();
-        data.Inactive=inactive;
-        data.ShadowMode=renderer->GetShadowCastingMode();
-        data.ReceiveShadows=renderer->GetReceiveShadows();
-        data.Skinned=object->GetComponent<ISkinnedMeshRendererComponent>()!=nullptr;
-        data.StaticShadowCaster=!data.Skinned&&
-            (object->GetStaticFlags()&StaticFlags::ShadowCasterStatic)!=StaticFlags::None;
-        SetDrawTransform(data,transform);
-        data.Mesh=mesh->GetMesh();
+        auto data=ExtractMeshDraw(*object,*mesh,*renderer,transform,inactive);
         if(objects.size()>=std::numeric_limits<std::uint32_t>::max())
             return Fail("Scene exceeds the renderer instance index range");
         data.InstanceIndex=static_cast<std::uint32_t>(objects.size());
         data.MeshSlot=data.InstanceIndex;
-        data.Materials.reserve(renderer->GetMaterialCount());
-        for(std::size_t slot=0;slot<renderer->GetMaterialCount();++slot) data.Materials.push_back(renderer->GetMaterial(slot));
-        data.MaterialCache.resize(data.Materials.size(),nullptr);
         _SceneObjectIndices.emplace(data.ObjectID,objects.size());
         if(data.Skinned) {
             data.SkinStateIndex=_SkinnedDraws.size();

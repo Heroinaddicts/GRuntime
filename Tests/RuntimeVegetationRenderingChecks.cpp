@@ -198,6 +198,7 @@ void CheckStreamSlots(IGRuntime& runtime,IRuntimeViewport& viewport,Resources& r
         Check(idle.Pixels==frame.Pixels&&!idle.Stats.InstanceTransformUploadBytes&&!idle.Stats.SceneSnapshotRebuilds,
             std::string(label)+" unstable idle draw");
         ++frames;
+        return stats.SceneSnapshotRebuilds;
     };
     step("initial",-.5,-1);
     step("evict first",0,0);
@@ -226,6 +227,19 @@ void CheckStreamSlots(IGRuntime& runtime,IRuntimeViewport& viewport,Resources& r
     step("all streamed cells out",3.5,0);
     step("reload",.5,-1);
     step("evict after reload",0,0);
+    auto* marker=runtime.CreateGameObject("Between stream hosts");
+    marker->AddComponent<IMeshComponent>()->SetMesh({Guid,2});
+    auto* markerRenderer=marker->AddComponent<IMeshRendererComponent>();
+    Check(markerRenderer->SetMaterials({{Guid,11},{Guid,12}}),"Marker materials");
+    marker->GetTransform()->SetLocalPosition({0,.15,1});
+    Check(floor->AddChild(marker,false),"Cannot insert between stream hosts");
+    for(unsigned i=0;i<2200;++i) {
+        marker->GetTransform()->SetLocalPosition({0,i%2?.15:.25,1});
+        floor->GetTransform()->SetLocalPosition({anchor,i%2?.05:0,0});
+    }
+    Check(!step("insert while streaming",.5,-1),"Inserted mesh lost stream membership");
+    step("evict across inserted mesh",0,0);
+    step("reload across inserted mesh",-.5,-1);
     Check(runtime.DestroyScene(scene),"Release streaming fixture");
     std::cout<<"Mixed stream 100km frames="<<frames<<" cold RGBA/visibility/picking differences=0\n";
 }
@@ -643,6 +657,17 @@ void CheckRendering(IGRuntime& runtime,IRuntimeViewport& viewport,Resources& res
     const auto publish=[&] {const bool ok=group->SetData(data,error);Check(ok,error);};
     publish();
     const auto full=Render(viewport,view);
+    // Insert ahead of an existing multi-part cell. Both the GPU slot and
+    // the per-plant CPU indices move, even for a newly attached dormant mesh.
+    auto* marker=runtime.CreateGameObject("Dormant marker");
+    marker->AddComponent<IMeshComponent>()->SetMesh({Guid,2});
+    Check(marker->AddComponent<IMeshRendererComponent>()->SetMaterials({{Guid,11},{Guid,12}}),"Marker material");
+    marker->SetActive(false);
+    Check(receiver->AddChild(marker,false),"Cannot insert a mesh before vegetation");
+    const auto shifted=Render(viewport,view);
+    Check(!shifted.Stats.SceneSnapshotRebuilds&&shifted.Pixels==full.Pixels&&
+        shifted.Stats.VisibleVegetationInstances==full.Stats.VisibleVegetationInstances,
+        "Inserting a mesh changed a retained vegetation cell");
     SceneRaycastHit hit;
     const auto picks=[&](float x,IGameObject* expected) {
         return viewport.Raycast(scene,{{x,.6f,5},{0,0,-1}},hit)&&hit.ObjectID==expected->GetInstanceID();

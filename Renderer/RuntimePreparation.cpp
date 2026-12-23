@@ -17,7 +17,8 @@ void Renderer::RefreshSkinPoses(const Scene& scene,const RenderFrustum::Frustum&
     const bool matchingScene=_ObjectSnapshotKnown&&_ObjectSceneID==scene.GetInstanceID();
     auto& workers=_Runtime.GetRenderWorkers();
     if(_SkinnedDraws.size()<minimumBatch||workers.WorkerCount()==0) {
-        for(auto& skin:_SkinnedDraws)RefreshSkinPose(skin,scene,matchingScene,frustum);
+        for(auto& skin:_SkinnedDraws)
+            if(!_SceneObjects[skin.ObjectIndex].Inactive)RefreshSkinPose(skin,scene,matchingScene,frustum);
         return;
     }
 
@@ -67,6 +68,7 @@ void Renderer::RefreshSkinPoses(const Scene& scene,const RenderFrustum::Frustum&
     for(std::size_t i=0;i<_SkinnedDraws.size();++i) {
         auto& skin=_SkinnedDraws[i];
         const auto& object=_SceneObjects[skin.ObjectIndex];
+        if(object.Inactive)continue;
         const auto* mesh=object.Geometry;
         const bool matchingStructure=matchingScene&&_ObjectAuthoringBatch==_Runtime._NextAuthoringBatch&&
             scene.HasSameRenderStructure(_ObjectSceneRevision);

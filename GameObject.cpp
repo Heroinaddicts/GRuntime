@@ -266,7 +266,8 @@ void NotifyRuntimePropertiesChanged(IGameObject* owner,bool notifyObservers) {
             // Evaluated animation and physics poses change transforms only.
             // Let each viewport refresh only the affected scene data.
             state.SceneOwner->InvalidateRenderSnapshot(state.ID);
-            if (FindUIScreenCanvasRoot(*owner)) state.SceneOwner->InvalidateUI();
+            if (!state.Owner.UICanvasObjects().empty() && FindUIScreenCanvasRoot(*owner))
+                state.SceneOwner->InvalidateUI();
             if(notifyObservers&&state.HasPropertyObservers)
                 state.Owner.MarkObjectPropertiesChanged(state.ID,RuntimePropertyChange::TransformPose);
         }

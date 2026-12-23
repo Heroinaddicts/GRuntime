@@ -2,6 +2,7 @@
 #include "GameObject.h"
 #include "Scene.h"
 #include "Components/TransformComponent.h"
+#include "Renderer/RuntimeRetainedMesh.h"
 #include <algorithm>
 #include <limits>
 #include <string_view>
@@ -26,6 +27,34 @@ bool SubtreeHasWorldRenderer(const GameObjectState& object) {
         pending.insert(pending.end(), child->Children.begin(), child->Children.end());
     }
     return false;
+}
+
+// Mesh-only hierarchies can change visibility in place, including attachments
+// below bones. Keep the structural path for lights, vegetation and any renderer
+// which could have been omitted by a cold extraction while inactive.
+bool UpdateMeshVisibility(GameObjectState& root) {
+    const auto retained=[](const GameObjectState& node) {
+        return RetainsInactiveMesh(node) && node.Object->GetComponent<IMeshComponent>() &&
+            node.Object->GetComponent<IMeshRendererComponent>();
+    };
+    if(root.Children.empty()) {
+        if(!retained(root))return false;
+        root.SceneOwner->InvalidateRenderSnapshot(root.ID,RenderObjectChangeKind::Renderer);
+        return true;
+    }
+    std::vector<const GameObjectState*> pending{&root};
+    std::vector<std::uint64_t> meshes;
+    while(!pending.empty()) {
+        const auto* node=pending.back();pending.pop_back();
+        if(node->Object->GetComponent<ILightComponent>()||node->Object->GetComponent<ITerrainVegetationComponent>())return false;
+        if(node->Object->GetComponent<IMeshRendererComponent>()) {
+            if(!retained(*node))return false;
+            meshes.push_back(node->ID);
+        }
+        pending.insert(pending.end(),node->Children.begin(),node->Children.end());
+    }
+    for(const auto id:meshes)root.SceneOwner->InvalidateRenderSnapshot(id,RenderObjectChangeKind::Renderer);
+    return !meshes.empty();
 }
 
 bool AffectsWorldSnapshot(const GameObjectState& object, SceneNodeEventType type) {
@@ -92,8 +121,8 @@ void Runtime::Notify(GameObjectState& object,SceneNodeEventType type,const char*
             object.SceneOwner->InvalidateUI();
             // Removing the last UI component can make a dormant mesh eligible
             // for incremental activation, even when extraction gave it no slot.
-            if(type==SceneNodeEventType::ComponentRemoved && object.BuiltinTransform &&
-               object.Components.size()==4 && !object.Object->IsActiveInHierarchy() &&
+            if(type==SceneNodeEventType::ComponentRemoved && RetainsInactiveMesh(object,1) &&
+               !object.Object->IsActiveInHierarchy() &&
                object.Object->GetComponent<IMeshComponent>() && object.Object->GetComponent<IMeshRendererComponent>())
                 object.SceneOwner->InvalidateRenderSnapshot();
         } else {
@@ -107,14 +136,23 @@ void Runtime::Notify(GameObjectState& object,SceneNodeEventType type,const char*
                 worldChanged=AffectsAnimationBindings(object,screenCanvas||type==SceneNodeEventType::Reparent);
             }
             if(worldChanged) {
-                // A plain mesh leaf has no child renderers, animation, lights or
-                // vegetation to rediscover when toggling its own active state.
-                const bool rendererChanged=materials||(type==SceneNodeEventType::ActiveChanged&&
-                    object.Children.empty()&&object.Components.size()==3&&object.BuiltinTransform&&
-                    object.Object->GetComponent<IMeshComponent>()&&object.Object->GetComponent<IMeshRendererComponent>());
-                const auto kind=mesh?RenderObjectChangeKind::Mesh:
-                    (rendererChanged?RenderObjectChangeKind::Renderer:RenderObjectChangeKind::Transform);
-                object.SceneOwner->InvalidateRenderSnapshot(transform||mesh||rendererChanged?object.ID:0,kind);
+                // Attach emits Create for every descendant, after its final
+                // parent and components are known. Detach still invalidates all
+                // bindings, including IDs reattached elsewhere in this frame.
+                if(type==SceneNodeEventType::Create&&RetainsInactiveMesh(object)&&
+                   object.Object->GetComponent<IMeshComponent>()&&object.Object->GetComponent<IMeshRendererComponent>()) {
+                    object.SceneOwner->InvalidateRenderSnapshot(object.ID,RenderObjectChangeKind::MeshAttached);
+                } else if(type==SceneNodeEventType::Create&&object.BuiltinTransform&&
+                          (object.Components.size()==1||(object.Components.size()==2&&object.Object->GetComponent<IAnimatorComponent>()))) {
+                    // Attaching a bound bone or Animator can affect an existing
+                    // palette. Neither owns a draw or light slot. Each mesh in
+                    // this subtree reports its own Create event separately.
+                    object.SceneOwner->InvalidateRenderSnapshot(object.ID);
+                } else if(type!=SceneNodeEventType::ActiveChanged||!UpdateMeshVisibility(object)) {
+                    const auto kind=mesh?RenderObjectChangeKind::Mesh:
+                        (materials?RenderObjectChangeKind::Renderer:RenderObjectChangeKind::Transform);
+                    object.SceneOwner->InvalidateRenderSnapshot(transform||mesh||materials?object.ID:0,kind);
+                }
             } else object.SceneOwner->InvalidateVisual();
             if (!_UICanvasObjects.empty() &&
                 (type==SceneNodeEventType::Create || type==SceneNodeEventType::Destroy ||
