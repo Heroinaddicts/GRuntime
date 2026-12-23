@@ -68,6 +68,11 @@ public:
     // Restore authoring transforms and leave the Controller paused until Play/Resume.
     virtual void StopClip() = 0;
     virtual AnimationClipPlaybackState GetClipPlaybackState() const = 0;
+    // Apply one layer's logical clocks, weight, shared speed/loop and replay
+    // identity, without firing markers or root motion. Apply only to matching
+    // controller definitions. Synchronized layers share the source clock.
+    virtual bool RestorePlaybackState(const AnimatorPlaybackState&) {return false;}
+    virtual bool RestoreClipPlaybackState(const AnimationClipPlaybackState&) {return false;}
 protected:
     using IComponent::IComponent;
 };

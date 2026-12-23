@@ -79,12 +79,14 @@ IComponent* Runtime::QuerySceneComponentByFileID(const IScene* scene,std::uint64
     return nullptr;
 }
 bool Runtime::GetSceneComponentFileID(const IComponent* input,std::uint64_t& fileID) const {
-    // Most reads use an authored wrapper; resolve that indexed identity without
-    // rescanning the hierarchy. Native script pointers need normalization once.
+    // A dynamic component commonly has no FileID. Only a registered native
+    // script can alias its wrapper's identity. Never walk the scene on misses.
     auto found=_ComponentFileIDs.find(input);
     if(found==_ComponentFileIDs.end()) {
-        auto* canonical=NormalizeComponent(input);if(!canonical)return false;
-        found=_ComponentFileIDs.find(canonical);if(found==_ComponentFileIDs.end())return false;
+        const auto native=_ScriptByNative.find(input);
+        if(native==_ScriptByNative.end())return false;
+        found=_ComponentFileIDs.find(native->second);
+        if(found==_ComponentFileIDs.end())return false;
     }
     auto* node=Find(found->second.ObjectID);
     if(!node||!node->SceneOwner||IsParked(node)||node->SceneOwner->GetInstanceID()!=found->second.SceneID)return false;

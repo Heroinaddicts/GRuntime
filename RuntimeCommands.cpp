@@ -42,6 +42,10 @@ bool Runtime::CanReparent(GameObjectState& child,GameObjectState* parent,bool ke
 }
 bool Runtime::RequestReparent(GameObjectState* child,GameObjectState* parent,bool keepWorld) {
     if(!IsUsable(child) || (parent && !IsUsable(parent))) return false;
+    // Only the private template builder can synchronously link newly allocated
+    // nodes. Older nodes and all unrelated commands retain the outer barrier.
+    if(_PrefabAssemblyBase&&child->ID>_PrefabAssemblyBase)
+        return ReparentNow(*child,parent,keepWorld);
     const bool pendingMove=std::any_of(_Commands.begin(),_Commands.end(),[&](const Command& command){
         return command.ObjectID==child->ID && (command.Type==CommandType::Reparent || command.Type==CommandType::Attach);
     });
@@ -78,6 +82,7 @@ bool Runtime::ReparentNow(GameObjectState& child,GameObjectState* parent,bool ke
         if(oldScene) oldScene->ClearMainCameraForNode(node->ID);
     }
     if(parent) {
+        child.SiblingHint=static_cast<std::uint32_t>(parent->Children.size());
         parent->Children.push_back(&child);
         child.DetachedHeld=false;
     }

@@ -1,5 +1,6 @@
 #include "GRuntime.h"
 #include "GameObject.h"
+#include "Components/ScriptComponent.h"
 #include "Api/RuntimeResourceApi.h"
 #include "PrefabDocument.h"
 #include <algorithm>
@@ -7,6 +8,20 @@
 #include <stdexcept>
 
 namespace GRuntime {
+void Runtime::FinishPrefabInitialization(bool complete) {
+    // A callback may destroy or move a member before activation. Roll back
+    // by lifetime ID, never by the current parent or a borrowed pointer.
+    RuntimeOperation operation(*this);
+    for(auto it=_PendingPrefabs.begin();it!=_PendingPrefabs.end();) {
+        auto& pending=it->second;
+        if(pending.Failed || std::any_of(pending.Nodes.begin(),pending.Nodes.end(),
+            [this](const auto& item){return !IsInScene(Find(item.ObjectID));})) {
+            for(const auto& item:pending.Nodes)
+                if(auto* node=Find(item.ObjectID);IsUsable(node))RequestDestroy(node,false);
+        } else if(!complete) {++it;continue;}
+        it=_PendingPrefabs.erase(it);
+    }
+}
 bool Runtime::GetPrefabOrigin(const IGameObject* object,ResourceReference& resource,
     std::uint64_t& rootRuntimeId,std::uint64_t& sourceId) const {
     if(!IsOwnerThread())return false;
@@ -24,14 +39,15 @@ IGameObject* Runtime::InstantiatePrefabData(IScene* scene,const PrefabData& data
 IGameObject* Runtime::AssemblePrefab(IScene* scene,const PrefabData& data,const ResourceReference& resource,
     IGameObject* parent,std::vector<PrefabObjectMapping>& mappings,std::string& error) {
     error.clear();
-    if(IsExecuting()||!scene||QueryGameObject(scene->GetInstanceID())!=scene) {
-        error="Prefab requires a live scene outside Runtime callbacks";return nullptr;
+    if(!CanAssemblePrefab()||!IsInScene(Find(scene))) {
+        error="Prefab requires a live scene on the idle owner thread or in a mutable script callback";return nullptr;
     }
     if(!parent)parent=scene;
-    if(QueryGameObject(parent->GetInstanceID())!=parent||parent->GetScene()!=scene) {
+    if(!IsInScene(Find(parent))||parent->GetScene()!=scene) {
         error="Prefab parent must belong to the target scene";return nullptr;
     }
     std::vector<PrefabObjectMapping> created;
+    const bool deferred=IsExecuting()||_ConstructionDepth;
     bool open=false;
     try {
         Json::Value document;
@@ -50,12 +66,42 @@ IGameObject* Runtime::AssemblePrefab(IScene* scene,const PrefabData& data,const 
             return it->first.first==sceneID?it->first.second:0;
         };
         const auto reserved=std::max(lastFileID(_SceneObjectIDs),lastFileID(_SceneComponentIDs));
-        if(SceneDocument::InstantiatePrefab(document,*this,*scene,*parent,output,created,error,reserved)) {
+        bool assembled=false;
+        {
+            struct AssemblyScope {
+                std::uint64_t& Base;
+                ~AssemblyScope(){Base=0;}
+            } scope{_PrefabAssemblyBase};
+            _PrefabAssemblyBase=_NextID;
+            assembled=SceneDocument::InstantiatePrefab(document,*this,*scene,*parent,output,created,error,reserved);
+        }
+        if(assembled) {
             const auto rootID=output->GetInstanceID();
             for(const auto& mapping:created) {
                 auto* node=Find(mapping.ObjectID);
                 if(!IsInScene(node))throw std::runtime_error("Prefab node missing before initialization");
                 node->Origin=std::make_unique<GameObjectState::PrefabOrigin>(resource,rootID,mapping.SourceID);
+            }
+            if(deferred) {
+                // Prepare peers before assigning references. The caller can
+                // configure typed instances now; lifecycle callbacks remain
+                // the exclusive responsibility of the normal startup cohort.
+                RuntimeOperation operation(*this);
+                if(_ScriptExecutionEnabled) {
+                    std::vector<ScriptComponent*> scripts;
+                    for(const auto& mapping:created) {
+                        auto* node=Find(mapping.ObjectID);
+                        if(!node->IsActiveInHierarchy())continue;
+                        for(const auto& entry:node->Components)
+                            if(auto* script=dynamic_cast<ScriptComponent*>(entry.Pointer);
+                               script&&script->IsEnabled()&&script->IsDomainAllowed())scripts.push_back(script);
+                    }
+                    for(auto* script:scripts)if(!script->PrepareInstance())
+                        throw std::runtime_error("Prefab script construction failed: "+script->GetScriptTypeID()+" "+script->GetScriptError());
+                    for(auto* script:scripts)if(!script->ApplyPreparedFields())
+                        throw std::runtime_error("Prefab script field restore failed: "+script->GetScriptError());
+                }
+                _PendingPrefabs.emplace(rootID,PendingPrefab{created});
             }
             open=false;
             if(EndConstruction(error)) {
@@ -83,7 +129,7 @@ IGameObject* Runtime::AssemblePrefab(IScene* scene,const PrefabData& data,const 
 }
 IGameObject* Runtime::InstantiatePrefab(IScene* scene,const ResourceReference& reference,IGameObject* parent,
     std::vector<PrefabObjectMapping>& mappings,std::string& error) {
-    if(IsExecuting()){error="Cannot load a Prefab inside a Runtime callback";return nullptr;}
+    if(!CanAssemblePrefab()){error="Cannot load a Prefab in this Runtime execution context";return nullptr;}
     auto* provider=GetResourceProvider();
     if(!provider){error="Prefab requires a Runtime resource provider";return nullptr;}
     PrefabData data;

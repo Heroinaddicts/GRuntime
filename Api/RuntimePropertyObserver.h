@@ -7,7 +7,8 @@ enum class RuntimePropertyChange : std::uint8_t {
     None = 0,
     Authored = 1,
     TransformPose = 2,
-    ScriptFields = 4
+    ScriptFields = 4,
+    AnimationPlayback = 8
 };
 
 inline constexpr RuntimePropertyChange operator|(RuntimePropertyChange left, RuntimePropertyChange right) {

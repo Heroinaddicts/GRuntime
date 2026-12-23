@@ -53,6 +53,12 @@ int main(int argc,char** argv){
         const auto original=animator->GetPlaybackState();const auto controller=animator->GetController(),defaultClip=animator->GetDefaultClip();
         Listener listener;runtime->RegisterListener(&listener);
         Check(animator->PlayClip({Guid,2},.25f),animator->GetLastError());runtime->Update(.25f);
+        const auto snapshot=animator->GetClipPlaybackState();
+        Check(snapshot.ReplaySequence&&animator->PlayClip({Guid,2},.25f)&&
+              animator->GetClipPlaybackState().ReplaySequence>snapshot.ReplaySequence&&
+              animator->RestoreClipPlaybackState(snapshot)&&
+              animator->GetClipPlaybackState().ReplaySequence==snapshot.ReplaySequence,
+              "Direct clip replay/restore identity lost");
         Check(Near(Position(model),22),"AnyState transition overrode direct Clip");
         auto playback=animator->GetClipPlaybackState();Check(playback.Active&&playback.Playing&&Near(playback.Time,.5f),"Direct Clip clock did not advance");
         const auto frozen=animator->GetPlaybackState();double parameter=0;

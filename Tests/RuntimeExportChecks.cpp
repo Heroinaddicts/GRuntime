@@ -4,7 +4,8 @@
 #include <type_traits>
 #include <vector>
 
-static_assert(GRuntime::RuntimeABIVersion >= 8, "Physics backend settings require Runtime ABI 8");
+static_assert(GRuntime::RuntimeABIVersion >= 10, "Scene component resource collection requires Runtime ABI 10");
+static_assert(GRuntime::ScriptModuleABIVersion >= 20, "Script access to playback state requires module ABI 20");
 
 GRuntime::IGRuntime* LoadFromOtherTranslationUnit(const std::string& path);
 

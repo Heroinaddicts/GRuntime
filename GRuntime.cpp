@@ -102,7 +102,7 @@ IGameObject* Runtime::CreateObject(Scene* scene,const std::string& name,IGameObj
     GameObjectState* parentState=Find(parent);
     if(_ShuttingDown || (parent && !IsUsable(parentState)) ||
        (scene && (!IsUsable(Find(scene)) || !parentState || parentState->SceneOwner!=scene))) return nullptr;
-    const bool deferred=_Depth!=0 || _Flushing;
+    const bool deferred=(_Depth!=0 || _Flushing) && !_PrefabAssemblyBase;
     RuntimeOperation operation(*this);
     const auto id=NextID();if(!id)return nullptr;
     GameObject* object=nullptr;

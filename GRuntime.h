@@ -1,6 +1,7 @@
 #pragma once
 #include "Api/GRuntimeApi.h"
 #include "Api/RuntimePropertyObserver.h"
+#include "Api/RuntimeSceneStateApi.h"
 #include "Api/RuntimeWeatherApi.h"
 #include "Api/RuntimeEnvironmentApi.h"
 #include "Animation/AnimationResources.h"
@@ -30,7 +31,7 @@ class RenderResourceLease;
 class Runtime final : public IGRuntime, public IWeatherRuntime, public IEnvironmentRuntime,
                       public IPrefabOriginRuntime, public IDetachedObjectRetention, public IFixedStepRuntime,
                       public IRuntimeServiceRegistry, public IScriptDispatcher, public IPhysicsShapeQueries,
-                      public IPhysicsBackendProbe {
+                      public IPhysicsBackendProbe, public IRuntimeSceneState {
 public:
     Runtime();
     ~Runtime() override;
@@ -71,6 +72,15 @@ public:
     void UnsubscribeEnvironmentEvents(std::uint64_t) override;
     bool AdvanceEnvironmentPreview(IScene&,float deltaSeconds) override;
     IGameObject* QueryGameObject(std::uint64_t id) const override;
+    bool ReadSceneNodes(IScene*,std::span<const std::uint64_t>,std::vector<SceneNodeState>&,std::string&) const override;
+    bool RemapSceneComponentReferences(SceneComponentState&,const SceneReferenceMapper&,std::string&) const override;
+    bool GetSceneComponentScriptType(const SceneComponentState&,std::string&,std::string&) const override;
+    bool ValidateSceneComponentResources(const SceneComponentState&,std::string&) const override;
+    bool WriteSceneNodes(IScene*,std::span<const SceneNodeState>,const std::map<std::uint64_t,std::uint64_t>&,
+        std::size_t&,std::string&) override;
+    bool CollectSceneComponentResources(const SceneComponentState&,std::vector<ResourceReference>&,
+        std::string&) const override;
+    bool IsPrefabAssemblyActive() const override {return IsOwnerThread() && _PrefabAssemblyBase!=0;}
     bool RegisterObjectPropertyObserver(std::uint64_t,IRuntimePropertyObserver*) override;
     void UnregisterObjectPropertyObserver(std::uint64_t,IRuntimePropertyObserver*) override;
     bool SynchronizePhysics(std::string&) override;
@@ -463,6 +473,15 @@ private:
     std::uint64_t _NextListener = 0;
     std::size_t _Depth = 0;
     std::size_t _ConstructionDepth = 0;
+    std::uint64_t _PrefabAssemblyBase = 0; // Highest pre-existing object ID.
+    bool CanAssemblePrefab() const;
+    bool OwnsConstructionScope() const;
+    struct PendingPrefab {
+        std::vector<PrefabObjectMapping> Nodes;
+        bool Failed=false;
+    };
+    std::map<std::uint64_t,PendingPrefab> _PendingPrefabs;
+    void FinishPrefabInitialization(bool complete);
     std::uint64_t _NextAuthoringBatch = 0;
     std::uint64_t _ConstructionAuthoringBatch = 0;
     std::uint64_t _CommandAuthoringBatch = 0;
@@ -508,7 +527,9 @@ private:
         std::uint64_t ObjectID,ComponentID,Lifetime;
         std::function<void(IScript&)> Invoke;
     };
-    std::map<const IScript*,ScriptComponent*> _ScriptByNative;
+    // Index by the public component base so a lookup can compare an unknown
+    // borrow without dereferencing it or downcasting an expired address.
+    std::map<const IComponent*,ScriptComponent*> _ScriptByNative;
     std::map<std::uint64_t,PostedScript> _ScriptPosts;
     std::uint64_t _NextScriptLifetime=0,_NextScriptPost=0;
     bool _DiscardingScriptPosts=false;

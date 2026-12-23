@@ -74,26 +74,28 @@ bool AnimatorComponent::PlayClip(const ResourceReference& clip,float seconds,flo
     if(clip.Guid.empty()||!clip.LocalID||!std::isfinite(seconds)||seconds<0||!std::isfinite(speed)||speed<0){_Error="Invalid direct Clip playback settings";return false;}
     AnimationClipPlaybackState next;next.Clip=clip;next.Active=true;next.Playing=true;next.Loop=loop;next.Time=seconds;next.Speed=speed;
     if(!ApplyClipPlayback(next))return false;
-    ++_SignalVersion;_ClipPlayback=next;_Playing=false;_Stopped=true;return true;
+    next.ReplaySequence=++_ReplaySequence;
+    ++_SignalVersion;_ClipPlayback=next;_Playing=false;_Stopped=true;PlaybackChanged();return true;
 }
 
 bool AnimatorComponent::SetClipPlaybackPlaying(bool playing){
     if(!_ClipPlayback.Active){_Error="No direct Clip playback is active";return false;}
     auto next=_ClipPlayback;
     if(!ApplyClipPlayback(next))return false;
-    next.Playing=playing;_ClipPlayback=next;++_SignalVersion;return true;
+    next.Playing=playing;_ClipPlayback=next;++_SignalVersion;PlaybackChanged();return true;
 }
 
 bool AnimatorComponent::SeekClip(float seconds){
     if(!_ClipPlayback.Active||!std::isfinite(seconds)||seconds<0){_Error="Invalid direct Clip seek time";return false;}
     auto next=_ClipPlayback;next.Time=seconds;
     if(!ApplyClipPlayback(next))return false;
-    _ClipPlayback=next;++_SignalVersion;return true;
+    _ClipPlayback=next;++_SignalVersion;PlaybackChanged();return true;
 }
 
 void AnimatorComponent::StopClip(){
     if(!_ClipPlayback.Active)return;
     _ClipPlayback={};_Playing=false;_Stopped=true;++_SignalVersion;
+    PlaybackChanged();
     // Keep the Controller's clock/parameters/transition snapshots intact. Only
     // remove evaluated transforms; its next explicit Play/Resume can evaluate it.
     for(auto id:_Applied){
@@ -111,7 +113,10 @@ void AnimatorComponent::UpdateClipPlayback(float delta){
         next.Time=ClipTime(seconds,next.Duration,next.Loop);
         if(!next.Loop&&seconds>=next.Duration)next.Playing=false;
     }
-    if(ApplyClipPlayback(next)){_ClipPlayback=next;return;}
+    if(ApplyClipPlayback(next)){
+        if(next.Time!=_ClipPlayback.Time||next.Playing!=_ClipPlayback.Playing)PlaybackChanged();
+        _ClipPlayback=next;return;
+    }
     const std::string error=_Error;StopClip();_Error=error;
 }
 }

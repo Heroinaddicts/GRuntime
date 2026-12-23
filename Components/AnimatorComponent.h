@@ -49,11 +49,13 @@ public:
     AnimationClipPlaybackState GetClipPlaybackState() const override {return _ClipPlayback;}
     bool Play(const std::string&,float,std::uint32_t) override;
     bool CrossFade(const std::string&,float,float,std::uint32_t) override;
-    void Pause() override {_Playing=false;_Stopped=true;_ClipPlayback.Playing=false;_RootMotionDelta={};++_SignalVersion;}
+    void Pause() override {_Playing=false;_Stopped=true;_ClipPlayback.Playing=false;_RootMotionDelta={};++_SignalVersion;PlaybackChanged();}
     void Resume() override;
     void Stop() override;
     bool Seek(float,std::uint32_t) override;
     AnimatorPlaybackState GetPlaybackState(std::uint32_t) const override;
+    bool RestorePlaybackState(const AnimatorPlaybackState&) override;
+    bool RestoreClipPlaybackState(const AnimationClipPlaybackState&) override;
     const std::string& GetLastError() const override {return _Error;}
     bool ResolveBone(const std::string&,std::uint64_t&) const override;
     void ForgetObject(std::uint64_t);
@@ -69,6 +71,8 @@ public:
 
 private:
     Runtime& Owner() const;
+    void PlaybackChanged();
+    void Replayed(std::uint32_t layer);
     void ConfigurationChanged();
     bool Ensure();
     void ClearPoses(bool retainClipPose=false);
@@ -108,7 +112,9 @@ private:
     bool _RootDispatchActive=false,_RootDispatchSubmitted=false;
     std::uint64_t _RootDispatchVersion=0;
     std::uint64_t _SignalVersion=1;
+    std::uint64_t _ReplaySequence=0;
     struct LayerInstance {
+        std::uint64_t ReplaySequence=0;
         int Current=-1,Next=-1;
         double Time=0,NextTime=0;
         float Weight=1,RootMotionWeight=1,TransitionSeconds=0,TransitionElapsed=0;

@@ -1,11 +1,14 @@
 #include "GRuntimeExport.h"
 #include "RuntimeResourceApi.h"
+#include "RuntimeSceneStateApi.h"
+#include "RuntimePropertyObserver.h"
 #include "RuntimeTerrainVegetationApi.h"
 #include "Internal/RuntimeScriptBindings.h"
 #include "PrefabDocument.h"
 #include <iostream>
 #include <limits>
 #include <stdexcept>
+#include <thread>
 
 namespace {
 void Check(bool value,const std::string& error){if(!value)throw std::runtime_error(error);}
@@ -18,12 +21,15 @@ public:
     static constexpr auto GameSproutScriptTarget=GRuntime::ScriptTarget::Client;
     explicit PrefabProbe(GRuntime::IGRuntime*) {}
     GRuntime::IGameObject* Target=nullptr;
+    int InitialValue=0;
     mutable bool Ready=false;
     bool IsScriptActivationReady(const GRuntime::IGRuntime* runtime)const noexcept override {
         return runtime->GetScriptExecutionDomain()!=GRuntime::ScriptExecutionDomain::Client || Ready;
     }
     void OnCreate(GRuntime::IGRuntime* runtime)override {
         ++Created;
+        if(_GameObject->GetTransform()->GetLocalPosition().X==17)
+            Check(InitialValue==53,"Caller values not visible at activation");
         GRuntime::ResourceReference resource;
         std::uint64_t root=0,source=0;
         Check(runtime->GetPrefabOrigin(_GameObject,resource,root,source)&&root==_GameObject->GetInstanceID()&&source==10,
@@ -117,6 +123,90 @@ public:
     bool LoadMaterial(const GRuntime::ResourceReference&,GRuntime::MaterialRenderData&,std::string&)override{return false;}
     bool LoadPrefab(const GRuntime::ResourceReference&,GRuntime::PrefabData& output,std::string& error)override {output=Data;error.clear();return true;}
 };
+void CheckPaths(const Provider& provider) {
+    using namespace GRuntime;
+    std::string error;
+    for(const auto path:{"", "/a.prefab", "a\\b.prefab", "D:/a.prefab", "../a.prefab",
+        "a/../b.prefab", "a//b.prefab", "./a.prefab", "a.prefab/", "A.PREFAB", ".prefab"}) {
+        auto result=Source;
+        Check(!IsValidPrefabPath(path)&&!provider.ResolvePrefabPath(path,result,error)&&
+              result==ResourceReference{}&&!error.empty(),"Invalid prefab path accepted");
+    }
+    auto result=Source;
+    Check(IsValidPrefabPath("Prefabs/Character.prefab")&&
+          !provider.ResolvePrefabPath("Prefabs/Character.prefab",result,error)&&
+          result==ResourceReference{}&&!error.empty(),"Unsupported lookup kept a stale reference");
+}
+class AssemblyProbe final : public GRuntime::ScriptBehaviour {
+public:
+    explicit AssemblyProbe(GRuntime::IGRuntime*) {}
+    int Runs=0;
+    std::uint64_t Spawned=0;
+    std::string Failure;
+    void FixedUpdate(GRuntime::IGRuntime* runtime,float) override {
+        if(Runs++)return;
+        try {
+            using namespace GRuntime;
+            std::string error;
+            auto* scene=_GameObject->GetScene();
+            std::vector<PrefabObjectMapping> mapping;
+            Check(runtime->BeginConstruction(error)&&runtime->BeginConstruction(error),error);
+            auto* root=runtime->InstantiatePrefab(scene,Source,_GameObject,mapping,error);
+            Check(root,error);
+            Spawned=root->GetInstanceID();
+            Check(root->Parent()==_GameObject&&root->FindChild("Target")&&root->GetScene()==scene&&
+                  mapping.size()==2&&runtime->IsExecuting()&&!Created,"Missing synchronous prefab graph");
+            root->GetTransform()->SetLocalPosition({17,0,0});
+            auto* prepared=root->GetComponent<PrefabProbe>();
+            Check(prepared&&prepared->Target==root->FindChild("Target"),"Typed prefab instance not ready");
+            prepared->InitialValue=53;
+            root->ForeachChild([&](IGameObject*) {
+                Check(!runtime->InstantiatePrefab(scene,Source,root,mapping,error),"Nested traversal escaped the operation barrier");
+            });
+            auto* doomed=runtime->InstantiatePrefab(scene,Source,root,mapping,error);
+            Check(doomed&&scene->DestroyGameObject(doomed),"Cannot destroy before activation");
+            Check(!runtime->InstantiatePrefab(scene,Source,doomed,mapping,error)&&!error.empty(),
+                  "Accepted a pending-destroy parent");
+            Check(runtime->EndConstruction(error)&&runtime->EndConstruction(error)&&!Created,
+                  "Activation escaped callback scope");
+        }catch(const std::exception& e){Failure=e.what();}
+    }
+};
+void CheckInStep(GRuntime::IGRuntime& runtime,Provider& provider) {
+    using namespace GRuntime;
+    std::string error;
+    Internal::RegisterScriptClass<AssemblyProbe>("assembly-probe","AssemblyProbe","Assembly.hpp",Source,{});
+    Check(runtime.RegisterScriptType(Internal::ScriptModuleTypes().back(),error),error);
+    runtime.SetResourceProvider(&provider);
+    auto* scene=runtime.CreateScene("Assembly");
+    auto* owner=scene->CreateGameObject("Driver");
+    Check(runtime.AddScriptComponent(owner,"assembly-probe",Source,1,error)&&runtime.BeginExecution(error),error);
+    auto* script=owner->GetComponent<AssemblyProbe>();Check(script,"Driver not active");
+    runtime.FixedUpdate(.02f);
+    Check(script->Runs==1&&script->Failure.empty()&&script->Spawned,script->Failure);
+    auto* root=runtime.QueryGameObject(script->Spawned);
+    Check(root&&root->GetTransform()->GetLocalPosition().X==17&&root->GetChildCount()==1&&
+          Created==1&&Initialized==1,"Incorrect initial state or double activation");
+    bool rejected=false;
+    std::thread foreign([&]{
+        std::vector<PrefabObjectMapping> mapping;std::string detail;
+        rejected=!runtime.InstantiatePrefabData(scene,provider.Data,nullptr,mapping,detail)&&!detail.empty();
+    });
+    foreign.join();Check(rejected,"Cross-thread assembly accepted");
+    std::vector<PrefabObjectMapping> mapping;
+    scene->ForeachChild([&](IGameObject*) {
+        Check(!runtime.InstantiatePrefabData(scene,provider.Data,nullptr,mapping,error),"Traversal allowed assembly");
+    });
+    FailInitialization=true;
+    Check(runtime.BeginConstruction(error),"Cannot start batch");
+    auto* failed=runtime.InstantiatePrefab(scene,Source,nullptr,mapping,error);
+    Check(failed,error);const auto id=failed->GetInstanceID();
+    Check(!runtime.EndConstruction(error)&&!error.empty()&&!runtime.QueryGameObject(id),
+          "Failed deferred activation left a live prefab");
+    FailInitialization=false;
+    Check(runtime.EndExecution(error)&&runtime.DestroyScene(scene)&&Released==2,"Release imbalance");
+    Created=Initialized=Released=0;
+}
 void CheckWaitingPrefab(GRuntime::IGRuntime& runtime,Provider& provider) {
     using namespace GRuntime;
     std::string error;
@@ -225,6 +315,8 @@ int main(int argc,char** argv) {
             {GRuntime::Internal::MakeField<PrefabProbe>("target","Target",&PrefabProbe::Target,static_cast<GRuntime::IGameObject*>(nullptr))});
         std::string error;Check(runtime->RegisterScriptType(GRuntime::Internal::ScriptModuleTypes().back(),error),error);
         auto document=Template();Check(PrefabDocument::Encode(document,provider.Data.Bytes,error),error);
+        CheckPaths(provider);
+        CheckInStep(*runtime,provider);
         Json::Value decoded;Check(PrefabDocument::Decode(provider.Data.Bytes,decoded,error)&&decoded==document,"Prepared Prefab round trip changed data");
         GRuntime::IScene* authored=nullptr;SceneDocument::ObjectIDs authoredIDs;
         SceneDocument::PreparedScene prepared;

@@ -31,7 +31,8 @@ bool Runtime::BindAuthoringIdentities(IScene* scene,const std::vector<SceneObjec
     const std::vector<SceneComponentBinding>& components,std::string& error) {
     error.clear();
     auto* root=Find(scene);
-    if(!IsInScene(root) || !root->IsSceneRoot() || _ShuttingDown || _Depth || _Updating || _Flushing) {
+    if(!IsInScene(root) || !root->IsSceneRoot() || _ShuttingDown ||
+       ((_Depth||_Updating||_Flushing)&&!IsPrefabAssemblyActive())) {
         error="Bind scene identities outside Runtime callbacks, on a live scene object";return false;
     }
     decltype(_ObjectFileIDs) byObject;
@@ -141,7 +142,7 @@ void Runtime::InvalidateDetachedScriptReferences(Scene* scene) {
 void Runtime::RefreshScriptObjectReferences() {
     // During source-scene assembly there are no native user instances. Binding
     // N identities must not scan N scene graphs before execution even starts.
-    if(!_ScriptExecutionEnabled) return;
+    if(!_ScriptExecutionEnabled||_PrefabAssemblyBase) return;
     RuntimeOperation operation(*this);
     for(const auto& key:SnapshotScriptIdentities()) {
         auto* node=Find(key.first);

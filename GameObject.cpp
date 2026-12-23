@@ -78,15 +78,18 @@ bool GameObjectState::SetSiblingIndex(std::size_t index) {
     if(Owner.IsExecuting() || !Owner.IsUsable(this) || Initializing || PendingAttach ||
         !Parent || !Owner.IsUsable(Parent) || Object==GetScene()) return false;
     auto& siblings=Parent->Children;
-    const auto found=std::find(siblings.begin(),siblings.end(),this);
+    if(siblings.empty())return false;
+    const std::size_t target=std::min(index,siblings.size()-1);
+    if(siblings[target]==this)return true;
+    const auto found=SiblingHint<siblings.size()&&siblings[SiblingHint]==this
+        ?siblings.begin()+SiblingHint:std::find(siblings.begin(),siblings.end(),this);
     if(found==siblings.end()) return false;
     const std::size_t current=static_cast<std::size_t>(found-siblings.begin());
-    const std::size_t target=std::min(index,siblings.size()-1);
-    if(current==target) return true;
     RuntimeOperation operation(Owner);
     // 旋转指针区间，不分配/重建对象或组件，局部与世界变换均保持原值。
     if(current<target) std::rotate(siblings.begin()+current,siblings.begin()+current+1,siblings.begin()+target+1);
     else std::rotate(siblings.begin()+target,siblings.begin()+current,siblings.begin()+current+1);
+    SiblingHint=static_cast<std::uint32_t>(target);
     Owner.Notify(*this,SceneNodeEventType::SiblingOrderChanged,"",Parent->ID);
     return true;
 }

@@ -612,6 +612,7 @@ namespace GRuntime {
     class GRUNTIME_PUBLIC_TYPE IPrefabOriginRuntime {
     public:
         virtual ~IPrefabOriginRuntime() = default;
+        virtual bool IsPrefabAssemblyActive() const {return false;}
         virtual bool GetPrefabOrigin(const IGameObject*, ResourceReference&, std::uint64_t& rootRuntimeId,
                                      std::uint64_t& sourceId) const = 0;
     };
@@ -733,7 +734,10 @@ namespace GRuntime {
         virtual bool Raycast(IScene*,const WorldRay&,double maxDistance,PhysicsRaycastHit&,
             const PhysicsQuerySettings&,std::string& error) {error="Physics queries are unavailable";return false;}
         virtual IGameObject* InstantiateModel(IScene*, const ResourceReference&, IGameObject*, std::string& error) { error="Model instantiation is unavailable";return nullptr; }
-        // Atomic template assembly; output mappings change only on success.
+        // Owner thread while idle or in a mutable script callback. Hierarchy
+        // and authored fields are ready on return. Use Begin/EndConstruction
+        // to set initial values before OnCreate. Inside callbacks activation
+        // waits for the safe boundary. Mappings change only on success.
         // parent=nullptr denotes the scene root. All internal authored references
         // are remapped to fresh scene identities before any initialization runs.
         virtual IGameObject* InstantiatePrefabData(IScene*, const PrefabData&, IGameObject*,
@@ -910,6 +914,13 @@ namespace GRuntime {
 }
 
 #define GET_MODULE(runtime, value, Name) ((value)=(runtime)->FindModule<I##Name>(#Name))
+
+namespace GRuntime {
+    inline bool IsPrefabAssemblyActive(const IGRuntime& runtime) {
+        const auto* extension=dynamic_cast<const IPrefabOriginRuntime*>(&runtime);
+        return extension && extension->IsPrefabAssemblyActive();
+    }
+}
 
 #include "RuntimeAnimationApi.h"
 #include "RuntimeScriptApi.h"

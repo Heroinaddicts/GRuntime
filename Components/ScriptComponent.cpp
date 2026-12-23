@@ -17,6 +17,16 @@ ScriptDispatchScope::~ScriptDispatchScope() {CurrentDispatch=Previous;}
 bool Runtime::IsInvokingScript(const IScript* script) const {
     return script && CurrentDispatch && CurrentDispatch->World==this && CurrentDispatch->Script==script;
 }
+bool Runtime::CanAssemblePrefab() const {
+    if(!IsOwnerThread()||_ShuttingDown||_Flushing||_EndingFrame||_PrefabAssemblyBase)return false;
+    if(!IsExecuting())return true;
+    return _InvokingScript && IsInvokingScript(_InvokingScript->GetNativeInstance()) &&
+           CurrentDispatch->Depth==_Depth;
+}
+bool Runtime::OwnsConstructionScope() const {
+    return !CurrentDispatch || CurrentDispatch->World!=this ||
+           _ConstructionDepth>CurrentDispatch->ConstructionFloor;
+}
 
 ScriptComponent::ScriptComponent(Runtime& runtime,IGameObject* owner,std::string type,ResourceReference source,std::uint64_t id)
     :IScriptComponent(owner),_Runtime(runtime),_TypeID(std::move(type)),_Source(std::move(source)),_InstanceID(id) {BindDefaults();}
@@ -63,6 +73,8 @@ bool ScriptComponent::IsAttached() const {
 template<class Callback>
 void ScriptComponent::Dispatch(IScript& instance, ScriptLifecyclePhase phase, Callback&& callback) {
     ScriptDispatchScope active(&_Runtime,&instance);
+    active.Depth=_Runtime._Depth;
+    active.ConstructionFloor=_Runtime._ConstructionDepth;
     // Keep the guard active across both the actual callback and the project's
     // surrounding work. A wrapper must neither skip nor replay a callback.
     enum class Result { Pending, Entered, Completed, Repeated };

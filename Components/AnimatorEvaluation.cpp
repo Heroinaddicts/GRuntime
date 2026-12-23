@@ -47,10 +47,16 @@ bool AnimatorComponent::StartTransition(std::uint32_t layerIndex,int state,float
     auto& layer=_Layers[layerIndex];const auto& definition=_ControllerData->Layers[layerIndex];
     const double duration=Duration(layerIndex,state);if(duration<0)return false;
     std::vector<TransformPose> checked;if(!StatePose(layerIndex,state,duration*offset,checked))return false;
-    if(seconds==0){ExitStates(layerIndex);layer.Current=state;layer.Time=duration*offset;layer.Next=-1;layer.Frozen=false;EnterState(layerIndex,layer.Current);return ApplyPose();}
+    if(seconds==0){
+        ExitStates(layerIndex);layer.Current=state;layer.Time=duration*offset;layer.Next=-1;layer.Frozen=false;
+        EnterState(layerIndex,layer.Current);
+        if(!ApplyPose())return false;
+        Replayed(layerIndex);return true;
+    }
     if(layer.Next>=0){for(std::uint32_t synced=0;synced<_Layers.size();++synced)if(_ControllerData->Layers[synced].SyncedLayerIndex==int(layerIndex)){auto& item=_Layers[synced];item.FrozenPose=item.Pose;item.FrozenCoverage=item.PoseCoverage;item.Frozen=!item.FrozenPose.empty();}
         ExitState(layerIndex,layer.Next);layer.FrozenPose=layer.Pose;layer.FrozenCoverage=layer.PoseCoverage;layer.Frozen=!layer.FrozenPose.empty();}
-    layer.Next=state;layer.NextTime=duration*offset;layer.TransitionSeconds=seconds;layer.TransitionElapsed=0;EnterState(layerIndex,layer.Current);EnterState(layerIndex,layer.Next);return true;
+    layer.Next=state;layer.NextTime=duration*offset;layer.TransitionSeconds=seconds;layer.TransitionElapsed=0;
+    EnterState(layerIndex,layer.Current);EnterState(layerIndex,layer.Next);Replayed(layerIndex);return true;
 }
 bool AnimatorComponent::CrossFade(const std::string& name,float seconds,float offset,std::uint32_t layerIndex){if(!std::isfinite(seconds)||seconds<0||!std::isfinite(offset)||offset<0||!Ensure()||layerIndex>=_Layers.size())return false;StopClip();layerIndex=SourceLayer(layerIndex);const int state=StateIndex(layerIndex,name);if(state<0){_Error="Animator state does not exist: "+name;return false;}if(!StartTransition(layerIndex,state,seconds,offset))return false;SynchronizeLayers(layerIndex);_Playing=true;_Stopped=false;return true;}
 bool AnimatorComponent::Conditions(const AnimatorTransition& transition)const{

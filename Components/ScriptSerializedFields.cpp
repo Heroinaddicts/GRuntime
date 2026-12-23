@@ -6,7 +6,7 @@
 namespace GRuntime {
 bool ScriptComponent::RestoreSerializedFields(const std::map<std::string,ScriptValue>& values,std::string& error) {
     error.clear();
-    if(_Instance||_InvocationDepth||_Runtime.IsExecuting()) {
+    if(_Instance||_InvocationDepth||(_Runtime.IsExecuting()&&!_Runtime.IsPrefabAssemblyActive())) {
         error="Restore serialized script fields outside Runtime callbacks and before native execution starts";return false;
     }
     // Validate the full stored snapshot before projecting it. A removed field

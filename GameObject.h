@@ -54,6 +54,9 @@ public:
     std::unique_ptr<PrefabOrigin> Origin;
     std::string Name;
     std::uint8_t Layer = DefaultLayer;
+    // Check against the current array before use. Other siblings need no
+    // bookkeeping on rotations or removals.
+    std::uint32_t SiblingHint = 0;
     std::uint64_t TagID = 0;
     StaticFlags Static = StaticFlags::None;
     GameObjectState* Parent = nullptr;

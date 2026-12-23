@@ -13,6 +13,8 @@ struct ScriptDispatchScope final {
     const Runtime* World;
     const IScript* Script;
     const ScriptDispatchScope* Previous;
+    std::size_t Depth=0;
+    std::size_t ConstructionFloor=0;
 };
 
 class ScriptComponent final : public IScriptComponent, public IScriptActivation {

@@ -228,6 +228,16 @@ public:
     virtual bool LoadVegetationCell(const ResourceReference&,TerrainVegetationData& data,std::string& error) {
         data={};error="Vegetation cell loading is unavailable";return false;
     }
+    // Owner-thread, synchronous lookup in the provider's prepared index.
+    // Case-sensitive, Assets-relative, e.g. Prefabs/Character.prefab. No I/O.
+    // Invalid, absent or ambiguous keys must clear out and report the cause.
+    virtual bool ResolvePrefabPath(const std::string& path,ResourceReference& out,std::string& error) const {
+        out={};
+        error=IsValidPrefabPath(path)?"Prefab path lookup is unavailable":"Invalid Assets-relative Prefab path";
+        return false;
+    }
+    // In-memory index only. False also covers providers unable to confirm absence.
+    virtual bool IsMissing(const ResourceReference&) {return false;}
 };
 
 }

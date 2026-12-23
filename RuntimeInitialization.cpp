@@ -8,7 +8,7 @@
 namespace GRuntime {
 bool Runtime::BeginConstruction(std::string& error) {
     error.clear();
-    if(_ShuttingDown || _ConstructionDepth==std::numeric_limits<std::size_t>::max()) {
+    if(!IsOwnerThread() || _ShuttingDown || _ConstructionDepth==std::numeric_limits<std::size_t>::max()) {
         error="Runtime cannot begin object construction";return false;
     }
     if(!_ConstructionDepth)
@@ -18,7 +18,9 @@ bool Runtime::BeginConstruction(std::string& error) {
 }
 bool Runtime::EndConstruction(std::string& error) {
     error.clear();
-    if(!_ConstructionDepth) {error="Runtime has no open construction scope";return false;}
+    if(!IsOwnerThread()||!_ConstructionDepth||!OwnsConstructionScope()) {
+        error="No construction scope owned by this caller";return false;
+    }
     --_ConstructionDepth;
     // A scope opened by a component commits at the enclosing callback/traversal
     // boundary, after pending Attach/Remove/Destroy commands have been applied.
@@ -116,6 +118,10 @@ bool Runtime::InitializePendingComponents(std::string& error,bool allowScripts,b
     };
     const auto fail=[&](const InitializationRecord& record,const std::string& message) {
         if(error.empty()) error=message;
+        if(auto* node=Find(record.ObjectID);node&&node->Origin) {
+            auto prefab=_PendingPrefabs.find(node->Origin->RootID);
+            if(prefab!=_PendingPrefabs.end())prefab->second.Failed=true;
+        }
         if(auto* entry=resolve(record)) {
             entry->InitializationQueued=false;
             entry->InitializationFailed=true;
@@ -269,6 +275,8 @@ bool Runtime::InitializePendingComponents(std::string& error,bool allowScripts,b
     // Entry was outside construction. A failing user callback must not leave
     // newly opened scopes blocking every later frame and rollback operation.
     if(!error.empty()) _ConstructionDepth=0;
+    if(!_PendingPrefabs.empty())
+        FinishPrefabInitialization(error.empty()&&!_ConstructionDepth&&(allowScripts||!_ScriptExecutionEnabled));
     return error.empty();
 }
 }

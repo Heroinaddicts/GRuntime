@@ -36,7 +36,7 @@ GameLogic 工厂通过接收 IGRuntime* 的构造函数创建 Script 和 Module 
 实例借用当前执行会话的 Runtime。脚本工厂在调用构造函数前绑定所属 GameObject。
 构造函数只绑定实例状态。脚本依赖同批装配结果的逻辑放在 OnInitialized，
 模块查找其他模块的逻辑放在 Initialize 或之后的阶段。
-GameLogic 的创建回调显式接收 Runtime 指针。当前 Runtime ABI 为 8，脚本模块 ABI 为 19，宿主和项目动态库须使用匹配的 SDK 重新构建。
+GameLogic 的创建回调显式接收 Runtime 指针。当前 Runtime ABI 为 10，脚本模块 ABI 为 20。场景状态接口新增资源枚举虚方法，宿主和项目动态库须使用匹配的 SDK 重新构建。
 
 脚本执行域与回调
 每个 Runtime 默认使用 ScriptExecutionDomain::Standalone。宿主在所属线程、执行已停止且 Runtime 空闲时调用 SetScriptExecutionDomain(domain, error)，用 GetScriptExecutionDomain() 查询。非法值、构造或执行期间的设置返回 false 并保留原值。EndExecution 后保留当前选择。
@@ -64,9 +64,26 @@ PostScript(target, invoke, error) 可从 OnCreate 排队。true 表示已接收�
 正常放行按现有装配队列同步提交。可用 BeginConstruction 和 EndConstruction 包住多次放行，按批次统一执行 OnCreate，再执行 OnInitialized。批内返回 true 表示已入队，须同时检查 EndConstruction 的结果。未激活的层级须等待层级生效。回调可能移除对象或组件，提交后重新查询。回调抛错按初始化失败处理。脚本禁用后重新启用会创建新实例，需重新检查就绪状态。
 
 场景身份与动态模板
+资源提供者的 ResolvePrefabPath 按 Assets 相对路径精确匹配主产物，例如 Prefabs/Character.prefab。先用 IsValidPrefabPath 校验大小写敏感的正斜杠路径。未支持、路径非法、缺失或有歧义时清空输出并报告原因。查询只读本地索引，不解析源文件。
+属主线程在空闲状态或可变脚本回调内可同步调用 InstantiatePrefab 和 InstantiatePrefabData。只在模板装配范围内即时连接新节点，已有命令和当前帧的遍历快照保持原边界。释放、普通遍历、监听器和非属主线程调用会失败。
+可在嵌套 BeginConstruction 和 EndConstruction 之间设置初值。在已启用脚本的世界中，符合执行域且活跃的脚本先构造并恢复字段，调用者可在返回后立即配置。OnCreate 和 OnInitialized 等外层构造与回调结束后的初始化阶段执行，新脚本从下一个遍历批次开始参与更新。失败返回空指针且保留原映射。延后激活的失败经 OperationFailed 通知，并按运行时 ID 清理这一批模板节点。调用者若取消构造，应先销毁候选，再关闭所有自己打开的范围。
+节点和组件指针只供当次调用借用。跨回调保存实例 ID，以 QueryGameObject 重新解析并确认仍在目标场景。
 场景装配期间发布作者对象和组件 FileID。使用 QuerySceneObjectByFileID 和 QuerySceneComponentByFileID 在指定场景查回对象或组件，脚本返回 IScriptComponent。GetSceneObjectFileID、GetSceneComponentFileID 反查 FileID。脚本 InstanceID 和组件运行时序号各有自己的作用域，不能代替 FileID。监听器只收到注册后产生的事件，订阅后应主动获取一次当前快照。
 动态模板使用新分配的场景 FileID。对活跃场景中的原始实例节点调用 GetPrefabOrigin(object, resource, rootRuntimeId, sourceId)，可在 OnCreate 之前获得原始资源、实例根运行时 ID 和模板内对象 ID。InstantiatePrefabData 只携带字节，成功时资源引用为空。作者对象和后加节点查询失败，输出不变。
 换父不会重写原始来源，原根被销毁后存活的子节点仍携带原根 ID。使用该 ID 前应重新查询对象。来源跟随本次运行时实例，未写入场景或模板。跨会话和跨 Runtime 不能复用运行时 ID。
+
+分批读写与变更观察
+在属主线程用 dynamic_cast<IRuntimeSceneState*>(runtime) 获取 RuntimeSceneStateApi.h 的可选扩展。先注册 IRuntimeListener 接收结构变化，再按需注册 IRuntimeDetailedPropertyObserver 观察指定节点。订阅方须在释放前注销。没有订阅时不会保存属性副本或每帧生成节点数据。
+ReadSceneNodes 按传入 ID 顺序返回独立值。根节点的 ParentID 为零。Components 与 GetComponentAt 顺序一致，包含固有 Transform。组件文档只记录当前白名单的实例配置和资源 Guid、LocalID，不读取资源内容。场景环境和主相机仍用 IScene。脚本只记录作者字段，实时字段另由 ReadFields 读取。
+筛掉不需要的组件后，可用 GetSceneComponentScriptType 校验脚本声明。RemapSceneComponentReferences 同步调用映射函数，按 ObjectID 重映射 Animator 与蒙皮目标，按 ObjectFileID 和 ComponentFileID 重映射脚本引用。已赋值的根 FileID 0 保留。返回零清空可空脚本槽，已绑定的动画目标丢失则报错。回调抛错、目标冲突或组件类型不符时原值不变。
+属主线程可以在创建场景和 BeginExecution 前调用 CollectSceneComponentResources。它校验单个组件值，按 Guid 和 LocalID 去重后替换调用者的直接引用清单。嵌套脚本字段中的资源计入清单，空槽与脚本代码声明 Source 除外。失败保留原输出。此操作不访问资源提供者、文件或物理系统。播放中的直接 Clip、模板来源和场景环境由调用方另行收集，传递依赖由本地资源管理方解析。
+需要本地资源的调用方可显式调用 ValidateSceneComponentResources。它仅通过资源提供者的 IsMissing 查询内存索引。提供者默认无法确认缺失时返回 false。明确缺失或引用存在但未安装提供者时校验失败，错误包含 Guid 和 LocalID。脚本 Source 由代码注册表解释。
+执行关闭时可分批装配场景。把脚本作者字段与所引用节点和组件的 FileID 全部装配妥当后再调用 BeginExecution。启动过程先准备实例并恢复字段和引用，再执行 OnCreate。若还需要实例创建后才能提供的初值，脚本可用 IScriptActivationGate 等待，调用者在 BeginExecution 返回后通过 GetLiveScript 找到实例，补齐初值后用 IScriptActivation 放行。
+空世界复建时先 BeginConstruction，再 CreateScene 并为各节点创建空对象。建立包含场景根在内的源实例 ID 到本地实例 ID 的完整映射。按父子和依赖顺序分批调用 WriteSceneNodes，Animator 先于引用它的蒙皮组件。保留未列出的组件，可省略 Transform 保留本地 TRS。要删除指定实例用 RemoveComponentInstance。场景内已绑定的 FileID 不得变更。重复脚本按声明和来源匹配，本地脚本实例号保留。写入失败时 completed 表示完整成功的前缀，当前节点可能已变更，应销毁候选后再 EndConstruction。
+
+动画播放状态
+GetPlaybackState(layer) 返回当前和目标状态、逻辑秒数、归一化进度、层权重、全局及状态速率、循环和过渡时钟。第零层带控制器参数。GetClipPlaybackState 读取独立片段。ReplaySequence 区分同一动作的重复播放，同步层共享源层序号。Seek、暂停与继续不会递增序号。
+在具有相同资源和绑定的目标上先逐层 RestorePlaybackState，最后按需 RestoreClipPlaybackState。恢复逻辑时钟不补发历史通知和根运动。已中断过渡的冻结姿态、IK、已累积运动和已发事件不属于播放时钟。通过 RuntimePropertyChange::AnimationPlayback 观察播放、参数和时钟变化，通知在现有属性事件边界合并。
 
 所有权与节点树
 Runtime 持有场景，场景持有对象，对象持有组件；外部指针只借用，不自行 delete。

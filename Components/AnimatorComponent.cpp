@@ -89,6 +89,7 @@ bool AnimatorComponent::SetParameter(const std::string& name,AnimatorParameterTy
             if(durations[i].first>0)layer.Time=layer.Time/durations[i].first*changed[i].first;
             if(durations[i].second>0)layer.NextTime=layer.NextTime/durations[i].second*changed[i].second;
         }
+        if(previous!=value)PlaybackChanged();
         return true;
     }return false;
 }
@@ -111,7 +112,7 @@ bool AnimatorComponent::SetLayerWeight(std::uint32_t index,float weight){
     std::vector<std::pair<double,double>> before;for(std::uint32_t i=0;i<_Layers.size();++i)before.push_back({Duration(i,_Layers[i].Current),_Layers[i].Next>=0?Duration(i,_Layers[i].Next):0});
     ++_SignalVersion;_Layers[index].Weight=weight;_RootMotionDelta={};
     for(std::uint32_t i=0;i<_Layers.size();++i){if(before[i].first>0)_Layers[i].Time=_Layers[i].Time/before[i].first*Duration(i,_Layers[i].Current);if(before[i].second>0)_Layers[i].NextTime=_Layers[i].NextTime/before[i].second*Duration(i,_Layers[i].Next);}
-    return ApplyPose();
+    PlaybackChanged();return ApplyPose();
 }
 bool AnimatorComponent::Play(const std::string& name,float normalized,std::uint32_t index){
     if(!std::isfinite(normalized)||normalized<0||!Ensure()||index>=_Layers.size())return false;
@@ -120,9 +121,9 @@ bool AnimatorComponent::Play(const std::string& name,float normalized,std::uint3
     std::vector<TransformPose> checked;if(!StatePose(index,state,normalized*duration,checked))return false;
     ++_SignalVersion;for(std::uint32_t i=0;i<_Layers.size();++i)if(SourceLayer(i)==index)ExitStates(i);auto& layer=_Layers[index];layer.Current=state;layer.Next=-1;layer.Time=normalized*duration;
     _Playing=true;_Stopped=false;layer.Frozen=false;_Error.clear();
-    SynchronizeLayers(index);if(ApplyPose()){EnterState(index,layer.Current);return true;}_Playing=false;ClearPoses();return false;
+    SynchronizeLayers(index);if(ApplyPose()){EnterState(index,layer.Current);Replayed(index);return true;}_Playing=false;ClearPoses();return false;
 }
-void AnimatorComponent::Resume(){StopClip();if(Ensure()){_Playing=true;_Stopped=false;}}
+void AnimatorComponent::Resume(){StopClip();if(Ensure()){_Playing=true;_Stopped=false;PlaybackChanged();}}
 void AnimatorComponent::Stop(){
     _ClipPlayback={};
     // Direct playback can observe a resource revision while the Controller is
@@ -132,21 +133,41 @@ void AnimatorComponent::Stop(){
     }
     for(auto& goal:_IKGoals)goal={};_LookAt={};
     ++_SignalVersion;for(std::uint32_t i=0;i<_Layers.size();++i){ExitStates(i);auto& layer=_Layers[i];layer.Time=0;layer.Next=-1;layer.Frozen=false;}
-    _Playing=false;_Stopped=true;ClearPoses();
+    _Playing=false;_Stopped=true;ClearPoses();PlaybackChanged();
 }
 bool AnimatorComponent::Seek(float seconds,std::uint32_t index){
     if(!std::isfinite(seconds)||seconds<0||!Ensure()||index>=_Layers.size())return false;
     index=SourceLayer(index);++_SignalVersion;auto& layer=_Layers[index];if(layer.Next>=0)ExitState(index,layer.Next);layer.StartMarkers.clear();_RootMotionDelta={};layer.Time=seconds;layer.Next=-1;layer.Frozen=false;
     for(std::uint32_t i=0;i<_Layers.size();++i)if(SourceLayer(i)==index)_Layers[i].StartMarkers.clear();
-    SynchronizeLayers(index);return ApplyPose();
+    SynchronizeLayers(index);PlaybackChanged();return ApplyPose();
 }
 AnimatorPlaybackState AnimatorComponent::GetPlaybackState(std::uint32_t index)const{
     AnimatorPlaybackState result;
     if(!const_cast<AnimatorComponent*>(this)->Ensure()||index>=_Layers.size())return result;
-    const auto& layer=_Layers[index];const auto& definition=_ControllerData->Layers[index];result.Playing=_Playing;result.Time=float(layer.Time);
-    if(layer.Current>=0){result.CurrentState=definition.States[layer.Current].Name;if(layer.Next>=0)result.NextState=definition.States[layer.Next].Name;
-        const double duration=const_cast<AnimatorComponent*>(this)->Duration(index,layer.Current);if(duration>0)result.NormalizedTime=float(layer.Time/duration);
-        result.TransitionWeight=layer.Next>=0&&layer.TransitionSeconds>0?std::clamp(layer.TransitionElapsed/layer.TransitionSeconds,0.f,1.f):0;
-    }return result;
+    const auto& layer=_Layers[index];
+    const auto source=SourceLayer(index);
+    const auto& states=_ControllerData->Layers[source].States;
+    result.LayerIndex=index;result.LayerWeight=layer.Weight;
+    result.Playing=_Playing;result.Stopped=!_Playing&&_Pose.empty();
+    result.Speed=_Speed;result.AnimatorLoop=_Loop;result.ReplaySequence=_Layers[source].ReplaySequence;
+    if(index==0)for(const auto& p:_ControllerData->Parameters)
+        result.Parameters.push_back({p.Name,p.Type,_Parameters.at(p.Name)});
+    if(layer.Current>=0) {
+        const auto& current=states[layer.Current];
+        result.CurrentState=current.Name;result.Time=float(layer.Time);
+        result.StateSpeed=current.Speed;result.Loop=current.Loop&&_Loop;
+        const auto duration=const_cast<AnimatorComponent*>(this)->Duration(index,layer.Current);
+        if(duration>0){result.Duration=float(duration);result.NormalizedTime=float(layer.Time/duration);}
+    }
+    if(layer.Next>=0) {
+        const auto& next=states[layer.Next];
+        result.NextState=next.Name;result.NextTime=float(layer.NextTime);
+        result.NextStateSpeed=next.Speed;result.NextLoop=next.Loop&&_Loop;
+        const auto duration=const_cast<AnimatorComponent*>(this)->Duration(index,layer.Next);
+        if(duration>0){result.NextDuration=float(duration);result.NextNormalizedTime=float(layer.NextTime/duration);}
+        result.TransitionSeconds=layer.TransitionSeconds;result.TransitionElapsed=layer.TransitionElapsed;
+        if(layer.TransitionSeconds>0)result.TransitionWeight=std::clamp(layer.TransitionElapsed/layer.TransitionSeconds,0.f,1.f);
+    }
+    return result;
 }
 }

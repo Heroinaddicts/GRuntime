@@ -1,5 +1,6 @@
 #include "GRuntimeExport.h"
 #include "RuntimeResourceApi.h"
+#include "RuntimePropertyObserver.h"
 #include <cmath>
 #include <iostream>
 #include <map>
@@ -50,6 +51,13 @@ public:
 };
 class Events final : public GRuntime::IRuntimeListener {
 public:int Changes=0;void OnSceneNodeEvent(const GRuntime::SceneNodeEvent& e)override{if(e.Type==GRuntime::SceneNodeEventType::ComponentChanged)++Changes;}
+};
+class PlaybackObserver final : public GRuntime::IRuntimeDetailedPropertyObserver {
+public:
+    unsigned Changes=0;
+    void OnRuntimeObjectPropertiesChanged(std::uint64_t,std::uint64_t,GRuntime::RuntimePropertyChange changes) override {
+        if(GRuntime::HasRuntimePropertyChange(changes,GRuntime::RuntimePropertyChange::AnimationPlayback))++Changes;
+    }
 };
 class PoseObserver final : public GRuntime::IRuntimePropertyObserver {
 public:
@@ -151,14 +159,39 @@ int main(int argc,char** argv){
               Near(first.Animator->GetPlaybackState().Time,beforeImport.Time),
               "Unrelated resource import reloaded animations or reset playback/parameters");
         Check(first.Animator->CrossFade("Run",.2f),first.Animator->GetLastError());runtime->Update(.1f);
+        const auto transition=first.Animator->GetPlaybackState();
+        Check(transition.ReplaySequence>beforeImport.ReplaySequence&&transition.Playing&&
+              transition.NextState=="Run"&&Near(transition.NextTime,.1f)&&Near(transition.NextNormalizedTime,.1f)&&
+              Near(transition.TransitionElapsed,.1f)&&Near(transition.TransitionSeconds,.2f)&&
+              Near(transition.TransitionWeight,.5f)&&transition.Loop&&Near(transition.LayerWeight,1),
+              "Transition readback lost replay identity, timing or layer configuration");
         Check(Near(first.Bone->GetTransform()->GetWorldMatrix()(0,3),8.5f),"CrossFade did not sample both advancing clips");
         Check(observer.Changes==1,"CrossFade pose change did not notify the selected bone");
         runtime->UnregisterObjectPropertyObserver(first.Bone->GetInstanceID(),&observer);
         Check(first.Animator->CrossFade("Jump",.2f),first.Animator->GetLastError());runtime->Update(0);
         Check(Near(first.Bone->GetTransform()->GetWorldMatrix()(0,3),8.5f),"Interrupted crossfade discarded the mixed pose");
         runtime->Update(.2f);Check(first.Animator->GetPlaybackState().CurrentState=="Jump","CrossFade completion failed");
-        Check(first.Animator->Play("Idle"),"Cannot restart Idle");Check(first.Animator->SetTrigger("Go"),"Cannot set Trigger");runtime->Update(.01f);
+        PlaybackObserver playback;
+        Check(runtime->RegisterObjectPropertyObserver(first.Root->GetInstanceID(),&playback),"Cannot observe playback");
+        Check(first.Animator->Play("Idle"),"Cannot restart Idle");
+        const auto initial=first.Animator->GetPlaybackState();
+        Check(first.Animator->Play("Idle")&&first.Animator->GetPlaybackState().ReplaySequence>initial.ReplaySequence,
+              "Same-state Play did not advance replay sequence");
+        Check(first.Animator->SetTrigger("Go"),"Cannot set Trigger");runtime->ProcessPendingEvents();
+        playback.Changes=0;runtime->Update(.01f);
+        Check(playback.Changes==1,"Automatic transition did not notify the subscribed Animator");
+        runtime->UnregisterObjectPropertyObserver(first.Root->GetInstanceID(),&playback);
         Check(first.Animator->GetPlaybackState().CurrentState=="Jump","AnyState trigger transition failed");double parameter=1;Check(first.Animator->GetParameter("Go",parameter)&&parameter==0,"Trigger was not consumed");
+        const auto automatic=first.Animator->GetPlaybackState();
+        auto malformed=automatic;malformed.Parameters.at(0).Name="missing";
+        Check(!first.Animator->RestorePlaybackState(malformed)&&
+              first.Animator->GetPlaybackState().ReplaySequence==automatic.ReplaySequence,
+              "Invalid playback state mutated the active clock");
+        Check(automatic.ReplaySequence>transition.ReplaySequence&&
+              first.Animator->RestorePlaybackState(transition)&&
+              first.Animator->GetPlaybackState().ReplaySequence==transition.ReplaySequence&&
+              Near(first.Animator->GetPlaybackState().NextTime,.1f)&&
+              first.Animator->RestorePlaybackState(automatic),"Transition round trip failed");
         runtime->Update(3.3f);Check(first.Animator->GetPlaybackState().CurrentState=="Idle","ExitTime skipped a threshold across several loops");
         Check(first.Animator->SetFloat("Speed",.5f)&&first.Animator->Play("Blend",.5f),"Cannot play 1D BlendTree");
         Check(Near(first.Bone->GetTransform()->GetWorldMatrix()(0,3),10),"1D BlendTree pose blend failed");

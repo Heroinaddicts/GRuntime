@@ -110,6 +110,7 @@ void AnimatorComponent::Evaluate(float delta){
     _RootMotionDelta={};_MotionEventCount=0;_ConsumedTriggers.clear();
     if(_ClipPlayback.Active){UpdateClipPlayback(delta);return;}
     if(!Ensure()||!_Playing)return;
+    if(delta>0&&_Speed>0)PlaybackChanged();
     for(auto& layer:_Layers){layer.MotionDelta={};layer.HasRootMotion=false;}
     for(std::uint32_t index=0;index<_Layers.size();++index)if(_ControllerData->Layers[index].SyncedLayerIndex<0&&!UpdateLayer(index,delta))return;
     // All layers observe the same parameter snapshot, including shared trigger pulses.
