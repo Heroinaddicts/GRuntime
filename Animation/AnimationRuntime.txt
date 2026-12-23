@@ -12,6 +12,7 @@ Instances and transforms
 - Model source node indices, Clip track indices and Mesh bone-palette indices are independent.
 - Model instantiation creates a wrapper with Animator, original node hierarchy, and a geometry-transform child for every mesh.
 - Bindings map original source paths to stable Runtime IDs. Renaming a node does not change its binding.
+- An Animator can reuse its applied IDs in skeleton order until rebinding or resource invalidation. Each pose write checks that the nodes are live, in the same scene and available to that Animator.
 - Mesh-local skin matrix = inverse(mesh world) * bone world * inverse bind matrix, in the Mesh palette order.
 - Source/authoring Position/Rotation/Scale getters remain unchanged by animation. Evaluated local/world matrices include the running pose.
 - Animation evaluation does not produce ComponentChanged. Stop/removal clears evaluated poses and exposes authoring TRS again.
@@ -21,7 +22,7 @@ Instances and transforms
 
 Supported current execution format
 - Generic skeleton and Humanoid reference-axis retargeting, relative-time sampled TRS clips and shortest-arc quaternion interpolation. See HumanoidRuntime.txt for the human profile, IK and synchronization contracts.
-- Immutable resources are cached per Runtime and generation; provider revision changes invalidate/rebind complete Animator data.
+- Immutable resources are cached per Runtime. A Clip and Skeleton share one validated track-to-node index across all instances using that pair. Untracked nodes use the appropriate rest, reference or lower-layer pose. Clocks, transitions, sampled transforms and events remain per instance.
 - Controller-global Float/Int/Bool/Trigger parameters and ordered layers. Unsynchronized layers own independent FSMs, times and crossfades; synchronized layers share their source graph and normalized phase, with optional motion overrides and Timing influence.
 - Each FSM checks AnyState then current-state conditions,
   looping ExitTime crossings, second-based crossfade, destination normalized offset and explicit self-transition setting.
@@ -65,12 +66,16 @@ Layer mixing and AvatarMask
 - Transform masks bind one exact Skeleton resource identity; sparse node overrides inherit through SkeletonNode.Parent. Paths are stable source paths, never editable names or string-prefix guesses. Storage need not be parent-first.
 - Humanoid masks use semantic body/head/limb/finger weights through the target Avatar, without a Skeleton identity or transform paths. They are portable across validated human rigs; RootMotionWeight remains separate.
 - An absent mask enables all bones and root motion. A mask's DefaultWeight applies to unoverridden roots; RootMotionWeight is an independent scalar. Unknown/duplicate paths, foreign Skeleton and invalid weights are rejected.
-- A provider revision invalidates Controller, Mask, reference and clip caches together and rebinds per-instance layer state. Malformed updated data clears animation overlays and reports diagnostics.
+- On a provider revision change the Runtime checks cached resource revisions. A changed animation resource invalidates the track index cache and rebinds per-instance layer state. Unrelated imports preserve playback. Malformed updated data clears animation overlays and reports diagnostics.
 - Root delta is evaluated independently in each layer, then mixed bottom-up: Override interpolates current delta toward layer delta; Additive composes identity-to-layer weighted delta. Effective weight is layerWeight * mask.RootMotionWeight. Layers with no extracted root trajectory leave lower root motion intact.
 - Only the final root delta is dispatched and collision-solved once per Animator Update. Static additive reference poses have no velocity contribution.
 - Clip notifications identify LayerIndex and LayerName; occurrence weights include state/1D/crossfade and layer weights. A zero-weight layer advances state clocks but emits no clip markers.
 - Animation markers have no bone path, so bone/root masks do not suppress markers. An upper-body layer with RootMotionWeight=0 still emits its positive-weight clip events. State lifecycle notifications retain identity even when the layer weight is 0.
 - Layer playback APIs default to layer 0; invalid indices fail. Pause/Resume/Stop apply to the whole Animator, while Play/CrossFade/Seek and playback-state queries select one layer.
+
+Direct playback checks
+- Runtime.DirectClipPlayback checks shared sparse Clips, reordered Skeleton nodes, reimport and detached bindings. The regular regression test has no timing threshold.
+- Run RuntimeClipPlaybackChecks <Runtime SDK directory> --measure-crowd for an isolated workload of 500 independent Animators with 26 bones each and two shared Clips in reverse track order. The fixture warms up for 15 updates, then measures 100 Runtime updates at a fixed delta of 1/60 s. It reports elapsed milliseconds and a sum of animated world positions for comparing builds. Transform readback occurs outside the timed interval.
 
 Unity implementation references used for the layer design
 - Editor/Src/Animation/AnimatorControllerLayer.h: independent state machine, default layer weight, blending mode and AvatarMask.

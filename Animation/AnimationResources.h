@@ -12,6 +12,9 @@ public:
     const HumanoidAvatarData* Avatar(const ResourceReference&,std::string&);
     const SkeletonData* Skeleton(const ResourceReference&,std::string&);
     const AnimationClipData* Clip(const ResourceReference&,std::string&);
+    // Both arguments must belong to this resource cache. Each entry maps Clip
+    // track index to Skeleton node index, shared across Animator instances.
+    const std::vector<std::uint32_t>* TrackNodes(const AnimationClipData&,const SkeletonData&,std::string&);
     const AvatarMaskData* Mask(const ResourceReference&,std::string&);
     const AnimatorControllerData* Controller(const ResourceReference&,std::string&);
 private:
@@ -29,5 +32,6 @@ private:
     std::map<std::string,AnimationClipData> _Clips;
     std::map<std::string,AvatarMaskData> _Masks;
     std::map<std::string,AnimatorControllerData> _Controllers;
+    std::map<const SkeletonData*,std::map<const AnimationClipData*,std::vector<std::uint32_t>>> _TrackNodes;
 };
 }

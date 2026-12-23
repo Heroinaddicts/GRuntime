@@ -1,23 +1,59 @@
 #include "GRuntimeExport.h"
 #include "RuntimeResourceApi.h"
+#include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <iomanip>
 #include <iostream>
+#include <numeric>
 #include <stdexcept>
+#include <utility>
 
 static const std::string Guid="0123456789abcdef0123456789abcdef";
 static void Check(bool value,const std::string& message){if(!value)throw std::runtime_error(message);}
 static bool Near(float a,float b){return std::fabs(a-b)<.002f;}
+static constexpr int BoneCount=26;
+static std::string JointPath(int i){return "/Root#0/Body#0/Character#0/UpperBody#0/Joint#"+std::to_string(i);}
 class Resources final:public GRuntime::IRuntimeResourceProvider {
 public:
-    std::uint64_t Revision=1;int ClipLoads=0,ControllerLoads=0;bool InvalidClip=false;
+    std::uint64_t Revision=1;int ClipLoads=0,ControllerLoads=0;bool InvalidClip=false,Reordered=false;
     std::uint64_t GetRevision()const override{return Revision;}
     bool LoadTexture(const GRuntime::ResourceReference&,GRuntime::TextureRenderData&,std::string&)override{return false;}
     bool LoadMesh(const GRuntime::ResourceReference&,GRuntime::MeshRenderData&,std::string&)override{return false;}
     bool LoadMaterial(const GRuntime::ResourceReference&,GRuntime::MaterialRenderData&,std::string&)override{return false;}
-    bool LoadSkeleton(const GRuntime::ResourceReference&,GRuntime::SkeletonData& data,std::string&)override{data={};data.Nodes={{"/bone","Bone",-1,{}}};return true;}
+    bool LoadSkeleton(const GRuntime::ResourceReference& ref,GRuntime::SkeletonData& data,std::string&)override{
+        data={};
+        if(ref.LocalID==30){
+            for(int i=0;i<BoneCount;++i)data.Nodes.push_back({JointPath(i),"Bone",i?(i-1)/2:-1,{}});
+            return true;
+        }
+        data.Nodes={{"/bone","Bone",-1,{}}};
+        if(ref.LocalID==20||ref.LocalID==21){
+            data.Nodes.push_back({"/other","Other",-1,{}});
+            data.Nodes.back().Transform.Position.X=9;
+            if((ref.LocalID==21)!=Reordered)std::swap(data.Nodes[0],data.Nodes[1]);
+        }
+        return true;
+    }
     bool LoadAnimationClip(const GRuntime::ResourceReference& reference,GRuntime::AnimationClipData& data,std::string& error)override{
         ++ClipLoads;if(reference.LocalID==99){error="Missing Clip";return false;}
+        if(reference.LocalID==31||reference.LocalID==32){
+            data={};data.Duration=1;data.SampleRate=30;
+            for(int i=BoneCount;i--;)data.Tracks.push_back(JointPath(i));
+            for(int k=0;k<=30;++k){
+                GRuntime::AnimationFrame frame;frame.Time=float(k)/30;
+                for(int i=BoneCount;i--;){
+                    GRuntime::TransformPose pose;
+                    pose.Position={float(i+k),0,0};
+                    pose.Rotation={.6f*float(k)/30,0,0,1};
+                    frame.Poses.push_back(pose);
+                }
+                data.Frames.push_back(std::move(frame));
+            }
+            return true;
+        }
         data={};data.Duration=1;data.SampleRate=1;data.Tracks={InvalidClip?"/missing":"/bone"};
+        if(reference.LocalID==5)data.Tracks={Reordered?"/bone":"/other"};
         const float offset=float(reference.LocalID-1)*20;
         GRuntime::AnimationFrame a,b;a.Time=0;b.Time=1;a.Poses.resize(1);b.Poses.resize(1);
         a.Poses[0].Position.X=offset;b.Poses[0].Position.X=offset+4;data.Frames={a,b};data.Events={{.25f,"Event","must not dispatch"}};return true;
@@ -45,10 +81,76 @@ static Character Make(GRuntime::IScene& scene,bool controller){
 }
 static float Position(const Character& character){return character.Bone->GetTransform()->GetWorldMatrix()(0,3);}
 
+static void CheckTrackBindings(GRuntime::IGRuntime& runtime,Resources& resources,GRuntime::IScene& scene){
+    // A sparse Clip can be shared even when two skeletons order their paths differently.
+    auto a=Make(scene,false),b=Make(scene,false);
+    auto* otherA=scene.CreateGameObject("Other",a.Root);
+    auto* otherB=scene.CreateGameObject("Other",b.Root);
+    a.Animator->SetSkeleton({Guid,20});
+    b.Animator->SetSkeleton({Guid,21});
+    for(auto [actor,other]:{std::pair{a,otherA},std::pair{b,otherB}}){
+        Check(actor.Animator->SetNodeBindings({{"/other",other->GetInstanceID()},{"/bone",actor.Bone->GetInstanceID()}}),
+              "Cannot bind reordered bones");
+        Check(actor.Animator->PlayClip({Guid,2},.25f),"Cannot start sparse Clip");
+    }
+    runtime.Update(.25f);
+    Check(Near(Position(a),22)&&Near(Position(b),22)&&Near(otherA->GetTransform()->GetWorldMatrix()(0,3),9)&&
+          Near(otherB->GetTransform()->GetWorldMatrix()(0,3),9),"Shared sparse Clip lost track order or bind pose");
+    Check(otherA->SetParent(nullptr,false)&&!a.Animator->SeekClip(.75f)&&Near(Position(a),22),
+          "Detached last bone allowed partial pose writes");
+    Check(a.Root->AddChild(otherA,false)&&a.Animator->SeekClip(.75f)&&Near(Position(a),23),
+          "Reattached bone could not resume direct playback");
+    Check(a.Animator->PlayClip({Guid,5},.25f)&&Near(Position(a),0)&&Near(otherA->GetTransform()->GetWorldMatrix()(0,3),81),
+          "Changing Clip reused the previous track layout");
+    resources.Reordered=true;++resources.Revision;
+    runtime.Update(.25f);
+    Check(Near(Position(a),82)&&Near(otherA->GetTransform()->GetWorldMatrix()(0,3),9)&&Near(Position(b),23),
+          "Reimport retained a stale Clip or skeleton layout");
+}
+
+// Explicit benchmark only. No machine-dependent timing threshold in CTest.
+static void MeasureCrowd(GRuntime::IGRuntime& runtime,GRuntime::IScene& scene){
+    constexpr int actors=500;
+    std::vector<GRuntime::IGameObject*> tails;
+    for(int j=0;j<actors;++j){
+        auto* root=scene.CreateGameObject("Actor");
+        auto* animator=root->AddComponent<GRuntime::IAnimatorComponent>();
+        animator->SetSkeleton({Guid,30});
+        std::vector<GRuntime::AnimationNodeBinding> bindings;
+        std::vector<GRuntime::IGameObject*> nodes;
+        for(int i=0;i<BoneCount;++i){
+            auto* node=scene.CreateGameObject("Bone",i?nodes[(i-1)/2]:root);
+            nodes.push_back(node);
+            bindings.push_back({JointPath(i),node->GetInstanceID()});
+        }
+        tails.push_back(nodes.back());
+        Check(animator->SetNodeBindings(bindings)&&animator->PlayClip({Guid,std::uint64_t(31+j%2)},float(j)/actors,1,true),
+              "Cannot initialize independent direct playback");
+    }
+    std::vector<double> elapsed;
+    double checksum=0;
+    for(int frame=-15;frame<100;++frame){
+        const auto start=std::chrono::steady_clock::now();
+        runtime.Update(1.f/60);
+        const auto end=std::chrono::steady_clock::now();
+        if(frame>=0)elapsed.push_back(std::chrono::duration<double,std::milli>(end-start).count());
+        for(auto* tail:tails)checksum+=tail->GetTransform()->GetWorldMatrix()(0,3);
+    }
+    std::sort(elapsed.begin(),elapsed.end());
+    std::cout<<"Update ms mean "<<std::accumulate(elapsed.begin(),elapsed.end(),0.)/elapsed.size()
+             <<" p50 "<<elapsed[49]<<" p95 "<<elapsed[94]<<" pose sum "<<std::fixed<<checksum<<'\n';
+}
+
 int main(int argc,char** argv){
-    if(argc!=2)return 2;auto* runtime=Export(argv[1]);if(!runtime)return 3;
+    const bool measure=argc==3&&std::string(argv[2])=="--measure-crowd";
+    if(argc!=2&&!measure)return 2;auto* runtime=Export(argv[1]);if(!runtime)return 3;
     try{
-        Resources resources;runtime->SetResourceProvider(&resources);auto* scene=runtime->CreateScene("Direct clip");auto model=Make(*scene,true);auto* animator=model.Animator;
+        Resources resources;runtime->SetResourceProvider(&resources);auto* scene=runtime->CreateScene("Direct clip");
+        if(measure){
+            MeasureCrowd(*runtime,*scene);
+            runtime->SetResourceProvider(nullptr);delete runtime;return 0;
+        }
+        auto model=Make(*scene,true);auto* animator=model.Animator;
         Check(animator->Play("Idle",.5f)&&animator->SetTrigger("Go"),animator->GetLastError());runtime->Update(0);animator->Pause();
         const auto original=animator->GetPlaybackState();const auto controller=animator->GetController(),defaultClip=animator->GetDefaultClip();
         Listener listener;runtime->RegisterListener(&listener);
@@ -96,6 +198,7 @@ int main(int argc,char** argv){
             "Animation preview advanced the disabled background scene or hid its rendered objects");
         background->SetSimulationEnabled(true);runtime->Update(.1f);
         Check(Near(suspendedModel.Animator->GetClipPlaybackState().Time,.2f),"Resuming scene simulation did not resume its animator");
+        CheckTrackBindings(*runtime,resources,*scene);
         runtime->UnregisterListener(&listener);runtime->SetResourceProvider(nullptr);delete runtime;std::cout<<"Direct Clip playback isolation, switching, seeking and lifecycle checks passed\n";return 0;
     }catch(const std::exception& error){std::cerr<<error.what()<<'\n';delete runtime;return 1;}
 }

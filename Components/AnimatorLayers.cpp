@@ -98,12 +98,16 @@ bool AnimatorComponent::ApplyPose(){
     if(!ApplyHumanIK(output,_DispatchIK))return false;
     if(_IKAborted||(_DispatchIK&&!_Playing))return true;
     std::vector<TransformComponent*> transforms;std::vector<Mat4d> matrices;transforms.reserve(output.size());matrices.reserve(output.size());
-    for(std::size_t i=0;i<output.size();++i){std::uint64_t id=0;if(!ResolveBone(_SkeletonData->Nodes[i].Path,id)){_Error="Animator binding was removed: "+_SkeletonData->Nodes[i].Path;ClearPoses();_Playing=false;return false;}
-        auto* object=Owner().QueryGameObject(id);auto* transform=dynamic_cast<TransformComponent*>(object->GetTransform());if(!transform){_Error="Animator requires Runtime Transform nodes";return false;}
+    const auto* animator=Owner().Find(_GameObject);
+    if(!Owner().IsInScene(animator)){_Error="Animator is not attached to a live scene";return false;}
+    for(std::size_t i=0;i<output.size();++i){
+        auto* node=ResolvePoseNode(*animator,*_SkeletonData,i);
+        if(!node){_Error="Animator binding was removed: "+_SkeletonData->Nodes[i].Path;ClearPoses();_Playing=false;return false;}
+        auto* transform=node->BuiltinTransform;if(!transform){_Error="Animator requires Runtime Transform nodes";return false;}
         transforms.push_back(transform);matrices.push_back(RuntimeMath::ComposeTRSd(output[i].Position,output[i].Rotation,output[i].Scale));
     }
     _Applied.clear();for(std::size_t i=0;i<output.size();++i){if(!transforms[i]->SetEvaluatedPose(_GameObject->GetInstanceID(),matrices[i],output[i].Rotation)){_Error="Skeleton pose is owned by another Animator or has an invalid rotation";ClearPoses();_Playing=false;return false;}_Applied.push_back(transforms[i]->GetGameObject()->GetInstanceID());}
-    _Pose=std::move(output);return true;
+    _AppliedGeneration=_Generation;_Pose=std::move(output);return true;
 }
 void AnimatorComponent::Evaluate(float delta){
     if(!Owner().IsInScene(Owner().Find(_GameObject)))return;

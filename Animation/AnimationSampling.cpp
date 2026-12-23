@@ -1,4 +1,5 @@
 #include "AnimationSampling.h"
+#include "AnimationResources.h"
 #include "RuntimeMath.h"
 #include <algorithm>
 #include <cmath>
@@ -98,17 +99,26 @@ void BlendContributions(std::vector<TransformPose>& poses,std::vector<float>& co
         coverage[i]=total;
     }
 }
-bool Sample(const AnimationClipData& clip,const SkeletonData& skeleton,double seconds,bool loop,std::vector<TransformPose>& output,std::string& error){
+bool Sample(AnimationResources& resources,const AnimationClipData& clip,const SkeletonData& skeleton,
+            double seconds,bool loop,std::vector<TransformPose>& output,std::string& error,std::vector<float>* coverage){
     if(!std::isfinite(seconds)||clip.Frames.empty())return Fail(error,"Invalid animation sample time");
+    const auto* nodes=resources.TrackNodes(clip,skeleton,error);
+    if(!nodes)return false;
     double time=std::max(0.0,seconds);if(loop&&clip.Duration>0)time=std::fmod(time,clip.Duration);else time=std::min(time,double(clip.Duration));
     auto upper=std::upper_bound(clip.Frames.begin(),clip.Frames.end(),time,[](double value,const AnimationFrame& frame){return value<frame.Time;});
     const AnimationFrame& b=upper==clip.Frames.end()?clip.Frames.back():*upper;
     const AnimationFrame& a=upper==clip.Frames.begin()?b:*(upper-1);
     const float factor=b.Time>a.Time?float((time-a.Time)/(b.Time-a.Time)):0;
-    std::map<std::string,std::size_t> tracks;for(std::size_t i=0;i<clip.Tracks.size();++i)tracks.emplace(clip.Tracks[i],i);
-    // Every source track must resolve; silently animating an unrelated skeleton is an error.
-    std::set<std::string> nodes;for(const auto& node:skeleton.Nodes)nodes.insert(node.Path);
-    for(const auto& path:clip.Tracks)if(!nodes.count(path))return Fail(error,"AnimationClip track does not belong to the bound skeleton");
-    output.resize(skeleton.Nodes.size());for(std::size_t i=0;i<skeleton.Nodes.size();++i){const auto found=tracks.find(skeleton.Nodes[i].Path);output[i]=found==tracks.end()?skeleton.Nodes[i].Transform:Blend(a.Poses[found->second],b.Poses[found->second],factor);}return true;
+    const auto count=skeleton.Nodes.size();
+    output.resize(count);
+    if(coverage)coverage->assign(count,0);
+    if(nodes->size()!=count)
+        for(std::size_t i=0;i<count;++i)output[i]=skeleton.Nodes[i].Transform;
+    for(std::size_t i=0;i<nodes->size();++i) {
+        const auto node=(*nodes)[i];
+        output[node]=Blend(a.Poses[i],b.Poses[i],factor);
+        if(coverage)(*coverage)[node]=1;
+    }
+    return true;
 }
 }

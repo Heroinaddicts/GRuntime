@@ -18,10 +18,11 @@ float ClipTime(double seconds,float duration,bool loop){
 }
 
 bool AnimatorComponent::ApplyClipPlayback(AnimationClipPlaybackState& playback){
-    if(!Owner().IsInScene(Owner().Find(_GameObject))){_Error="Animator is not attached to a live scene";return false;}
+    auto& runtime=Owner();
+    if(!runtime.IsInScene(runtime.Find(_GameObject))){_Error="Animator is not attached to a live scene";return false;}
     // Resolve only the Clip and its skeleton profiles. A missing/invalid Controller
     // must never prevent direct pose playback, and no borrowed resource is retained.
-    auto& resources=Owner().GetAnimationResources();
+    auto& resources=runtime.GetAnimationResources();
     const auto* skeleton=resources.Skeleton(_Skeleton,_Error);if(!skeleton)return false;
     const auto* clip=resources.Clip(playback.Clip,_Error);if(!clip)return false;
     playback.Duration=clip->Duration;
@@ -34,9 +35,9 @@ bool AnimatorComponent::ApplyClipPlayback(AnimationClipPlaybackState& playback){
         const auto* source=resources.Avatar(clip->SourceAvatar,_Error);if(!source)return false;
         const auto* sourceSkeleton=resources.Skeleton(source->Skeleton,_Error);if(!sourceSkeleton)return false;
         std::vector<float> coverage;
-        if(!HumanRetarget::Sample(*clip,*sourceSkeleton,*source,*skeleton,*target,playback.Time,playback.Loop,true,poses,coverage,_Error))return false;
+        if(!HumanRetarget::Sample(resources,*clip,*sourceSkeleton,*source,*skeleton,*target,playback.Time,playback.Loop,true,poses,coverage,_Error))return false;
     }else{
-        if(!AnimationSampling::Sample(*clip,*skeleton,playback.Time,playback.Loop,poses,_Error))return false;
+        if(!AnimationSampling::Sample(resources,*clip,*skeleton,playback.Time,playback.Loop,poses,_Error))return false;
         // Preview the pose in place. Extracted trajectories never move the model
         // wrapper or run a gameplay/root-motion callback.
         if(!AnimationMotion::Strip(*clip,*skeleton,playback.Time,playback.Loop,poses,_Error))return false;
@@ -44,16 +45,17 @@ bool AnimatorComponent::ApplyClipPlayback(AnimationClipPlaybackState& playback){
     std::vector<TransformComponent*> transforms;
     std::vector<std::uint64_t> applied;
     std::vector<Mat4d> matrices;
+    const auto* animator=runtime.Find(_GameObject);
+    if(!runtime.IsInScene(animator)){_Error="Animator is not attached to a live scene";return false;}
     transforms.reserve(poses.size());applied.reserve(poses.size());matrices.reserve(poses.size());
     for(std::size_t i=0;i<poses.size();++i){
-        std::uint64_t id=0;
-        if(!ResolveBone(skeleton->Nodes[i].Path,id)){_Error="Animator skeleton node is missing: "+skeleton->Nodes[i].Path;return false;}
-        auto* object=Owner().QueryGameObject(id);
-        auto* transform=dynamic_cast<TransformComponent*>(object->GetTransform());
-        if(!transform||!transform->CanSetEvaluatedPose(_GameObject->GetInstanceID())){_Error="Skeleton pose is owned by another Animator";return false;}
+        auto* node=ResolvePoseNode(*animator,*skeleton,i);
+        if(!node){_Error="Animator skeleton node is missing: "+skeleton->Nodes[i].Path;return false;}
+        auto* transform=node->BuiltinTransform;
+        if(!transform||!transform->CanSetEvaluatedPose(animator->ID)){_Error="Skeleton pose is owned by another Animator";return false;}
         const auto matrix=RuntimeMath::ComposeTRSd(poses[i].Position,poses[i].Rotation,poses[i].Scale);
         if(!RuntimeMath::IsFinite(matrix)){_Error="Clip pose matrix is not finite";return false;}
-        transforms.push_back(transform);applied.push_back(id);matrices.push_back(matrix);
+        transforms.push_back(transform);applied.push_back(node->ID);matrices.push_back(matrix);
     }
     // Validation above is complete before mutating any bone, so a failed Clip
     // switch leaves the last valid pose and playback state intact.
@@ -67,7 +69,7 @@ bool AnimatorComponent::ApplyClipPlayback(AnimationClipPlaybackState& playback){
     if(std::find(applied.begin(),applied.end(),_GameObject->GetInstanceID())==applied.end())
         if(auto* transform=dynamic_cast<TransformComponent*>(_GameObject->GetTransform()))transform->ClearEvaluatedPose(_GameObject->GetInstanceID());
     for(std::size_t i=0;i<transforms.size();++i)transforms[i]->SetEvaluatedPose(_GameObject->GetInstanceID(),matrices[i],poses[i].Rotation);
-    _Applied=std::move(applied);_RootMotionDelta={};_Error.clear();return true;
+    _Applied=std::move(applied);_AppliedGeneration=resources.GetCachedGeneration();_RootMotionDelta={};_Error.clear();return true;
 }
 
 bool AnimatorComponent::PlayClip(const ResourceReference& clip,float seconds,float speed,bool loop){

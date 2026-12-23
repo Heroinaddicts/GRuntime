@@ -49,6 +49,21 @@ bool AnimatorComponent::ResolveBone(const std::string& path,std::uint64_t& id)co
     id=0;if(!Owner().IsInScene(Owner().Find(_GameObject)))return false;
     for(const auto& binding:_Bindings)if(binding.Path==path){auto* state=Owner().Find(binding.ObjectID);if(!Owner().IsInScene(state)||state->GetScene()!=_GameObject->GetScene())return false;id=binding.ObjectID;return true;}return false;
 }
+GameObjectState* AnimatorComponent::ResolvePoseNode(const GameObjectState& animator,const SkeletonData& skeleton,std::size_t index)const{
+    // Only reuse the order of IDs. Rebinding clears _Applied, reimport can
+    // reorder the skeleton, and a live ID can move to another scene.
+    auto& runtime=animator.Owner;
+    std::uint64_t id=0;
+    if(_Applied.size()==skeleton.Nodes.size()&&_AppliedGeneration==runtime.GetAnimationResources().GetCachedGeneration()){
+        id=_Applied[index];
+    }else{
+        const auto& path=skeleton.Nodes[index].Path;
+        if(index<_Bindings.size()&&_Bindings[index].Path==path)id=_Bindings[index].ObjectID;
+        else for(const auto& binding:_Bindings)if(binding.Path==path){id=binding.ObjectID;break;}
+    }
+    auto* state=runtime.Find(id);
+    return runtime.IsInScene(state)&&state->SceneOwner==animator.SceneOwner?state:nullptr;
+}
 bool AnimatorComponent::Ensure(){
     if(!Owner().IsInScene(Owner().Find(_GameObject))){_Error="Animator is not attached to a live scene";return false;}
     auto& resources=Owner().GetAnimationResources();const auto generation=resources.GetGeneration();

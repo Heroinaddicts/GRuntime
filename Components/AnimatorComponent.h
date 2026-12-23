@@ -5,6 +5,7 @@
 #include <set>
 namespace GRuntime {
 class Runtime;
+class GameObjectState;
 class AnimatorComponent final : public BuiltinComponent<IAnimatorComponent> {
 public:
     explicit AnimatorComponent(IGameObject*);
@@ -77,6 +78,7 @@ private:
     bool Ensure();
     void ClearPoses(bool retainClipPose=false);
     bool ApplyClipPlayback(AnimationClipPlaybackState&);
+    GameObjectState* ResolvePoseNode(const GameObjectState&,const SkeletonData&,std::size_t) const;
     void UpdateClipPlayback(float);
     bool ApplyPose();
     bool ApplyHumanIK(std::vector<TransformPose>&,bool callbacks);
@@ -131,6 +133,7 @@ private:
     const HumanoidAvatarData* _AvatarData=nullptr;
     std::vector<AnimationNodeBinding> _Bindings;
     std::vector<std::uint64_t> _Applied;
+    std::uint64_t _AppliedGeneration=0;
     std::vector<TransformPose> _Pose;
     std::map<std::string,double> _Parameters;
     const SkeletonData* _SkeletonData=nullptr;

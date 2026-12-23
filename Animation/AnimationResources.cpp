@@ -3,9 +3,10 @@
 #include "Api/HumanoidValidation.h"
 #include <cmath>
 #include <set>
+#include <string_view>
 namespace {std::string Key(const GRuntime::ResourceReference& ref){return ref.Guid+":"+std::to_string(ref.LocalID);}}
 namespace GRuntime {
-void AnimationResources::SetProvider(IRuntimeResourceProvider* provider){if(_Provider==provider)return;_Provider=provider;_Revision=provider?provider->GetRevision():0;_CachedRevisions.clear();_Skeletons.clear();_Clips.clear();_Controllers.clear();_Masks.clear();_Avatars.clear();++_Generation;}
+void AnimationResources::SetProvider(IRuntimeResourceProvider* provider){if(_Provider==provider)return;_Provider=provider;_Revision=provider?provider->GetRevision():0;_TrackNodes.clear();_CachedRevisions.clear();_Skeletons.clear();_Clips.clear();_Controllers.clear();_Masks.clear();_Avatars.clear();++_Generation;}
 void AnimationResources::Remember(const ResourceReference& reference) {
     _CachedRevisions[Key(reference)]={reference,_Provider->GetResourceRevision(reference)};
 }
@@ -16,6 +17,9 @@ void AnimationResources::Sync(){
     std::set<std::string> changed;
     for(auto found=_CachedRevisions.begin();found!=_CachedRevisions.end();) {
         if((_Provider?_Provider->GetResourceRevision(found->second.Reference):0)==found->second.Revision) {++found;continue;}
+        // Keys point to immutable values in the maps below. Discard them
+        // before any node can be erased and its address reused by a reload.
+        if(changed.empty())_TrackNodes.clear();
         changed.insert(found->first);
         _Skeletons.erase(found->first);_Clips.erase(found->first);_Controllers.erase(found->first);_Masks.erase(found->first);_Avatars.erase(found->first);
         found=_CachedRevisions.erase(found);
@@ -33,6 +37,26 @@ void AnimationResources::Sync(){
     ++_Generation;
 }
 std::uint64_t AnimationResources::GetGeneration(){Sync();return _Generation;}
+const std::vector<std::uint32_t>* AnimationResources::TrackNodes(
+    const AnimationClipData& clip,const SkeletonData& skeleton,std::string& error) {
+    auto& layouts=_TrackNodes[&skeleton];
+    if(const auto it=layouts.find(&clip);it!=layouts.end())return &it->second;
+    // Paths are unique and dimensions bounded by Validate. Only keep the
+    // compact index vector, including for sparse Clips on large skeletons.
+    std::map<std::string_view,std::uint32_t> indices;
+    for(std::uint32_t i=0;i<skeleton.Nodes.size();++i)indices.emplace(skeleton.Nodes[i].Path,i);
+    std::vector<std::uint32_t> nodes;
+    nodes.reserve(clip.Tracks.size());
+    for(const auto& path:clip.Tracks) {
+        const auto it=indices.find(path);
+        if(it==indices.end()) {
+            error="AnimationClip track does not belong to the bound skeleton";
+            return nullptr;
+        }
+        nodes.push_back(it->second);
+    }
+    return &layouts.emplace(&clip,std::move(nodes)).first->second;
+}
 const SkeletonData* AnimationResources::Skeleton(const ResourceReference& ref,std::string& error){Sync();auto found=_Skeletons.find(Key(ref));if(found!=_Skeletons.end())return &found->second;SkeletonData data;if(!_Provider){error="Runtime resource provider is not attached";return nullptr;}if(!_Provider->LoadSkeleton(ref,data,error)||!AnimationSampling::Validate(data,error))return nullptr;Remember(ref);return &_Skeletons.emplace(Key(ref),std::move(data)).first->second;}
 const AnimationClipData* AnimationResources::Clip(const ResourceReference& ref,std::string& error){Sync();auto found=_Clips.find(Key(ref));if(found!=_Clips.end())return &found->second;AnimationClipData data;if(!_Provider){error="Runtime resource provider is not attached";return nullptr;}if(!_Provider->LoadAnimationClip(ref,data,error)||!AnimationSampling::Validate(data,error))return nullptr;Remember(ref);return &_Clips.emplace(Key(ref),std::move(data)).first->second;}
 const AnimatorControllerData* AnimationResources::Controller(const ResourceReference& ref,std::string& error){Sync();auto found=_Controllers.find(Key(ref));if(found!=_Controllers.end())return &found->second;AnimatorControllerData data;if(!_Provider){error="Runtime resource provider is not attached";return nullptr;}if(!_Provider->LoadAnimatorController(ref,data,error)||!AnimationSampling::Validate(data,error))return nullptr;
