@@ -6,6 +6,7 @@
 #include <map>
 #include <set>
 #include <tuple>
+#include <unordered_set>
 
 namespace GRuntime {
 class RuntimePhysicsSystem {
@@ -17,7 +18,7 @@ class RuntimePhysicsSystem {
     void PublishPresentation(float alpha,bool collapseHistory);
     void ResetPresentation(uint64_t scene,const GameObjectState* subtree);
     void Reset();
-    void InvalidateScene(uint64_t scene);
+    void InvalidateScene(uint64_t scene, const GameObjectState &object, SceneNodeEventType type);
     void InvalidateTransform(uint64_t scene, uint64_t object);
     bool Sweep(const IScene &, const RigidbodyComponent &, Vector3d displacement, double &safeFraction,
                std::string &error) const;
@@ -42,8 +43,13 @@ class RuntimePhysicsSystem {
     struct SceneWorld {
         GPhysics::World Backend;
         std::map<uint64_t, BodyRecord> Bodies;
+        // Includes inactive and disabled participants. No borrowed node or component pointers.
+        std::vector<uint64_t> PhysicsObjects;
+        std::unordered_set<uint64_t> PhysicsBranches;
+        bool PhysicsIndexValid = false;
         std::vector<uint64_t> DynamicObjects;
-        std::vector<uint64_t> DynamicBodies;
+        // World poses are published in (hierarchy depth, object ID) order.
+        std::vector<std::pair<std::size_t, uint64_t>> DynamicBodies;
         std::map<uint64_t,BodyPresentation> Presentation;
         std::map<uint64_t, std::vector<uint64_t>> StaticBodiesByTransform;
         std::set<uint64_t> DirtyStaticTransforms;
@@ -90,6 +96,8 @@ class RuntimePhysicsSystem {
     std::map<std::pair<std::string,uint64_t>,uint64_t> _ResourceRevisions;
     std::map<std::pair<std::string, uint64_t>, PhysicsMaterialData> _Materials;
     void SyncResources();
+    static bool HasPhysicsComponents(const GameObjectState &);
+    void RebuildPhysicsIndex(IScene *, SceneWorld &);
     SceneWorld *EnsureWorld(IScene *scene, std::string &error);
     IComponent *ResolveComponent(uint64_t object, uint64_t component, bool requireInitialized = true) const;
     PhysicsColliderState *ResolveCollider(const ColliderIdentity &) const;
@@ -98,7 +106,8 @@ class RuntimePhysicsSystem {
     bool Synchronize(IScene *, SceneWorld &, float, std::string &);
     SceneWorld *QueryWorld(IScene *, bool snapshotOnly, std::string &);
     static std::vector<uint64_t> IgnoredColliders(const SceneWorld &, const PhysicsQuerySettings &);
-    bool AppendCollider(BodyRequest &, PhysicsColliderState &, std::string &);
+    struct PrimitiveFrameCache;
+    bool AppendCollider(BodyRequest &, PhysicsColliderState &, PrimitiveFrameCache &, std::string &);
     bool PublishTransforms(SceneWorld &, bool completedStep,std::string &);
     void Dispatch(const std::vector<GPhysics::Contact> &);
     void ForgetMissingScenes();

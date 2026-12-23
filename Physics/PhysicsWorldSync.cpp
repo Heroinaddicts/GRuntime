@@ -5,6 +5,7 @@
 #include "RuntimePhysicsSystem.h"
 #include "Api/RuntimeColliderMath.h"
 #include <algorithm>
+#include <cstring>
 #include <set>
 
 namespace GRuntime {
@@ -35,7 +36,7 @@ void RuntimePhysicsSystem::SyncResources() {
 }
 IComponent *RuntimePhysicsSystem::ResolveComponent(uint64_t objectID, uint64_t componentID, bool requireInitialized) const {
     auto *state = _Runtime.Find(objectID);
-    if (!_Runtime.IsInScene(state) || !state->IsActiveInHierarchy())
+    if (!state || !state->IsActiveInHierarchy())
         return nullptr;
     for (const auto &entry : state->Components)
         if (!entry.PendingRemove && (!requireInitialized || entry.Initialized) && !entry.InitializationFailed &&
@@ -43,8 +44,28 @@ IComponent *RuntimePhysicsSystem::ResolveComponent(uint64_t objectID, uint64_t c
             return entry.Pointer;
     return nullptr;
 }
+// One entry on the request builder's stack. Translation-only motion often
+// produces identical body-relative inputs across otherwise unrelated objects.
+struct RuntimePhysicsSystem::PrimitiveFrameCache {
+    Mat4d Axes;
+    Quaternion BodyRotation, ShapeRotation;
+    Vector3 Center;
+    RuntimePhysicsMath::ColliderFrame Frame;
+    GPhysics::Quaternion CapsuleRotation;
+    PhysicsAxis Axis{};
+    bool Valid = false, HasCapsule = false;
+
+    bool Matches(const Mat4d &axes, Quaternion body, Quaternion shape, Vector3 center) const {
+        // Never approximate a transform or accept an unvalidated near match.
+        return Valid && std::memcmp(Axes.Data, axes.Data, sizeof(Axes.Data)) == 0 &&
+               std::memcmp(&BodyRotation, &body, sizeof(body)) == 0 &&
+               std::memcmp(&ShapeRotation, &shape, sizeof(shape)) == 0 &&
+               std::memcmp(&Center, &center, sizeof(center)) == 0;
+    }
+};
+
 bool RuntimePhysicsSystem::AppendCollider(BodyRequest &request, PhysicsColliderState &state,
-                                          std::string &error) {
+                                          PrimitiveFrameCache &cache, std::string &error) {
     IColliderComponent *collider = state.ColliderInterface();
     const auto identity =
         ColliderIdentity{collider->GetGameObject()->GetScene()->GetInstanceID(),
@@ -86,13 +107,7 @@ bool RuntimePhysicsSystem::AppendCollider(BodyRequest &request, PhysicsColliderS
                          static_cast<GPhysics::CombineMode>(material->second.RestitutionCombine)};
     }
     const auto bodyPosition = request.Description.Transform.Position;
-    const Mat4d rigidBasis = RuntimeMath::ComposeTRSd({},
-        RuntimeRotation(request.Description.Transform.Rotation), {1, 1, 1});
-    Mat4d inverse;
-    if (!RuntimeMath::TryInverseAffine(rigidBasis, inverse)) {
-        error = "Cannot invert physics body transform";
-        return false;
-    }
+    const auto bodyRotation = RuntimeRotation(request.Description.Transform.Rotation);
     // Subtract the body origin first, preserving small compound offsets without
     // multiplying a large absolute translation by two nearly inverse bases.
     Mat4d colliderInBodyAxes = collider->GetGameObject()->GetTransform()->GetWorldMatrix();
@@ -101,25 +116,40 @@ bool RuntimePhysicsSystem::AppendCollider(BodyRequest &request, PhysicsColliderS
     colliderInBodyAxes(2,3) -= bodyPosition.Z;
     const Quaternion shapeRotation = dynamic_cast<SphereColliderComponent*>(&state) ?
         Quaternion{} : state.Settings.Rotation;
-    const Mat4d bodyLocal = inverse * colliderInBodyAxes *
-        RuntimeMath::ComposeTRSd(state.Settings.Center,shapeRotation,{1,1,1});
-    Mat4 relative;
-    if (!RuntimeMath::TryNarrow(bodyLocal,relative) ||
-        std::abs(bodyLocal(0,3)-relative(0,3)) > 0.0001 ||
-        std::abs(bodyLocal(1,3)-relative(1,3)) > 0.0001 ||
-        std::abs(bodyLocal(2,3)-relative(2,3)) > 0.0001) {
-        error = "Collider offset exceeds local shape precision (0.1 mm); place its body closer to the collider";
-        return false;
+    auto *mesh = dynamic_cast<MeshColliderComponent *>(&state);
+    if (mesh || !cache.Matches(colliderInBodyAxes, bodyRotation, shapeRotation, state.Settings.Center)) {
+        const Mat4d rigidBasis = RuntimeMath::ComposeTRSd({}, bodyRotation, {1, 1, 1});
+        Mat4d inverse;
+        if (!RuntimeMath::TryInverseAffine(rigidBasis, inverse)) {
+            error = "Cannot invert physics body transform";
+            return false;
+        }
+        const Mat4d bodyLocal = inverse * colliderInBodyAxes *
+            RuntimeMath::ComposeTRSd(state.Settings.Center,shapeRotation,{1,1,1});
+        Mat4 relative;
+        if (!RuntimeMath::TryNarrow(bodyLocal,relative) ||
+            std::abs(bodyLocal(0,3)-relative(0,3)) > 0.0001 ||
+            std::abs(bodyLocal(1,3)-relative(1,3)) > 0.0001 ||
+            std::abs(bodyLocal(2,3)-relative(2,3)) > 0.0001) {
+            error = "Collider offset exceeds local shape precision (0.1 mm); place its body closer to the collider";
+            return false;
+        }
+        if (mesh) {
+            if(!AppendMeshCollider(request,*mesh,shape,relative,error))return false;
+            if(shape.Mesh||shape.PreparedMesh)request.Description.Shapes.push_back(shape);
+            return true;
+        }
+        if(!RuntimePhysicsMath::TryGetColliderFrame(relative,cache.Frame)) {
+            error="Primitive collider transform requires a non-zero orthogonal TRS (no shear)";return false;
+        }
+        cache.Axes = colliderInBodyAxes;
+        cache.BodyRotation = bodyRotation;
+        cache.ShapeRotation = shapeRotation;
+        cache.Center = state.Settings.Center;
+        cache.Valid = true;
+        cache.HasCapsule = false;
     }
-    if (auto *mesh=dynamic_cast<MeshColliderComponent*>(&state)) {
-        if(!AppendMeshCollider(request,*mesh,shape,relative,error))return false;
-        if(shape.Mesh||shape.PreparedMesh)request.Description.Shapes.push_back(shape);
-        return true;
-    }
-    RuntimePhysicsMath::ColliderFrame frame;
-    if(!RuntimePhysicsMath::TryGetColliderFrame(relative,frame)) {
-        error="Primitive collider transform requires a non-zero orthogonal TRS (no shear)";return false;
-    }
+    const auto &frame = cache.Frame;
     const Vector3 scale=RuntimePhysicsMath::AbsoluteScale(frame.Scale);
     shape.LocalPose={PhysicsVector(frame.Position),PhysicsRotation(frame.Rotation)};
     if (auto *box = dynamic_cast<BoxColliderComponent *>(&state)) {
@@ -134,9 +164,14 @@ bool RuntimePhysicsSystem::AppendCollider(BodyRequest &request, PhysicsColliderS
         shape.Radius = capsule->Shape.Radius * RuntimePhysicsMath::CapsuleRadiusScale(scale,capsule->Shape.Axis);
         const float height=std::max(capsule->Shape.Height*RuntimePhysicsMath::CapsuleHeightScale(scale,capsule->Shape.Axis),shape.Radius*2);
         shape.HalfHeight = height*.5f-shape.Radius;
-        if (!PhysicsCapsuleRotation(frame.Rotation, capsule->Shape.Axis, shape.LocalPose.Rotation)) {
-            error="Capsule collider axis transform is invalid";return false;
+        if (!cache.HasCapsule || cache.Axis != capsule->Shape.Axis) {
+            if (!PhysicsCapsuleRotation(frame.Rotation, capsule->Shape.Axis, cache.CapsuleRotation)) {
+                error="Capsule collider axis transform is invalid";return false;
+            }
+            cache.Axis = capsule->Shape.Axis;
+            cache.HasCapsule = true;
         }
+        shape.LocalPose.Rotation = cache.CapsuleRotation;
     } else {
         error = "Unknown collider implementation";
         return false;
@@ -144,31 +179,43 @@ bool RuntimePhysicsSystem::AppendCollider(BodyRequest &request, PhysicsColliderS
     request.Description.Shapes.push_back(shape);
     return true;
 }
+void RuntimePhysicsSystem::RebuildPhysicsIndex(IScene *scene, SceneWorld &world) {
+    world.PhysicsObjects.clear();
+    world.PhysicsBranches.clear();
+    // Preserve breadth-first shape order. Disabled bodies still form compound
+    // boundaries, and an inactive subtree may become active without a structural edit.
+    std::vector<GameObjectState *> nodes = _Runtime.Find(scene)->Children;
+    for (std::size_t i = 0; i < nodes.size(); ++i) {
+        auto *node = nodes[i];
+        nodes.insert(nodes.end(), node->Children.begin(), node->Children.end());
+        if (!HasPhysicsComponents(*node))
+            continue;
+        world.PhysicsObjects.push_back(node->ID);
+        for (auto *ancestor = node; ancestor; ancestor = ancestor->Parent)
+            if (!world.PhysicsBranches.insert(ancestor->ID).second)
+                break;
+    }
+    world.PhysicsIndexValid = true;
+}
 bool RuntimePhysicsSystem::BuildRequests(IScene *scene, SceneWorld &world, bool reuseStatic,
                                          const std::set<uint64_t> &affectedStaticBodies,
                                          std::map<uint64_t, BodyRequest> &requests, std::string &error) {
-    std::vector<IGameObject *> objects;
-    if (reuseStatic) {
-        objects.reserve(world.DynamicObjects.size() + affectedStaticBodies.size());
-        for (const auto id : world.DynamicObjects)
-            if (auto *object = _Runtime.QueryGameObject(id))
-                objects.push_back(object);
-        for (const auto id : affectedStaticBodies)
-            if (auto *object = _Runtime.QueryGameObject(id))
-                objects.push_back(object);
-    } else {
+    if (!reuseStatic) {
         world.DynamicObjects.clear();
-        for (std::size_t i = 0; i < scene->GetChildCount(); ++i)
-            objects.push_back(scene->GetChild(i));
-        for (std::size_t i = 0; i < objects.size(); ++i) {
-            auto *object = objects[i];
-            auto *node = _Runtime.Find(object);
-            if (!_Runtime.IsInScene(node) || !node->IsActiveInHierarchy())
-                continue;
-            for (std::size_t child = 0; child < object->GetChildCount(); ++child)
-                objects.push_back(object->GetChild(child));
-        }
+        if (!world.PhysicsIndexValid)
+            RebuildPhysicsIndex(scene, world);
     }
+    const auto &candidates = reuseStatic ? world.DynamicObjects : world.PhysicsObjects;
+    std::vector<GameObjectState *> objects;
+    objects.reserve(candidates.size() + affectedStaticBodies.size());
+    const auto append = [&](uint64_t id) {
+        if (auto *node = _Runtime.Find(id); node && node->IsActiveInHierarchy())
+            objects.push_back(node);
+    };
+    for (const auto id : candidates)
+        append(id);
+    for (const auto id : affectedStaticBodies)
+        append(id);
     const auto createRequest = [&](IGameObject *object, RigidbodyComponent *rigid) -> BodyRequest * {
         const auto key = object->GetInstanceID();
         auto found = requests.find(key);
@@ -196,38 +243,38 @@ bool RuntimePhysicsSystem::BuildRequests(IScene *scene, SceneWorld &world, bool 
         auto [entry, inserted] = requests.emplace(key, std::move(request));
         return &entry->second;
     };
-    for (IGameObject *object : objects) {
-        auto *node = _Runtime.Find(object);
-        if (!_Runtime.IsInScene(node) || !node->IsActiveInHierarchy())
-            continue;
+    for (auto *node : objects) {
         for (const auto &entry : node->Components) {
-            if (entry.PendingRemove || entry.InitializationFailed)
+            if (entry.PendingRemove || entry.InitializationFailed ||
+                (entry.BuiltinType && *entry.BuiltinType != typeid(IRigidbodyComponent)))
                 continue;
             if (auto *rigid = dynamic_cast<RigidbodyComponent *>(entry.Pointer);
                 rigid && rigid->Settings.Enabled)
-                if (!createRequest(object, rigid))
+                if (!createRequest(node->Object, rigid))
                     return false;
         }
     }
-    for (IGameObject *object : objects) {
-        auto *node = _Runtime.Find(object);
-        if (!_Runtime.IsInScene(node) || !node->IsActiveInHierarchy())
+    PrimitiveFrameCache cache;
+    const auto revision = world.Revision;
+    for (auto *node : objects) {
+        if (!node->IsActiveInHierarchy())
             continue;
         // An enabled Rigidbody contributes a body even without any shapes.
         const auto existing = requests.find(node->ID);
-        bool dynamic = existing != requests.end() && existing->second.Rigidbody;
+        auto *own = existing != requests.end() ? &existing->second : nullptr;
+        bool dynamic = own && own->Rigidbody;
         for (const auto &entry : node->Components) {
             if (entry.PendingRemove || entry.InitializationFailed)
                 continue;
             auto *collider = dynamic_cast<PhysicsColliderState *>(entry.Pointer);
             if (!collider || !collider->Settings.Enabled)
                 continue;
-            RigidbodyComponent *attached = nullptr;
-            bool boundary = false;
-            for (IGameObject *parent = object; parent && !boundary; parent = parent->Parent()) {
-                auto *parentState = _Runtime.Find(parent);
-                if (!parentState)
-                    break;
+            // A resource provider may have edited a component since the
+            // body pass. Fall back to walking the live hierarchy in that case.
+            auto *direct = world.Revision == revision ? own : nullptr;
+            RigidbodyComponent *attached = direct ? direct->Rigidbody : nullptr;
+            bool boundary = attached != nullptr;
+            for (auto *parentState = node; parentState && !boundary; parentState = parentState->Parent) {
                 for (const auto &candidate : parentState->Components)
                     if (!candidate.PendingRemove && !candidate.InitializationFailed)
                         if (auto *rigid = dynamic_cast<RigidbodyComponent *>(candidate.Pointer)) {
@@ -243,8 +290,9 @@ bool RuntimePhysicsSystem::BuildRequests(IScene *scene, SceneWorld &world, bool 
             } else {
                 dynamic = true;
             }
-            BodyRequest *request = createRequest(attached ? attached->GetGameObject() : object, attached);
-            if (!request || !AppendCollider(*request, *collider, error))
+            BodyRequest *request = direct ? direct :
+                createRequest(attached ? attached->GetGameObject() : node->Object, attached);
+            if (!request || !AppendCollider(*request, *collider, cache, error))
                 return false;
         }
         if (!reuseStatic && dynamic)
@@ -299,9 +347,12 @@ bool RuntimePhysicsSystem::Synchronize(IScene *scene, SceneWorld &world, float d
     }
     for (auto &[key, request] : requests) {
         if (!reuseStatic) {
-            if (request.Rigidbody)
-                world.DynamicBodies.push_back(key);
-            else
+            if (request.Rigidbody) {
+                std::size_t depth = 0;
+                for (auto *parent = request.Object->Parent(); parent; parent = parent->Parent())
+                    ++depth;
+                world.DynamicBodies.emplace_back(depth, key);
+            } else
                 // A static body's world pose depends on all ancestors, including
                 // a Rigidbody above a disabled Rigidbody boundary.
                 for (auto *ancestor = _Runtime.Find(request.Object); ancestor; ancestor = ancestor->Parent)
@@ -453,6 +504,10 @@ bool RuntimePhysicsSystem::Synchronize(IScene *scene, SceneWorld &world, float d
             rigid.Impulse = {};
         }
     }
+    // A reparent of any branch containing a body already invalidates the
+    // snapshot. Reuse this parent-before-child order between those rebuilds.
+    if (!reuseStatic)
+        std::sort(world.DynamicBodies.begin(), world.DynamicBodies.end());
     world.SnapshotRevision = revision;
     world.Provider = _Provider;
     world.ResourceGeneration = _ResourceGeneration;

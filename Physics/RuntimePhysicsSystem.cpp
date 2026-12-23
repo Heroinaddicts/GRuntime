@@ -47,10 +47,50 @@ RuntimePhysicsSystem::~RuntimePhysicsSystem() {
         delete world;
     }
 }
-void RuntimePhysicsSystem::InvalidateScene(uint64_t scene) {
+bool RuntimePhysicsSystem::HasPhysicsComponents(const GameObjectState &object) {
+    if (object.BuiltinTransform && object.Components.size() == 1)
+        return false;
+    for (const auto &entry : object.Components)
+        if (dynamic_cast<RigidbodyComponent *>(entry.Pointer) || dynamic_cast<PhysicsColliderState *>(entry.Pointer))
+            return true;
+    return false;
+}
+void RuntimePhysicsSystem::InvalidateScene(uint64_t scene, const GameObjectState &object, SceneNodeEventType type) {
     const auto found = _Worlds.find(scene);
-    if (found != _Worlds.end() && found->second)
-        ++found->second->Revision;
+    if (found == _Worlds.end() || !found->second)
+        return;
+    auto &world = *found->second;
+    switch (type) {
+    case SceneNodeEventType::Create:
+        // Attaching a detached subtree emits Create for every node.
+        if (!HasPhysicsComponents(object))
+            return;
+        [[fallthrough]];
+    case SceneNodeEventType::ComponentAdded:
+    case SceneNodeEventType::ComponentRemoved:
+        world.PhysicsIndexValid = false;
+        break;
+    case SceneNodeEventType::Destroy:
+    case SceneNodeEventType::Reparent:
+    case SceneNodeEventType::ActiveChanged:
+    case SceneNodeEventType::SiblingOrderChanged:
+        if (world.PhysicsIndexValid && !world.PhysicsBranches.contains(object.ID))
+            return;
+        if (type != SceneNodeEventType::ActiveChanged)
+            world.PhysicsIndexValid = false;
+        // Preserve the original shape order until the next full synchronization.
+        if (type == SceneNodeEventType::SiblingOrderChanged)
+            return;
+        break;
+    case SceneNodeEventType::LayerChanged:
+        // Collision layers belong to the shape's owner and are not inherited.
+        if (!HasPhysicsComponents(object))
+            return;
+        break;
+    default:
+        break;
+    }
+    ++world.Revision;
 }
 void RuntimePhysicsSystem::InvalidateTransform(uint64_t scene, uint64_t object) {
     const auto found = _Worlds.find(scene);
@@ -113,8 +153,11 @@ bool RuntimePhysicsSystem::Step(float delta, std::string &error) {
         if (!world->Backend.Step(delta, events, error) || !PublishTransforms(*world, true, error))
             return false;
         world->BackendNeedsStep = false;
-        notifications.insert(notifications.end(), std::make_move_iterator(events.begin()),
-                             std::make_move_iterator(events.end()));
+        if (notifications.empty())
+            notifications.swap(events);
+        else
+            notifications.insert(notifications.end(), std::make_move_iterator(events.begin()),
+                                 std::make_move_iterator(events.end()));
     }
     Dispatch(notifications);
     return true;

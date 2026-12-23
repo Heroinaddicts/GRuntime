@@ -52,20 +52,42 @@ bool PrepareCooking(GRuntime::IGRuntime& runtime, GRuntime::PhysicsBackend backe
 
 [网格碰撞接入](PhysicsMeshColliders.cpp) 只用当前后端恢复产物。若产物不匹配、不可用或变换无法直接表示，按原有资源接口读取源几何并交给当前后端重新烹制。资源提供方明确报告加载失败时，同步或查询失败并传出错误。此路径不改用另一个引擎。
 
+## 场景同步与失效
+
+[物理世界同步](PhysicsWorldSync.cpp)在首次同步时按场景树的广度优先顺序记录刚体和碰撞体所在节点的实例 ID，同时标记这些节点及其祖先。索引包括尚未激活的分支和禁用的组件。每次生成物理请求时仍按当前层级激活状态、组件启用状态及刚体边界确定有效形状。
+
+- [变更处理](RuntimePhysicsSystem.cpp)按节点判断挂接事件。挂接整棵子树会逐节点通知，后续新增物理组件也会单独通知。仅含显示组件的子树挂接、移除、换父、显隐或改层时，沿用已有物理快照。
+- 物理组件增删、物理子树挂接、销毁或换父后，下次同步重新遍历场景树建立索引。同级排序变化在下一次完整同步时反映到形状顺序。物理分支启停、碰撞层或组件设置变化可沿用索引，重新生成物理请求。
+- 静态变换仍通过祖先依赖定位受影响的刚体。碰撞矩阵、资源提供方及依赖资源修订仍参与快照校验。同步失败后继续按原有规则重试。
+
+### 固定步与表现位姿
+
+1. 每批同步在栈上保留最近一次成功求得的基本形状坐标系。减去刚体原点后的碰撞体矩阵、刚体旋转、形状旋转和中心偏移逐位相同时才能复用。胶囊朝向另行匹配轴向。每个形状仍独立读取尺寸、材质、层、掩码及触发设置，网格沿用独立的资源和精度校验。
+2. [位姿回写](PhysicsTransformSync.cpp)按层级深度和实例 ID 排序。建立完整物理快照时确定顺序，父刚体先于子刚体写回。同一次回写中连续的同父节点可共用父级逆矩阵。姿态变化仍通知渲染和已登记的属性观察者。
+3. 所有世界步进结束后才开始[接触派发](PhysicsContactDispatch.cpp)。每个接触按原顺序分别检查双方的有效性和当前阶段订阅。仅在该侧有订阅时构造回调数据。先执行的回调仍可修改后续订阅或移除组件。
+
+本地物理表现插值由 [IRigidbodyComponent::SetInterpolate](../Api/RuntimePhysicsApi.h) 逐刚体启用。宿主向四参数 [AdvanceFrame](../Api/GRuntimeApi.h) 传入剩余时间与固定步时长的比值，表现位姿在前后两次已完成的物理步之间插值，带一个固定步的显示延迟。用 `GetPresentationWorldMatrix()` 读取表现位姿，`GetWorldMatrix()` 仍返回逻辑位姿。三参数推进直接显示当前状态。
+
+独立的离散位姿样本可交给 [StateSync::PoseBuffer](../Api/RuntimeStateSync.h)。调用方按严格递增的时间步写入，用 `SampleAt` 在相邻样本间取值，超出范围时取最近端点。调用方负责样本生命周期及应用位置，单纯采样不会改动世界或物理状态。
+
 ## 独立验证
 
 当前 Runtime ABI 为 10，脚本模块 ABI 为 20。使用同一套头文件重建 SDK、宿主和脚本。以下命令在引擎仓库根目录执行，将 `<build>` 换成独立构建目录的绝对路径，`<grhi>` 换成包含同架构、同配置 GRHI 与 SDL 动态库的 SDK 目录。离线构建可用 `FETCHCONTENT_SOURCE_DIR_GAMESPROUT_JOLT` 和 `FETCHCONTENT_SOURCE_DIR_GAMESPROUT_PHYSX` 指向固定版本源码根目录，分别包含 `Build/CMakeLists.txt` 和 `physx/include`。
 
 ```text
 cmake -S GameSprout/GRuntime -B <build> -DCMAKE_BUILD_TYPE=Release -DGRUNTIME_BUILD_TESTS=ON -DGAMESPROUT_SDK_DIRECTORY=<build>/sdk -DGRUNTIME_OUTPUT_DIRECTORY=<build>/sdk -DGAMESPROUT_GRHI_BINARY_DIRECTORY=<grhi> -DGPHYSICS_ENABLE_JOLT=ON -DGPHYSICS_ENABLE_PHYSX=ON
-cmake --build <build> --config Release --target RuntimePhysicsBackendChecks RuntimeColliderDebugChecks RuntimeCapsuleTraversalChecks
-ctest --test-dir <build> -C Release -R "^Runtime\.(PhysicsBackends|CapsuleTraversal\.(Jolt|PhysX)|ColliderDebugGPU|ColliderDebugPhysXGPU)$" --no-tests=error --output-on-failure
+cmake --build <build> --config Release --target RuntimePhysicsBackendChecks RuntimeColliderDebugChecks RuntimeCapsuleTraversalChecks RuntimePhysicsLeafChecks RuntimeStaticPhysicsChecks
+ctest --test-dir <build> -C Release -R "^Runtime\.(PhysicsBackends|StaticPhysicsSynchronization|(PhysicsLeaf|CapsuleTraversal)\.(Jolt|PhysX)|ColliderDebugGPU|ColliderDebugPhysXGPU)$" --no-tests=error --output-on-failure
 ```
 
-双后端桌面构建应发现五项测试。两项 GPU 检查在无法执行时可能以返回码 77 跳过，请单独记录跳过原因。仅通过 CPU 测试不能确认线框已正确绘制。具体条件见 [CTest 注册](../Tests/CMakeLists.txt)。
+双后端桌面构建应发现八项测试。两项 GPU 检查在无法执行时可能以返回码 77 跳过，请单独记录跳过原因。仅通过 CPU 测试不能确认线框已正确绘制。具体条件见 [CTest 注册](../Tests/CMakeLists.txt)。
 
 [Runtime.PhysicsBackends](../Tests/RuntimePhysicsBackendChecks.cpp) 验证同一实例的 Jolt → PhysX → Jolt、回调重入拒绝、两实例并存、形状和射线命中、落球、烹制器脱离实例和跨格式回退。原生预烹制命中时，三角网格和凸包都不读取源几何。交换后端产物后，各自读取一次源几何，落球仍与地面碰撞。[碰撞线框测试](../Tests/RuntimeColliderDebugChecks.cpp) 还验证同一视口切换后的凸包边、渲染资源复用和离屏像素。
 
 [胶囊跨网格测试](../Tests/RuntimeCapsuleTraversalChecks.cpp) 分后端检查动态胶囊的地面支撑、跨独立网格的平路及上下坡扫掠、固定步位姿和真实墙面阻挡。
+
+[场景树变更测试](../Tests/RuntimePhysicsLeafChecks.cpp) 分后端验证碰撞体增删、父级启停、换父、改层和失败恢复。在 500 个运动刚体和初始 64000 个无物理组件的子节点下，每帧执行六个固定步，分别输出五帧中首步耗时的中位数和后五步平均耗时的中位数。计时不含树编辑和帧尾处理。另在十万节点场景中比较显示子树变动与新增碰撞体后的同步开销。[静态同步测试](../Tests/RuntimeStaticPhysicsChecks.cpp) 覆盖静态变换、混合场景和资源失效。
+
+用 `ctest --test-dir <build> -C Release -V -R "^Runtime\.PhysicsLeaf\.(PhysX|Jolt)$"` 查看同一测试内的 `moving_contacts` 数据。500 个直立胶囊各挂 58 个子孙节点，保留重力和地面接触，关闭所在层的层内碰撞，每步写入水平速度。盒形地面与 7 × 7 块三角网格地面各预热 12 步，再取五组各 12 步的平均耗时中位数。`fixed_ms` 覆盖完整的 `FixedUpdate`，包括通知派发，外部设置速度的时间单独排除。每种地面应收到 30000 次位姿通知。另核对接触持续期间的新增与注销订阅、相对速度、子刚体换父后的世界位姿，以及复合形状不同轴向和偏移。
 
 也可每次只关闭一个后端，重新配置并运行 `Runtime.PhysicsBackends`，确认缺失的后端明确失败。单独配置 `Tests` 消费外部 SDK 时，须传入与该 SDK 一致的两个构建选项。

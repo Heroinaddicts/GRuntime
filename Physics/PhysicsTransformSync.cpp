@@ -25,20 +25,10 @@ Quaternion InterpolateRotation(Quaternion previous,Quaternion current,float alph
 }
 }
 bool RuntimePhysicsSystem::PublishTransforms(SceneWorld &world,bool completedStep,std::string &error) {
-    if(world.DynamicBodies.empty())return true;
-    std::vector<std::pair<std::size_t, uint64_t>> ordered;
-    ordered.reserve(world.DynamicBodies.size());
-    for (const auto id : world.DynamicBodies) {
-        auto *object = _Runtime.QueryGameObject(id);
-        std::size_t depth = 0;
-        for (auto *parent = object ? object->Parent() : nullptr; parent; parent = parent->Parent())
-            ++depth;
-        ordered.emplace_back(depth, id);
-    }
-    // Parent world poses must be published before converting a child body's
-    // world pose back to local TRS.
-    std::sort(ordered.begin(), ordered.end());
-    for (const auto &[depth, id] : ordered) {
+    // Parents have already been published. No callbacks run between siblings.
+    IGameObject *lastParent = nullptr;
+    Mat4d inverse;
+    for (const auto &[depth, id] : world.DynamicBodies) {
         auto &record = world.Bodies.at(id);
         auto *rigid = dynamic_cast<RigidbodyComponent *>(ResolveComponent(id, record.ComponentID));
         if (!rigid)
@@ -51,12 +41,12 @@ bool RuntimePhysicsSystem::PublishTransforms(SceneWorld &world,bool completedSte
         const auto position = body.Transform.Position;
         Mat4d local = RuntimeMath::ComposeTRSd({position.X,position.Y,position.Z},
                                              RuntimeRotation(body.Transform.Rotation), record.WorldScale);
-        if (object->Parent()) {
-            Mat4d inverse;
-            if (!RuntimeMath::TryInverseAffine(object->Parent()->GetTransform()->GetWorldMatrix(), inverse)) {
+        if (auto *parent = object->Parent()) {
+            if (parent != lastParent && !RuntimeMath::TryInverseAffine(parent->GetTransform()->GetWorldMatrix(), inverse)) {
                 error = "Cannot publish physics pose through a singular parent transform";
                 return false;
             }
+            lastParent = parent;
             local = inverse * local;
         }
         if (!transform->SetPhysicsPose(local, rigid->Settings.MotionType == PhysicsMotionType::Dynamic)) {

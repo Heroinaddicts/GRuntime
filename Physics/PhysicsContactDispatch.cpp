@@ -6,9 +6,9 @@ namespace GRuntime {
 PhysicsColliderState *RuntimePhysicsSystem::ResolveCollider(const ColliderIdentity &identity) const {
     auto *component = ResolveComponent(identity.ObjectID, identity.ComponentID);
     auto *collider = dynamic_cast<PhysicsColliderState *>(component);
-    auto *object = component ? component->GetGameObject() : nullptr;
-    if (!collider || !object->GetScene() || object->GetScene()->GetInstanceID() != identity.SceneID ||
-        !object->GetScene()->IsSimulationEnabled() || !collider->Settings.Enabled)
+    auto *scene = collider ? component->GetGameObject()->GetScene() : nullptr;
+    if (!scene || scene->GetInstanceID() != identity.SceneID ||
+        !scene->IsSimulationEnabled() || !collider->Settings.Enabled)
         return nullptr;
     return collider;
 }
@@ -27,16 +27,23 @@ void RuntimePhysicsSystem::Dispatch(const std::vector<GPhysics::Contact> &events
             if (!collider)
                 continue;
             const auto phase = static_cast<unsigned>(contact.State);
+            // Check each side at delivery time. Earlier callbacks can change
+            // subscriptions or remove the other collider in the same batch.
             if (contact.Trigger) {
+                if (collider->TriggerCallbacks[phase].empty())
+                    continue;
                 TriggerEvent event;
                 event.Self = identities[side];
                 event.Other = identities[1 - side];
                 collider->Dispatch(phase, event);
             } else {
+                if (collider->CollisionCallbacks[phase].empty())
+                    continue;
                 CollisionEvent event;
                 event.Self = identities[side];
                 event.Other = identities[1 - side];
                 const Vector3 normal = RuntimeVector(contact.Normal) * (side == 0 ? -1.0f : 1.0f);
+                event.Contacts.reserve(contact.Points.size());
                 for (const auto &point : contact.Points)
                     event.Contacts.push_back({RuntimePoint(point), normal, -contact.Penetration});
                 auto *selfBody = collider->ColliderInterface()->GetAttachedRigidbody();

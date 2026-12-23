@@ -63,14 +63,8 @@ void Runtime::NotifyPhysicsChange(const GameObjectState& object, SceneNodeEventT
     switch (type) {
     case SceneNodeEventType::Create:
     case SceneNodeEventType::Destroy:
-        // A leaf with only its intrinsic Transform has no body, shape or
-        // descendant whose physics depends on this node. Later component
-        // additions and subtree moves issue their own invalidations.
-        if (!object.IsSceneRoot() && object.Children.empty() &&
-            object.BuiltinTransform && object.Components.size() == 1)
-            return;
-        break;
     case SceneNodeEventType::Reparent:
+    case SceneNodeEventType::SiblingOrderChanged:
     case SceneNodeEventType::ActiveChanged:
     case SceneNodeEventType::LayerChanged:
         break;
@@ -87,7 +81,7 @@ void Runtime::NotifyPhysicsChange(const GameObjectState& object, SceneNodeEventT
     default:
         return;
     }
-    _PhysicsSystem->InvalidateScene(object.SceneOwner->GetInstanceID());
+    _PhysicsSystem->InvalidateScene(object.SceneOwner->GetInstanceID(), object, type);
 }
 bool Runtime::SynchronizePhysics(std::string& error) {
     error.clear();
