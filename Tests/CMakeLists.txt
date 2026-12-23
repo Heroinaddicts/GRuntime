@@ -497,11 +497,17 @@ set_tests_properties(Runtime.PhysicsBackends PROPERTIES TIMEOUT 90)
 
 add_executable(RuntimeCapsuleTraversalChecks RuntimeCapsuleTraversalChecks.cpp)
 target_link_libraries(RuntimeCapsuleTraversalChecks PRIVATE GRuntime::GRuntimeApi)
+add_executable(RuntimePhysicsLeafChecks RuntimePhysicsLeafChecks.cpp)
+target_link_libraries(RuntimePhysicsLeafChecks PRIVATE GRuntime::GRuntimeApi)
 if(TARGET GRuntime)
     add_dependencies(RuntimeCapsuleTraversalChecks GRuntime)
+    add_dependencies(RuntimePhysicsLeafChecks GRuntime)
 endif()
 foreach(backend IN ITEMS Jolt PhysX)
     if(runtime_expected_physics STREQUAL "Both" OR runtime_expected_physics STREQUAL backend)
+        add_test(NAME Runtime.PhysicsLeaf.${backend} COMMAND RuntimePhysicsLeafChecks
+            "$<TARGET_FILE_DIR:GRuntime::GRuntime>" "${backend}")
+        set_tests_properties(Runtime.PhysicsLeaf.${backend} PROPERTIES TIMEOUT 120)
         add_test(NAME Runtime.CapsuleTraversal.${backend} COMMAND RuntimeCapsuleTraversalChecks
             "$<TARGET_FILE_DIR:GRuntime::GRuntime>" "${backend}")
         set_tests_properties(Runtime.CapsuleTraversal.${backend} PROPERTIES TIMEOUT 60)
