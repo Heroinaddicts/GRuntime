@@ -1,5 +1,6 @@
 #pragma once
 #include "RuntimeRenderSpace.h"
+#include "RuntimeShadowRays.h"
 #include "Api/RuntimeRenderApi.h"
 #include "Api/Math/TransformMath.h"
 #include <algorithm>
@@ -29,6 +30,7 @@ struct CascadeSet {
 
 struct ReceiverFootprint {
     std::array<double,2> Minimum{},Maximum{};
+    ReceiverRays Rays;
 };
 
 inline bool UsesRadialCascades(const FrameCamera& camera,std::uint32_t count) {
@@ -120,6 +122,11 @@ inline bool BuildReceiverFootprints(const FrameCamera& camera,float aspect,const
         const double farDepth=cascade.FarDepth;
         if(!(std::isfinite(nearDepth)&&std::isfinite(farDepth)&&farDepth>=nearDepth))return false;
         auto& bounds=output[index];
+        if(radial) {
+            const double inner=index?CascadeBlendStart(cascades.Entries[index-1].NearDepth,cascades.Entries[index-1].FarDepth):0;
+            bounds.Rays.Prepare(camera.View,matrix,tangent*aspect,tangent,nearDepth,inner,farDepth,
+                std::abs(double(bias[index].Y)),samplePadding);
+        } else bounds.Rays={};
         for(std::size_t row=0;row<2;++row) {
             bounds.Minimum[row]= std::numeric_limits<double>::infinity();
             bounds.Maximum[row]=-std::numeric_limits<double>::infinity();

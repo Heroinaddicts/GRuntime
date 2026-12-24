@@ -70,7 +70,9 @@ int main(int argc,char** argv){
         pixel=render();Check(pixel[0]==0&&pixel[1]==0&&pixel[2]>55,"Light color did not reach Lit shader");
         settings.Color={1,1,1,1};settings.Enabled=false;light->SetSettings(settings);Check(render()[0]==0,"Disabled light still contributes");
         settings.Enabled=true;settings.CullingMask=1;light->SetSettings(settings);object->SetLayer(31);Check(render()[0]==0,"Light ignored object layer");
-        settings.CullingMask=std::uint32_t{1}<<31;light->SetSettings(settings);Check(render()[0]>55,"High-bit light layer mask failed");object->SetLayer(0);
+        settings.CullingMask=std::uint32_t{1}<<31;light->SetSettings(settings);Check(render()[0]>55,"High-bit light layer mask failed");
+        Check(object->SetLayer(0)&&render()[0]==0&&!viewport->GetStatistics().SceneSnapshotRebuilds,
+              "Changing only the mesh layer did not update light selection in place");
         settings.CullingMask=AllLayers;light->SetSettings(settings);sunObject->SetActive(false);Check(render()[0]==0,"Inactive hierarchy light still contributes");sunObject->SetActive(true);
         auto* parent=scene->CreateGameObject("Scaled light parent");Check(parent->AddChild(sunObject,false),"Light parenting failed");
         parent->GetTransform()->SetLocalScale({-2,0,5});sunObject->GetTransform()->SetLocalPosition({100,20,-300});

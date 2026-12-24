@@ -172,6 +172,30 @@ bool Renderer::UpdateSceneObjects(const Scene& scene,const std::vector<RenderObj
         const auto id=change.ObjectID;
         if(change.Kind!=RenderObjectChangeKind::Transform) {
             const auto found=_SceneObjectIndices.find(id);
+            if(change.Kind==RenderObjectChangeKind::Layer) {
+                const auto* node=_Runtime.QueryGameObject(id);
+                if(!node||node->GetScene()!=&scene)return false;
+                const auto layer=node->GetLayer();
+                const bool included=(_ObjectCullingMask&(1u<<layer))!=0;
+                // The slot set includes dormant meshes. A filtered reader
+                // cannot infer re-entry by scanning its existing draws alone.
+                if(included!=(found!=_SceneObjectIndices.end())) {
+                    GAMESPROUT_FRAME_COUNT(Runtime,"render/layer_membership_changed",1);
+                    return false;
+                }
+                if(!included)continue;
+                if(found->second==InvalidTransformIndex)return false;
+                auto& draw=draws[found->second];
+                if(draw.Layer!=layer) {
+                    draw.Layer=layer;
+                    _PreparedKnown=false;
+                    _OpaqueDrawOrderKnown=false;
+                    // A static caster may just have left the light mask.
+                    _ShadowValid=false;
+                    _SpotShadowValid=false;
+                }
+                continue;
+            }
             if(found==_SceneObjectIndices.end())continue;
             if(found->second==InvalidTransformIndex)return false;
             const auto* node=_Runtime.QueryGameObject(id);
@@ -221,12 +245,13 @@ bool Renderer::RefreshDrawObjects(const Scene& scene,std::vector<DrawObject>& ob
     // A burst of animation may outgrow the bounded journal without changing
     // membership. Read only previously extracted renderables and keep their
     // resources, skin data and batch slots attached to the existing objects.
-    if(meshChanges||rendererChanges) {
+    const bool layerChanges=scene.HasRenderLayerChanges(_ObjectSceneRevision);
+    if(meshChanges||rendererChanges||layerChanges) {
         std::vector<RenderObjectChange> bindings;
         if(scene.GetRenderBindingChanges(_ObjectSceneRevision,bindings)) {
             if(!UpdateSceneObjects(scene,bindings,objects))return false;
             meshChanges=rendererChanges=false;
-        }
+        } else if(layerChanges)return false;
     }
     const RenderFrustum::Frustum preparedFrustum(_PreparedViewProjection);
     const bool shareTransforms=_ResourceCache.Leases>1||_Runtime._RenderResourceCaches.size()>1;
@@ -528,9 +553,11 @@ bool Renderer::Extract(const FrameView& view,std::vector<DrawObject>& objects) {
             return true;
         })));
     if(refreshCells){_ShadowValid=false;_SpotShadowValid=false;}
-    const bool sameStructure=_ObjectSnapshotKnown&&_ObjectSceneID==sceneID&&_ObjectCullingMask==mask&&
-       _ObjectRequiredStaticFlags==view.RequiredStaticFlags&&scene.HasSameRenderStructure(_ObjectSceneRevision)&&
-       RefreshSceneBindings(scene);
+    const bool known=_ObjectSnapshotKnown;
+    const bool sameView=known&&_ObjectSceneID==sceneID&&_ObjectCullingMask==mask&&
+       _ObjectRequiredStaticFlags==view.RequiredStaticFlags;
+    const bool sameRevision=sameView&&scene.HasSameRenderStructure(_ObjectSceneRevision);
+    const bool sameStructure=sameRevision&&RefreshSceneBindings(scene);
     if(sameStructure&&(!refreshCells||_ExtractionDiagnostic.empty())&&
         (!scene.HasMeshAttachments(_ObjectSceneRevision)||InsertAttachedMeshes(scene))) {
         std::vector<RenderObjectChange> changes;
@@ -547,6 +574,11 @@ bool Renderer::Extract(const FrameView& view,std::vector<DrawObject>& objects) {
         }
     }
     GAMESPROUT_FRAME_SCOPE(Runtime, "render/extract_rebuild");
+    if(!known)GAMESPROUT_FRAME_COUNT(Runtime,"render/rebuild_cold",1);
+    else if(!sameView)GAMESPROUT_FRAME_COUNT(Runtime,"render/rebuild_view",1);
+    else if(!sameRevision)GAMESPROUT_FRAME_COUNT(Runtime,"render/rebuild_structure",1);
+    else if(!sameStructure)GAMESPROUT_FRAME_COUNT(Runtime,"render/rebuild_bindings",1);
+    else GAMESPROUT_FRAME_COUNT(Runtime,"render/rebuild_refresh",1);
     _ObjectSnapshotKnown=false;
     _PreparedKnown=false;
     _OpaqueDrawOrderKnown=false;

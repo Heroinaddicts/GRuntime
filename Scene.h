@@ -6,7 +6,7 @@
 #include <unordered_map>
 
 namespace GRuntime {
-enum class RenderObjectChangeKind { Transform, Mesh, Renderer, MeshAttached };
+enum class RenderObjectChangeKind { Transform, Mesh, Renderer, MeshAttached, Layer };
 struct RenderObjectChange {
     std::uint64_t ObjectID;
     std::uint64_t Revision;
@@ -48,6 +48,7 @@ public:
     bool HasSameRenderStructure(std::uint64_t after) const {return after>=_RenderStructureRevision;}
     bool HasRenderMeshChanges(std::uint64_t after) const {return after<_RenderMeshRevision;}
     bool HasRendererChanges(std::uint64_t after) const {return after<_RendererRevision;}
+    bool HasRenderLayerChanges(std::uint64_t after) const {return after<_RenderLayerRevision;}
     void InvalidateRenderSnapshot(std::uint64_t objectID=0,RenderObjectChangeKind kind=RenderObjectChangeKind::Transform);
     void InvalidateVisual() { _VisualPending = true; }
     std::uint64_t GetSkinPoseRevision() const {return _SkinPoseRevision;}
@@ -118,6 +119,7 @@ private:
     std::uint64_t _RenderStructureRevision=1;
     std::uint64_t _RenderMeshRevision=1;
     std::uint64_t _RendererRevision=1;
+    std::uint64_t _RenderLayerRevision=1;
     std::uint64_t _DiscardedRenderObjectRevision=1;
     std::uint64_t _UIRevision=1;
     std::deque<RenderObjectChange> _RenderObjectChanges;

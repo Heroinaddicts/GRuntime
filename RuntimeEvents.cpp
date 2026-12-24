@@ -3,6 +3,7 @@
 #include "Scene.h"
 #include "Components/TransformComponent.h"
 #include "Renderer/RuntimeRetainedMesh.h"
+#include "../Tools/FrameTiming.h"
 #include <algorithm>
 #include <limits>
 #include <string_view>
@@ -73,6 +74,43 @@ bool AffectsWorldSnapshot(const GameObjectState& object, SceneNodeEventType type
         return true;
     }
 }
+
+// Physics may reset presentation on this branch, but these components do
+// not contribute a draw. On a mesh, a membership change can still affect
+// RetainsInactiveMesh: a cold viewport may not have reserved a dormant slot.
+bool CanRefreshBranch(const GameObjectState& object,SceneNodeEventType type,std::string_view component) {
+    if(type!=SceneNodeEventType::ComponentChanged&&type!=SceneNodeEventType::ComponentAdded&&
+       type!=SceneNodeEventType::ComponentRemoved)return false;
+    if(component!="GRuntime.Camera"&&component!="GRuntime.ScriptComponent"&&component!="GRuntime.Rigidbody"&&
+       component!="GRuntime.BoxCollider"&&component!="GRuntime.SphereCollider"&&
+       component!="GRuntime.CapsuleCollider"&&component!="GRuntime.MeshCollider")return false;
+    return type==SceneNodeEventType::ComponentChanged||!object.Object->GetComponent<IMeshRendererComponent>();
+}
+
+void CountStructureChange(SceneNodeEventType type,std::string_view component) {
+#if defined(_WIN32) && !defined(GAMESPROUT_TRACY_ENABLED)
+    if(!GameSproutFrameTiming::Runtime())return;
+#endif
+    switch(type) {
+    case SceneNodeEventType::Create:GAMESPROUT_FRAME_COUNT(Runtime,"render/invalidate_create",1);break;
+    case SceneNodeEventType::Destroy:GAMESPROUT_FRAME_COUNT(Runtime,"render/invalidate_destroy",1);break;
+    case SceneNodeEventType::ActiveChanged:GAMESPROUT_FRAME_COUNT(Runtime,"render/invalidate_active",1);break;
+    case SceneNodeEventType::Reparent:GAMESPROUT_FRAME_COUNT(Runtime,"render/invalidate_reparent",1);break;
+    case SceneNodeEventType::LayerChanged:GAMESPROUT_FRAME_COUNT(Runtime,"render/invalidate_layer",1);break;
+    case SceneNodeEventType::SiblingOrderChanged:GAMESPROUT_FRAME_COUNT(Runtime,"render/invalidate_sibling",1);break;
+    case SceneNodeEventType::StaticFlagsChanged:GAMESPROUT_FRAME_COUNT(Runtime,"render/invalidate_static",1);break;
+    case SceneNodeEventType::MainCameraChanged:GAMESPROUT_FRAME_COUNT(Runtime,"render/invalidate_camera",1);break;
+    case SceneNodeEventType::ComponentAdded:GAMESPROUT_FRAME_COUNT(Runtime,"render/invalidate_add",1);break;
+    case SceneNodeEventType::ComponentRemoved:GAMESPROUT_FRAME_COUNT(Runtime,"render/invalidate_remove",1);break;
+    case SceneNodeEventType::ComponentChanged:
+        if(component=="GRuntime.MeshRenderer")GAMESPROUT_FRAME_COUNT(Runtime,"render/invalidate_renderer",1);
+        else if(component=="GRuntime.Animator")GAMESPROUT_FRAME_COUNT(Runtime,"render/invalidate_animator",1);
+        else if(component=="GRuntime.SkinnedMeshRenderer")GAMESPROUT_FRAME_COUNT(Runtime,"render/invalidate_skin",1);
+        else GAMESPROUT_FRAME_COUNT(Runtime,"render/invalidate_component",1);
+        break;
+    default:GAMESPROUT_FRAME_COUNT(Runtime,"render/invalidate_other",1);break;
+    }
+}
 }
 
 void Runtime::NotifyTransformChange(GameObjectState& object) {
@@ -123,8 +161,13 @@ void Runtime::Notify(GameObjectState& object,SceneNodeEventType type,const char*
             // for incremental activation, even when extraction gave it no slot.
             if(type==SceneNodeEventType::ComponentRemoved && RetainsInactiveMesh(object,1) &&
                !object.Object->IsActiveInHierarchy() &&
-               object.Object->GetComponent<IMeshComponent>() && object.Object->GetComponent<IMeshRendererComponent>())
+               object.Object->GetComponent<IMeshComponent>() && object.Object->GetComponent<IMeshRendererComponent>()) {
+                CountStructureChange(type,componentType);
                 object.SceneOwner->InvalidateRenderSnapshot();
+            }
+        } else if(!transform&&!mesh&&!materials&&CanRefreshBranch(object,type,componentType)) {
+            GAMESPROUT_FRAME_COUNT(Runtime,"render/refresh_non_drawing",1);
+            object.SceneOwner->InvalidateRenderSnapshot(object.ID);
         } else {
             // Keep the viewport event for editor overlays even when this edit
             // leaves the shared world geometry, lighting and shadows intact.
@@ -148,10 +191,18 @@ void Runtime::Notify(GameObjectState& object,SceneNodeEventType type,const char*
                     // palette. Neither owns a draw or light slot. Each mesh in
                     // this subtree reports its own Create event separately.
                     object.SceneOwner->InvalidateRenderSnapshot(object.ID);
+                } else if(type==SceneNodeEventType::LayerChanged&&RetainsInactiveMesh(object)&&
+                          object.Object->GetComponent<IMeshRendererComponent>()&&object.Object->GetComponent<IMeshComponent>()) {
+                    // Camera masks are viewport-local. Each reader checks final
+                    // membership against its own draw slots before reusing them.
+                    GAMESPROUT_FRAME_COUNT(Runtime,"render/refresh_layer",1);
+                    object.SceneOwner->InvalidateRenderSnapshot(object.ID,RenderObjectChangeKind::Layer);
                 } else if(type!=SceneNodeEventType::ActiveChanged||!UpdateMeshVisibility(object)) {
                     const auto kind=mesh?RenderObjectChangeKind::Mesh:
                         (materials?RenderObjectChangeKind::Renderer:RenderObjectChangeKind::Transform);
-                    object.SceneOwner->InvalidateRenderSnapshot(transform||mesh||materials?object.ID:0,kind);
+                    const bool incremental=transform||mesh||materials;
+                    if(!incremental)CountStructureChange(type,componentType);
+                    object.SceneOwner->InvalidateRenderSnapshot(incremental?object.ID:0,kind);
                 }
             } else object.SceneOwner->InvalidateVisual();
             if (!_UICanvasObjects.empty() &&

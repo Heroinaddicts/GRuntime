@@ -1,5 +1,6 @@
 #include "MeshRendererComponent.h"
 #include "ComponentFactory.h"
+#include "../../Tools/FrameTiming.h"
 #include <utility>
 
 namespace GRuntime {
@@ -34,6 +35,7 @@ bool MeshRendererComponent::SetMaterials(const std::vector<ResourceReference>& m
 }
 void MeshRendererComponent::SetVisible(bool value) {
     if (value == _Visible) return;
+    GAMESPROUT_FRAME_COUNT(Runtime,"render/visible_changed",1);
     _Visible = value;
     NotifyComponentChanged(_GameObject, this);
 }

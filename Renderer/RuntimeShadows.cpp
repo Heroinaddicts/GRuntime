@@ -59,7 +59,7 @@ bool IntersectsShadowClip(const Bounds& world,const Mat4& projection,const Runti
     if(receivers&&(bounds.Maximum[0]<receivers->Minimum[0]||bounds.Minimum[0]>receivers->Maximum[0]||
         bounds.Maximum[1]<receivers->Minimum[1]||bounds.Minimum[1]>receivers->Maximum[1]))return false;
     return bounds.Maximum[0]>=-1&&bounds.Minimum[0]<=1&&bounds.Maximum[1]>=-1&&bounds.Minimum[1]<=1&&
-        bounds.Maximum[2]>=0&&bounds.Minimum[2]<=1;
+        bounds.Maximum[2]>=0&&bounds.Minimum[2]<=1&&(!receivers||receivers->Rays.MayReach(world));
 }
 }
 
@@ -185,9 +185,12 @@ void Renderer::FilterShadowCandidates(std::vector<ShadowCandidate>& candidates,
                 cellMask=cell&&cell->HasBounds?intersect(cell->WorldBox,all):all;
             }
             objectMask=cellMask;
-            if(objectMask&&object->CullBoxKnown&&!object->Skinned)
+            if(objectMask&&object->CullBoxKnown&&!object->Skinned) {
                 objectMask=intersect(object->CullBox,objectMask);
-            else if(objectMask)
+                for(std::uint32_t i=0;i<cascades.Count&&objectMask;++i)
+                    if((objectMask&(1u<<i))&&!receivers[i].Rays.MayReach(candidate.World))
+                        objectMask&=~(1u<<i);
+            } else if(objectMask)
                 for(std::uint32_t i=0;i<cascades.Count;++i)
                     if((objectMask&(1u<<i))&&!IntersectsShadowClip(candidate.World,cascades.Entries[i].ViewProjection,&receivers[i]))
                         objectMask&=~(1u<<i);

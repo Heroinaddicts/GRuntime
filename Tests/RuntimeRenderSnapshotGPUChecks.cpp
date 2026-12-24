@@ -1,11 +1,13 @@
 #include "GRuntimeExport.h"
 #include "RuntimeRenderApi.h"
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
+#include <string_view>
 
 using namespace GRuntime;
 namespace {
@@ -85,6 +87,155 @@ IGameObject* Object(IScene& scene,IGameObject* parent=nullptr){
 }
 void Rebuilt(const RenderStatistics& stats,const char* operation){
     Check(stats.SceneSnapshotRebuilds==1,std::string(operation)+": object snapshot was stale");
+}
+
+void CheckNonDrawingComponents(IGRuntime& runtime,IRuntimeViewport& viewport,const RenderView& view) {
+    auto* scene=view.Scene;
+    auto* node=scene->CreateGameObject("Logic");
+    const auto reference=Pixel(viewport);
+    unsigned rebuilds=0;
+    const auto unchanged=[&] {
+        const auto stats=Render(viewport,view);
+        rebuilds+=stats.SceneSnapshotRebuilds;
+        Check(stats.DrawCalls==1&&Pixel(viewport)==reference,"Logic edit changed the source draw");
+    };
+    unchanged();
+    auto* body=node->AddComponent<IRigidbodyComponent>();
+    auto* shape=node->AddComponent<ICapsuleColliderComponent>();
+    auto* camera=node->AddComponent<ICameraComponent>();
+    std::string error;
+    auto* script=runtime.AddScriptComponent(node,"Observer",{Guid,1},0,error);
+    Check(body&&shape&&camera&&script,"Cannot create non-drawing components: "+error);
+    unchanged();
+    Check(body->SetGravityFactor(0),"Cannot change gravity");unchanged();
+    auto capsule=shape->GetShape();capsule.Height+=1;
+    Check(shape->SetShape(capsule),"Cannot change shape");unchanged();
+    auto cameraView=view;
+    node->GetTransform()->SetLocalPosition(view.Camera.Position-WorldPoint{});
+    Check(camera->LookAt({0,0,0})&&camera->GetPresentationViewMatrix(cameraView.Camera.View),
+          "Cannot aim component camera");
+    auto projection=view.Camera.Projection;projection.FarPlane=2;
+    Check(camera->SetSettings(projection),"Cannot clip the source with component camera");
+    cameraView.Camera.Projection=camera->GetSettings();
+    const auto clipped=Render(viewport,cameraView);
+    rebuilds+=clipped.SceneSnapshotRebuilds;
+    Check(!clipped.DrawCalls&&!Pixel(viewport)[0],"Camera far plane retained the source draw");
+    Check(camera->SetSettings(view.Camera.Projection),"Cannot restore camera settings");
+    cameraView.Camera.Projection=camera->GetSettings();
+    const auto restored=Render(viewport,cameraView);
+    rebuilds+=restored.SceneSnapshotRebuilds;
+    Check(restored.DrawCalls==1&&Pixel(viewport)==reference,"Restored camera left stale projection");
+    projection.CullingMask=0;
+    projection.FarPlane=view.Camera.Projection.FarPlane;
+    Check(camera->SetSettings(projection),"Cannot set camera layer mask");
+    cameraView.Camera.Projection=camera->GetSettings();
+    Rebuilt(Render(viewport,cameraView),"Component camera mask");
+    Check(!Pixel(viewport)[0],"Excluded layer still visible");
+    Rebuilt(Render(viewport,view),"Restored camera mask");
+    script->SetEnabled(false);unchanged();
+    node->SetActive(false);unchanged();
+    Check(runtime.RemoveScriptComponent(node,script->GetScriptInstanceID(),error)&&
+          node->RemoveComponent<ICameraComponent>()&&node->RemoveComponent<ICapsuleColliderComponent>()&&
+          node->RemoveComponent<IRigidbodyComponent>(),"Cannot remove non-drawing components");
+    unchanged();
+    Check(scene->DestroyGameObject(node),"Cannot retire logic node");unchanged();
+    Check(!rebuilds,"Non-drawing edits rebuilt the object snapshot "+std::to_string(rebuilds)+" times");
+}
+
+void CheckMeshMembership(IRuntimeViewport& viewport,const RenderView& view,IGameObject& mesh) {
+    const auto reference=Pixel(viewport);
+    auto* camera=mesh.AddComponent<ICameraComponent>();
+    Check(camera,"Cannot add a camera to a mesh");
+    mesh.SetActive(false);
+    Rebuilt(Render(viewport,view),"Inactive mixed mesh");
+    Check(!Pixel(viewport)[0],"Inactive mixed mesh is visible");
+    Check(mesh.RemoveComponent<ICameraComponent>(),"Cannot restore dormant mesh eligibility");
+    Rebuilt(Render(viewport,view),"Restore dormant slot");
+    mesh.SetActive(true);
+    Check(!Render(viewport,view).SceneSnapshotRebuilds&&Pixel(viewport)==reference,
+          "Removing the camera from a dormant mesh lost its slot");
+}
+
+void CheckLayerChanges(IGRuntime& runtime,IRuntimeViewport& all,IRuntimeViewport& subset) {
+    auto* scene=runtime.CreateScene("Layers");
+    auto* mesh=Object(*scene);
+    auto view=View(scene),filtered=view;
+    filtered.Camera.Projection.CullingMask=1;
+    Render(all,view);Render(subset,filtered);
+    const auto reference=Pixel(all);
+    Check(reference[0]>100&&Pixel(subset)==reference,"Missing layer baseline");
+    Check(mesh->SetLayer(31),"Cannot change layer");
+    Rebuilt(Render(subset,filtered),"Leaving layer mask");
+    Check(!Pixel(subset)[0],"Filtered view retained an excluded mesh");
+    Check(!Render(all,view).SceneSnapshotRebuilds&&Pixel(all)==reference,"Layer change rebuilt unfiltered view");
+    Check(mesh->SetLayer(1),"Cannot move between excluded layers");
+    Check(!Render(subset,filtered).SceneSnapshotRebuilds&&!Pixel(subset)[0],"Excluded mesh affected filtered view");
+    mesh->SetActive(false);
+    Check(mesh->SetLayer(0),"Cannot change hidden layer");
+    Check(!Render(all,view).SceneSnapshotRebuilds&&!Pixel(all)[0],"Hidden mesh became visible");
+    Rebuilt(Render(subset,filtered),"Re-entering mask while dormant");
+    mesh->SetActive(true);
+    Check(!Render(subset,filtered).SceneSnapshotRebuilds&&Pixel(subset)==reference&&
+          !Render(all,view).SceneSnapshotRebuilds&&Pixel(all)==reference,"Dormant layer re-entry lost its draw");
+    // A slow reader can miss either the transform log alone or both logs.
+    Check(mesh->SetLayer(2),"Cannot change layer before animation burst");
+    auto* other=scene->CreateGameObject("Other");
+    for(unsigned i=0;i<2100;++i) {
+        mesh->GetTransform()->SetLocalPosition({0,0,double(i&1)});
+        other->GetTransform()->SetLocalPosition({0,0,double(i&1)});
+    }
+    mesh->GetTransform()->SetLocalPosition({});
+    Check(!Render(all,view).SceneSnapshotRebuilds&&Pixel(all)==reference,"Lost layer edit after transform overflow");
+    Check(!Render(subset,filtered).DrawCalls&&!Pixel(subset)[0],"Transform overflow lost mask exclusion");
+    Check(mesh->SetLayer(0),"Cannot change layer before binding burst");
+    auto* renderer=mesh->GetComponent<IMeshRendererComponent>();
+    for(unsigned i=0;i<2100;++i) {
+        mesh->SetActive(false);
+        Check(renderer->SetMaterial(0,{Guid,12}),"Cannot change dormant material");
+        mesh->SetActive(true);
+        Check(renderer->SetMaterial(0,{Guid,11}),"Cannot restore material");
+        mesh->GetComponent<IMeshComponent>()->SetMesh({Guid,2});
+        mesh->GetComponent<IMeshComponent>()->SetMesh({Guid,1});
+    }
+    Check(Render(subset,filtered).DrawCalls==1&&Pixel(subset)==reference,"Lost layer re-entry after binding overflow");
+    Check(Render(all,view).DrawCalls==1&&Pixel(all)==reference,"Slow reader lost the last layer or binding");
+}
+
+void MeasureSnapshotEdits(IGRuntime& runtime,IRuntimeViewport& viewport,bool layers) {
+    auto* scene=runtime.CreateScene("Branch refresh");
+    constexpr unsigned meshes=4096,visible=32,frames=48;
+    IGameObject* target=nullptr;
+    for(unsigned i=0;i<meshes;++i) {
+        auto* mesh=Object(*scene);
+        if(!i)target=mesh;
+        if(i>=visible)mesh->GetTransform()->SetLocalPosition({4,0,0});
+    }
+    auto* body=scene->CreateGameObject("Body")->AddComponent<IRigidbodyComponent>();
+    Check(body&&body->SetGravityFactor(0),"Cannot prepare benchmark body");
+    const auto view=View(scene);
+    Render(viewport,view);
+    Render(viewport,view);
+    const auto reference=Pixel(viewport);
+    Check(reference[0]>100,"Benchmark failed to draw source pixels");
+    unsigned rebuilds=0;
+    std::uint64_t bytes=0;
+    const auto start=std::chrono::steady_clock::now();
+    for(unsigned i=0;i<frames;++i) {
+        if(layers)Check(target->SetLayer(i%2?0:1),"Cannot update benchmark layer");
+        else Check(body->SetGravityFactor(i%2?0.f:1.f),"Cannot update benchmark body");
+        const auto stats=Render(viewport,view);
+        // A mesh on a distinct layer must leave the instance batch and
+        // submit a separate draw, then rejoin on the next frame.
+        const unsigned single=layers&&!(i%2)?1:0;
+        Check(stats.VisibleObjects==visible&&stats.InstancedInstances==visible-single&&stats.DrawCalls==1+single,
+              "Unexpected layer grouping or visible instance count");
+        rebuilds+=stats.SceneSnapshotRebuilds;
+        bytes+=stats.InstanceTransformUploadBytes;
+    }
+    const auto elapsed=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+    Check(Pixel(viewport)==reference,"Benchmark changed output pixels");
+    std::cout<<"edit="<<(layers?"layer":"body")<<" meshes="<<meshes<<" visible="<<visible<<" frames="<<frames<<" rebuilds="<<rebuilds
+             <<" transform_bytes="<<bytes<<" submit_ms_per_frame="<<elapsed/frames<<'\n';
 }
 
 void CheckMeshInsertion(IGRuntime& runtime,IRuntimeViewport& viewport,IRuntimeViewport& second) {
@@ -259,9 +410,14 @@ int main(int argc,char** argv){
     IGRuntime* runtime=nullptr;IRuntimeViewport* viewport=nullptr;IRuntimeViewport* second=nullptr;
     Provider provider;std::string error;
     try {
-        Check(argc==2,"Pass Runtime binary directory");runtime=Export(argv[1]);Check(runtime,"Cannot load Runtime");
+        Check(argc>=2,"Pass Runtime binary directory");runtime=Export(argv[1]);Check(runtime,"Cannot load Runtime");
         viewport=runtime->CreateOffscreenRenderer(128,128,&provider,error);
         if(!viewport){delete runtime;std::cout<<"SKIP GPU unavailable: "<<error<<'\n';return 77;}
+        if(argc>=3&&(std::string_view(argv[2])=="--benchmark"||std::string_view(argv[2])=="--benchmark-layer")) {
+            MeasureSnapshotEdits(*runtime,*viewport,std::string_view(argv[2])=="--benchmark-layer");
+            delete viewport;delete runtime;
+            return 0;
+        }
         auto* scene=runtime->CreateScene("Render snapshots");auto* parent=scene->CreateGameObject("Parent");
         auto* object=Object(*scene,parent);auto view=View(scene);
         auto stats=Render(*viewport,view);
@@ -272,6 +428,8 @@ int main(int argc,char** argv){
         Check(!stats.SceneSnapshotRebuilds&&!stats.LightSnapshotRebuilds&&provider.MeshLoads==meshLoads&&provider.MaterialLoads==materialLoads,
             "Idle rendering rebuilt source snapshots or reloaded shared resources");
         Check(stats.VisibleObjects==1&&stats.DrawCalls==1&&Pixel(*viewport)[0]>100,"Reusing prepared draws lost statistics or source pixels");
+        CheckNonDrawingComponents(*runtime,*viewport,view);
+        CheckMeshMembership(*viewport,view,*object);
         object->SetName("Renamed triangle");
         stats=Render(*viewport,view);
         Check(!stats.SceneSnapshotRebuilds&&!stats.LightSnapshotRebuilds&&Pixel(*viewport)[0]>100,
@@ -447,6 +605,7 @@ int main(int argc,char** argv){
         parent->GetTransform()->SetLocalPosition({0,0,0});
         CheckMeshPreviews(*viewport,*second,*object,view);
         CheckMeshInsertion(*runtime,*viewport,*second);
+        CheckLayerChanges(*runtime,*viewport,*second);
         Render(*viewport,view);
         delete second;second=nullptr;
 

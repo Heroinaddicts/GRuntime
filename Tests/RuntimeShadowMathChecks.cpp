@@ -50,6 +50,8 @@ bool CheckReceiverFootprints(const FrameCamera& camera,float aspect,const Runtim
         for(unsigned row=0;row<2;++row)
             clipsUnusedTexels|=footprint.Maximum[row]-footprint.Minimum[row]<1.9;
         const bool radial=camera.Projection.Projection==CameraProjection::Perspective&&cascades.Count>1;
+        Mat4d fromLight;
+        Check(RuntimeMath::TryInverseAffine(Mat4d(cascade.ViewProjection),fromLight),"Invalid light matrix");
         // Pixels in the preceding shell's transition band also read this map.
         float first=cascade.NearDepth;
         if(radial&&index)first-=.1f*(first-cascades.Entries[index-1].NearDepth);
@@ -58,6 +60,24 @@ bool CheckReceiverFootprints(const FrameCamera& camera,float aspect,const Runtim
             const float x=u*.25f,y=v*.25f;
             const auto point=ReceiverPoint(camera,aspect,inverse,x,y,distance,radial);
             if(-(camera.View*point).Z<camera.Projection.NearPlane-1e-5f)continue;
+            if(radial) {
+                // Construct possible shadow taps first, then move their casters
+                // towards the light. Include the most distant corner of the
+                // high quality filter and the preceding cascade's blend band.
+                const double tap=2*(pcfRadius+.5)/tile;
+                for(float sign:{-1.f,1.f}) {
+                    const auto query=cascade.ViewProjection*(point+Vector4{sign*bias[index].Y,0,0,0});
+                    if(query.Z<0||query.Z>1)continue;
+                    for(double depth:{0.,.5*query.Z,double(query.Z)}) {
+                        const auto coordinate=[&](unsigned row) {
+                            return float(fromLight(row,0)*(query.X+sign*tap)+fromLight(row,1)*(query.Y-sign*tap)+
+                                fromLight(row,2)*depth+fromLight(row,3));
+                        };
+                        const Bounds caster{{coordinate(0)+.2f,coordinate(1),coordinate(2)},{.2f,0,0}};
+                        Check(footprint.Rays.MayReach(caster),"Rejected an occluder at a possible receiver tap");
+                    }
+                }
+            }
             for(unsigned row=0;row<2;++row){
                 const auto& matrix=cascade.ViewProjection;
                 Vector3 axis{matrix(row,0),matrix(row,1),matrix(row,2)};
@@ -92,6 +112,15 @@ void CheckRadialReceiverBounds(){
     // At the right edge, x = a * (-z). The outer sphere is reached at y = 0.
     // A frustum truncated at z = -R would include receivers beyond this shell.
     const auto& far=cascades.Entries[3];
+    const auto& rays=footprints[3].Rays;
+    Check(!rays.MayReach({{0,0,-4},{1,1,1}}),"A near caster cannot reach the outer shell");
+    Check(!rays.MayReach({{0,-60,-60},{1,1,1}}),"Kept a caster downstream of the receivers");
+    Check(rays.MayReach({{0,60,-60},{1,1,1}}),"Lost a shadow entering from above the view");
+    Check(rays.MayReach({{0,0,-4},{1,1,70}}),"Tested the centre without the full caster extent");
+    Check(rays.MayReach({{0,0,-4},{1,-1,1}})&&
+          rays.MayReach({{0,std::numeric_limits<float>::quiet_NaN(),-4},{1,1,1}})&&
+          RuntimeShadowMath::ReceiverFootprint{}.Rays.MayReach({{0,0,-4},{1,1,1}}),
+          "An invalid bound or unprepared receiver volume rejected a caster");
     const double a=aspect*std::tan(double(camera.Projection.VerticalFovRadians)*.5);
     const double halfWidth=far.FarDepth*a/std::hypot(1.,a)*std::abs(far.ViewProjection(0,0));
     const double padding=2*(2.5+.5)/1024;

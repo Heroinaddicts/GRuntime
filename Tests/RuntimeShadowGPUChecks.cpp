@@ -1155,6 +1155,56 @@ void CheckRadialShadowPixels(ILightComponent& sun,IRuntimeViewport& viewport,Ren
     Check(viewport.Resize(256,256,error),error);
 }
 
+void CheckReceiverRayCulling(IGRuntime& runtime,IRuntimeViewport& viewport,bool skinned) {
+    auto* scene=runtime.CreateScene("Directional receiver rays");
+    Check(scene,"Cannot create receiver ray fixture");
+    auto* receiver=MeshObject(*scene,"Tilted receiver",1);
+    auto* caster=MeshObject(*scene,"Off-camera cube",skinned?4:2);
+    if(skinned)SkinShadowObject(*scene,*caster);
+    const auto pitch=[](float degrees) {
+        const float half=DegreesToRadians(degrees)*.5f;
+        return Quaternion{std::sin(half),0,0,std::cos(half)};
+    };
+    Check(receiver->GetComponent<IMeshRendererComponent>()->SetShadowCastingMode(ShadowCastingMode::Off)&&
+        receiver->GetTransform()->SetLocalRotation(pitch(-45)),"Cannot configure tilted receiver");
+    receiver->GetTransform()->SetLocalPosition({0,0,-37.5});
+    caster->GetTransform()->SetLocalPosition({0,30,-37.5});
+    caster->GetTransform()->SetLocalScale({2,2,2});
+    auto* node=scene->CreateGameObject("Vertical light");
+    auto* light=node->AddComponent<ILightComponent>();
+    Check(light&&node->GetTransform()->SetLocalRotation(pitch(90)),"Cannot aim vertical light");
+    auto shadows=light->GetShadows();
+    shadows.Enabled=true;shadows.CascadeCount=4;shadows.Resolution=1024;
+    shadows.Distance=100;shadows.CascadeSplits={.1f,.25f,.5f};
+    shadows.CacheStaticCasters=skinned;shadows.Soft=false;shadows.NormalBias=0;
+    Check(light->SetShadows(shadows),"Cannot set radial receiver test splits");
+    RenderView view;view.Scene=scene;view.DrawGrid=false;
+    view.Camera.Projection.Projection=CameraProjection::Perspective;
+    view.Camera.Projection.VerticalFovRadians=Pi/3;
+    view.Camera.Projection.NearPlane=.1f;view.Camera.Projection.FarPlane=100;
+    Check(TryMakeLookAt(view.Camera.Position,{0,0,-37.5},{0,1,0},view.Camera.View),"Cannot aim receiver test camera");
+    EnvironmentLightingSettings environment;
+    environment.Mode=AmbientLightMode::Color;environment.AmbientColor={.04f,.04f,.04f,1};
+    Check(scene->SetEnvironmentLighting(environment),"Cannot set receiver test ambient");
+    // The vertical ray crosses the camera cone at depth 37.5. Its light-space
+    // XY lies in both outer footprints, but at this X it leaves the bottom
+    // of the view before reaching the last shell's 47.55 m blend start.
+    view.ReuseShadowsWhileNavigating=true;
+    const auto full=Render(viewport,view);
+    view.ReuseShadowsWhileNavigating=false;
+    light->RequestShadowRefresh();
+    const auto clipped=Render(viewport,view);
+    Check(full.Statistics.ShadowDrawCalls>=2&&clipped.Statistics.ShadowDrawCalls==1&&
+        clipped.Statistics.VisibleObjects==1&&clipped.Pixels==full.Pixels,
+        "An unreachable cascade was submitted or the off-camera shadow changed");
+    const auto cached=Render(viewport,view);
+    Check(!cached.Statistics.ShadowMapUpdates&&cached.Pixels==full.Pixels,"Shadow reuse changed the receiver");
+    shadows.Enabled=false;
+    Check(light->SetShadows(shadows),"Cannot disable test shadows");
+    Check(Darkened(Render(viewport,view),full).Count>8,"Missing off-camera shadow on the tilted receiver");
+    Check(runtime.DestroyScene(scene),"Cannot release ray fixture");
+}
+
 void CheckPrimaryShadowFootprint(ILightComponent& sun,IRuntimeViewport& viewport,RenderView view) {
     // Both cubes lie outside the camera to the right. Only the first casts
     // onto the current view. The second is still inside the radial atlas.
@@ -1371,6 +1421,8 @@ int main(int argc,char** argv){
             CheckSubtexelFilter(*runtime,*viewport);
             delete viewport;delete runtime;return 0;
         }
+        CheckReceiverRayCulling(*runtime,*viewport,false);
+        CheckReceiverRayCulling(*runtime,*viewport,true);
         auto* scene=runtime->CreateScene("Directional shadow GPU checks");
         auto* receiver=MeshObject(*scene,"Receiving plane",1);
         auto* caster=MeshObject(*scene,"Off-camera casting cube",2);
@@ -1399,6 +1451,14 @@ int main(int argc,char** argv){
             settings.Shadows.Enabled=true;settings.Shadows.CascadeCount=count;settings.Shadows.Soft=false;
             Check(sun->SetSettings(settings),"Cannot enable cascade configuration");
             hard=Render(*viewport,view);EffectiveShadow(baseline,hard,"Hard cascades");
+            Check(caster->SetLayer(2),"Cannot leave the light mask");
+            const auto layerExcluded=Render(*viewport,view);
+            Check(!layerExcluded.Statistics.SceneSnapshotRebuilds&&Difference(layerExcluded,baseline)==0,
+                  "Layer-only change rebuilt the scene or left a stale shadow");
+            Check(caster->SetLayer(1),"Cannot return to the light mask");
+            const auto layerRestored=Render(*viewport,view);
+            Check(!layerRestored.Statistics.SceneSnapshotRebuilds&&Difference(layerRestored,hard)==0,
+                  "Returning to the light mask did not restore the original shadow");
             // The cube is outside the color frustum. Its shadow must still
             // disappear and return on leaf activation, including after a move.
             const auto originalPosition=caster->GetTransform()->GetLocalPosition();
@@ -1527,6 +1587,24 @@ int main(int argc,char** argv){
         const auto cachedShifted=Render(*viewport,view);
         Check(cachedShifted.Statistics.StaticShadowCascadesUpdated==0&&Difference(shiftedCascades,cachedShifted)==0,
             "Partial update was not retained in the next unchanged frame");
+        Check(caster->SetLayer(2),"Cannot exclude the cached static caster");
+        const auto noStatic=Render(*viewport,view);
+        // This shifted camera also sees the cube itself. Its own lighting
+        // changes with the layer, so compare against cold extraction with
+        // the same excluded cube and all fixture layers still in view.
+        auto coldView=view;
+        coldView.Camera.Projection.CullingMask=7;
+        const auto coldExcluded=Render(*viewport,coldView);
+        Check(!noStatic.Statistics.SceneSnapshotRebuilds&&coldExcluded.Statistics.SceneSnapshotRebuilds==1&&
+              Difference(noStatic,coldExcluded)<16&&Difference(noStatic,shiftedCascades)>30,
+              "Static light mask exit did not match cold extraction");
+        Render(*viewport,view);
+        Check(caster->SetLayer(1),"Cannot restore the cached static caster");
+        const auto restoredStatic=Render(*viewport,view);
+        Check(!restoredStatic.Statistics.SceneSnapshotRebuilds&&Darkened(unshadowedShifted,restoredStatic).Count>30,
+            "Static caster did not return to the light mask");
+        Check(Render(*viewport,view).Statistics.StaticShadowCascadesUpdated==0,
+            "Restored static caster did not return to ordinary caching");
         sun->RequestShadowRefresh();
         const auto refreshedCascades=Render(*viewport,view);
         Check(refreshedCascades.Statistics.StaticShadowCascadesUpdated==4,

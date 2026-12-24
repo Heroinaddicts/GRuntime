@@ -148,6 +148,7 @@ void Scene::InvalidateRenderSnapshot(std::uint64_t objectID,RenderObjectChangeKi
     }
     if(kind==RenderObjectChangeKind::Mesh)_RenderMeshRevision=_RenderRevision;
     if(kind==RenderObjectChangeKind::Renderer)_RendererRevision=_RenderRevision;
+    if(kind==RenderObjectChangeKind::Layer)_RenderLayerRevision=_RenderRevision;
     // Position and rotation setters often touch the same object consecutively.
     // Readers see the final values and can catch up from any earlier revision.
     if(!_RenderObjectChanges.empty()&&_RenderObjectChanges.back().ObjectID==objectID&&

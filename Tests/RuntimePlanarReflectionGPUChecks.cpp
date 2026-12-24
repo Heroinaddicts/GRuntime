@@ -147,6 +147,13 @@ int main(int argc,char** argv) {
         Check(ProjectPixel(masked,camera,{-1,-1,0})[0]<8&&ProjectPixel(masked,camera,{1,-1,0})[1]>85,
             "Reflected layer filter was ignored or modified the main camera mask");
         Check(ProjectPixel(masked,camera,{-1,1,0})[0]>85,"Layer filter hid geometry in the main view");
+        Check(red->SetLayer(3),"Cannot move into reflected layer");
+        const auto included=render();
+        Check(ProjectPixel(included,camera,{-1,-1,0})[0]>85,"Reflected camera missed layer re-entry");
+        Check(red->SetLayer(2),"Cannot leave reflected layer");
+        const auto excluded=render();
+        Check(ProjectPixel(excluded,camera,{-1,-1,0})[0]<8&&ProjectPixel(excluded,camera,{-1,1,0})[0]>85,
+              "Reflected layer exit altered the wrong camera");
 
         greenParent->GetTransform()->SetLocalPosition({.85f,0,0});
         const auto moved=render();
