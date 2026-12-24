@@ -6,6 +6,7 @@
 #include "Api/RuntimeEnvironmentApi.h"
 #include "Animation/AnimationResources.h"
 #include "Renderer/RuntimeRenderWorkers.h"
+#include "RuntimeNodeIndex.h"
 #include "GRHIApi.h"
 #include <deque>
 #include <chrono>
@@ -15,6 +16,7 @@
 #include <thread>
 #include <typeindex>
 #include <type_traits>
+#include <unordered_map>
 #include <vector>
 
 namespace GRuntime {
@@ -183,6 +185,8 @@ public:
     bool GetSceneComponentFileID(const IComponent*,std::uint64_t&) const override;
     bool IsComponentType(const IComponent*,const std::string&) const override;
     IComponent* NormalizeComponent(const IComponent*) const;
+    void TrackComponentAddress(const IComponent* component,std::uint64_t objectID) noexcept;
+    void ForgetComponentAddress(const IComponent* component) noexcept;
     void InvalidateScriptComponentReferences(IComponent*);
     void InvalidateNativeScriptReferences(ScriptComponent*);
     void ForgetSceneComponentIdentity(const IComponent*);
@@ -443,7 +447,11 @@ private:
     std::map<std::uint64_t,EnvironmentListener> _EnvironmentListeners;
     std::deque<EnvironmentRecord> _EnvironmentEvents;
     std::uint64_t _NextEnvironmentListener=0,_EnvironmentEventSequence=0;
-    std::map<std::uint64_t,GameObjectState*> _Nodes;
+    RuntimeNodeIndex _Nodes;
+    // Materialized only on the first address lookup. IDs are hints, never
+    // permission to dereference a pointer supplied by a script.
+    using ComponentOwners=std::unordered_map<const IComponent*,std::uint64_t>;
+    mutable std::unique_ptr<ComponentOwners> _ComponentOwners;
     struct TickCounts {std::size_t Variable=0,Fixed=0,Early=0,Late=0;};
     std::map<std::uint64_t,TickCounts> _TickObjects;
     std::map<std::uint64_t,std::size_t> _AnimationObjects;

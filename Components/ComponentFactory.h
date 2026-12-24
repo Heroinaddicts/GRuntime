@@ -10,5 +10,6 @@ bool SetLocalTransform(ITransformComponent* transform, const Mat4d& matrix);
 // 由 Runtime 对象管理器实现，排队通知编辑器；组件不依赖 Editor。
 void NotifyComponentChanged(IGameObject* owner,IComponent* component,bool rendererMaterialsOnly=false);
 // Live pose notifications are separate from authored scene mutations.
-void NotifyRuntimePropertiesChanged(IGameObject* owner,bool notifyObservers=true);
+class GameObjectState;
+void NotifyRuntimePropertiesChanged(GameObjectState* state,bool notifyObservers=true);
 }

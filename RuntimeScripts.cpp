@@ -209,6 +209,7 @@ IScriptComponent* Runtime::AddScriptComponent(IGameObject* object,const std::str
         node->Components.push_back({script,++node->NextComponentSerial,false});
         RegisterComponentTick(node->ID,AllTicks);tickRegistered=true;
         RegisterScriptIdentity(node->ID,id);
+        TrackComponentAddress(script,node->ID);
     }catch(...) {
         if(tickRegistered)UnregisterComponentTick(node->ID,AllTicks);
         UnregisterScriptIdentity(node->ID,id);

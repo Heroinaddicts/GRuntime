@@ -1,4 +1,5 @@
 #include "GRuntime.h"
+#include "../Tools/FrameTiming.h"
 #include "GameObject.h"
 #include "Scene.h"
 #include "RuntimeMath.h"
@@ -120,6 +121,7 @@ bool Runtime::RequestRemoveComponent(GameObjectState* object,IComponent* compone
     return true;
 }
 void Runtime::DestroyNow(GameObjectState& state) {
+    GAMESPROUT_FRAME_SCOPE(Runtime,"lifecycle/destroy_subtree");
     // 关闭场景时先释放直属子树，再回收尚未挂载的同场景对象。
     if(state.IsSceneRoot()) {
         while(!state.Children.empty())DestroyNow(*state.Children.back());
@@ -139,11 +141,18 @@ void Runtime::DestroyNow(GameObjectState& state) {
         if(current->SceneOwner) current->SceneOwner->ClearMainCameraForNode(current->ID);
         Notify(*current,SceneNodeEventType::Destroy);
         current->Destroying=true;
-        InvalidateScriptObjectReferences(object);
+        {
+            GAMESPROUT_FRAME_SCOPE(Runtime,"lifecycle/invalidate_object");
+            InvalidateScriptObjectReferences(object);
+        }
         ForgetSceneObjectIdentity(current->ID);
         ForgetObjectAnimationBindings(current->ID);
         _PropertyObservations.erase(current->ID);
-        current->ReleaseComponents();
+        {
+            GAMESPROUT_FRAME_SCOPE(Runtime,"lifecycle/release_components");
+            GAMESPROUT_FRAME_COUNT(Runtime,"lifecycle/released_components",current->Components.size());
+            current->ReleaseComponents();
+        }
         if(parent) {
             if(!parent->Children.empty()&&parent->Children.back()==current)parent->Children.pop_back();
             else std::erase(parent->Children,current);

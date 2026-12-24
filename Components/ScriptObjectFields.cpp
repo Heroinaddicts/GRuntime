@@ -1,11 +1,29 @@
 #include "ScriptComponent.h"
 #include "../GameObject.h"
 #include "../Scene.h"
+#include <algorithm>
 #include <exception>
 #include <cstring>
 
 namespace GRuntime {
 namespace {
+// Native fields may have been assigned directly since the last callback.
+// Only the declared shape is stable, never a cached set of reference values.
+bool CanReference(const ScriptFieldInfo& schema,bool objects,bool components) {
+    if(schema.Default.Kind==ScriptValueKind::SceneObject)return objects;
+    if(schema.Default.Kind==ScriptValueKind::Component)return components;
+    for(const auto& child:schema.Children)if(CanReference(child,objects,components))return true;
+    return false;
+}
+// Missing script types can retain authored values without a registered schema.
+// Skip path formatting and deep copies until a live leaf actually matches.
+template<class Predicate> bool AnyReference(const ScriptValue& value,const Predicate& predicate) {
+    if(value.Kind==ScriptValueKind::SceneObject||value.Kind==ScriptValueKind::Component)return predicate(value);
+    for(const auto& [id,child]:value.Fields)if(AnyReference(child,predicate))return true;
+    for(const auto& child:value.Elements)if(AnyReference(child,predicate))return true;
+    for(const auto& [key,child]:value.Entries)if(AnyReference(key,predicate)||AnyReference(child,predicate))return true;
+    return false;
+}
 std::string ReferenceKey(const ScriptValue& key) {
     switch(key.Kind){
     case ScriptValueKind::Boolean:return key.Boolean?"b1":"b0";
@@ -102,6 +120,16 @@ bool ScriptComponent::InvalidateDetachedReferences(const std::set<std::uint64_t>
 }
 bool ScriptComponent::InvalidateReferences(IGameObject* object,IComponent* component,bool nativeOnly,
     const std::set<std::uint64_t>* detached) {
+    const bool objects=object||detached,components=component||detached;
+    const auto* type=_Instance?_Runtime.FindScriptType(_TypeID):nullptr;
+    const auto relevant=[&](const ScriptValue& child) {
+        return (objects&&child.Kind==ScriptValueKind::SceneObject&&child.SceneObject.Assigned)||
+               (components&&child.Kind==ScriptValueKind::Component&&child.Component.Assigned);
+    };
+    const bool authored=!nativeOnly&&std::any_of(_Fields.begin(),_Fields.end(),
+        [&](const auto& field){return AnyReference(field.second,relevant);});
+    if(!authored&&(!type||std::none_of(type->Fields.begin(),type->Fields.end(),
+        [&](const auto& field){return CanReference(field.Info,objects,components);})))return false;
     const auto context=ReferenceContext();ScriptObjectReference objectReference;ScriptComponentReference componentReference;std::string error;
     if(object&&!context.EncodeObject(object,objectReference,error))return false;
     if(component&&!context.EncodeComponent(component,componentReference,error))return false;
@@ -126,11 +154,20 @@ bool ScriptComponent::InvalidateReferences(IGameObject* object,IComponent* compo
         return false;
     };
     bool changed=false;
-    if(!nativeOnly)for(auto& [id,value]:_Fields)VisitReferences(value,[&](const std::string&,ScriptValue& child){if(matches(child)){if((child.Kind==ScriptValueKind::SceneObject&&child.SceneObject.RuntimeObjectID)||(child.Kind==ScriptValueKind::Component&&child.Component.RuntimeComponentID)){child.SceneObject={};child.Component={};}changed=true;}});
-    if(!_Instance)return changed;
-    const auto* type=_Runtime.FindScriptType(_TypeID);if(!type)return changed;
+    if(authored)for(auto& [id,value]:_Fields)if(AnyReference(value,matches))
+        VisitReferences(value,[&](const std::string&,ScriptValue& child) {
+            if(!matches(child))return;
+            if((child.Kind==ScriptValueKind::SceneObject&&child.SceneObject.RuntimeObjectID)||
+               (child.Kind==ScriptValueKind::Component&&child.Component.RuntimeComponentID)) {
+                child.SceneObject={};child.Component={};
+            }
+            changed=true;
+        });
+    if(!type)return changed;
     try {for(const auto& field:type->Fields){
+        if(!CanReference(field.Info,objects,components))continue;
         ScriptValue live;if(!field.Read(*_Instance,live,context,error)){Fail("Cannot inspect references: "+error);return true;}
+        if(!AnyReference(live,matches))continue;
         std::set<std::string> nativePaths;
         if(nativeOnly)VisitTypedReferences(live,field.Info,[&](const std::string& path,const ScriptFieldInfo& schema){
             if(schema.ComponentType=="GRuntime.Script"||_Runtime.FindScriptType(schema.ComponentType)!=nullptr)nativePaths.insert(path);

@@ -26,6 +26,7 @@ void GameObjectState::ReleaseComponents() noexcept {
         Owner.UnregisterAnimationComponent(ID,component);
         if(auto* script=dynamic_cast<IScriptComponent*>(component))Owner.UnregisterScriptIdentity(ID,script->GetScriptInstanceID());
         try {Owner.InvalidateScriptComponentReferences(component);}catch(...) {}
+        Owner.ForgetComponentAddress(component);
         Components.pop_back();
         if(Components.empty())BuiltinTransform=nullptr;
         try { component->OnRelease(&Owner); } catch (...) {}
@@ -182,6 +183,7 @@ IComponent* GameObjectState::AddComponent(const std::type_info& type) {
         registered=true;
         Components.back().TickMask=tickMask;
         Components.back().BuiltinType=&component->GetComponentType();
+        Owner.TrackComponentAddress(component,ID);
         Owner.RegisterComponentTick(ID,tickMask);
         Owner.RegisterAnimationComponent(ID,component);
         const auto serial=NextComponentSerial;
@@ -197,6 +199,7 @@ IComponent* GameObjectState::AddComponent(const std::type_info& type) {
             const auto found=std::find_if(Components.begin(),Components.end(),[&](const ComponentEntry& entry){return entry.Pointer==component;});
             if(found!=Components.end()) {
                 Owner.UnregisterComponentTick(ID,found->TickMask);
+                Owner.ForgetComponentAddress(component);
                 Owner.UnregisterAnimationComponent(ID,component);Components.erase(found);
             }
             try { component->OnRelease(&Owner); } catch (...) {}
@@ -244,6 +247,10 @@ bool GameObjectState::RemoveComponentNow(IComponent* component,std::uint64_t ser
     Owner.Notify(*this,SceneNodeEventType::ComponentRemoved,component->GetTypeName());
     Owner.InvalidateScriptComponentReferences(component);
     // 从查询中移除后再执行释放回调，避免释放阶段再次取到正在销毁的组件。
+    // A field callback can append a component and reallocate the entry array.
+    found=std::find_if(Components.begin(),Components.end(),[&](const ComponentEntry& entry){return entry.Pointer==component && entry.Serial==serial;});
+    if(found==Components.end())return false;
+    Owner.ForgetComponentAddress(component);
     Owner.UnregisterComponentTick(ID,found->TickMask);
     Owner.UnregisterAnimationComponent(ID,component);
     if(auto* script=dynamic_cast<IScriptComponent*>(component))Owner.UnregisterScriptIdentity(ID,script->GetScriptInstanceID());
@@ -259,18 +266,14 @@ void NotifyComponentChanged(IGameObject* owner,IComponent* component,bool render
             state.Owner.Notify(state,SceneNodeEventType::ComponentChanged,component->GetTypeName(),0,rendererMaterialsOnly);
     }
 }
-void NotifyRuntimePropertiesChanged(IGameObject* owner,bool notifyObservers) {
-    if(auto* access=dynamic_cast<ObjectAccess*>(owner)) {
-        auto& state=access->State();
-        if(state.Owner.IsInScene(&state)) {
-            // Evaluated animation and physics poses change transforms only.
-            // Let each viewport refresh only the affected scene data.
-            state.SceneOwner->InvalidateRenderSnapshot(state.ID);
-            if (!state.Owner.UICanvasObjects().empty() && FindUIScreenCanvasRoot(*owner))
-                state.SceneOwner->InvalidateUI();
-            if(notifyObservers&&state.HasPropertyObservers)
-                state.Owner.MarkObjectPropertiesChanged(state.ID,RuntimePropertyChange::TransformPose);
-        }
-    }
+void NotifyRuntimePropertiesChanged(GameObjectState* state,bool notifyObservers) {
+    // The intrinsic Transform already holds its stable owner. Revalidate scene
+    // membership on every write because the owner may be detached or retiring.
+    if(!state||!state->Owner.IsInScene(state))return;
+    state->SceneOwner->InvalidateRenderSnapshot(state->ID);
+    if (!state->Owner.UICanvasObjects().empty() && FindUIScreenCanvasRoot(*state->Object))
+        state->SceneOwner->InvalidateUI();
+    if(notifyObservers&&state->HasPropertyObservers)
+        state->Owner.MarkObjectPropertiesChanged(state->ID,RuntimePropertyChange::TransformPose);
 }
 }

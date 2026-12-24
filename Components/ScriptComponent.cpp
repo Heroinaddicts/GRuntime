@@ -119,6 +119,7 @@ void ScriptComponent::Stop() noexcept {
     _MissingReferences.clear();
     IScript* instance=_Instance;
     auto destroy=_Destroy;
+    if(instance)_Runtime.ForgetComponentAddress(instance);
     _Instance=nullptr;_Destroy=nullptr;
     if(!instance) {
         _Runtime.DropPhysicsSubscriptions(_GameObject->GetInstanceID(),GetComponentInstanceID());
@@ -237,6 +238,7 @@ IScript* ScriptComponent::PrepareInstance() {
         if(_Instance->GetGameObject()!=_GameObject) {Fail("Native script factory returned an instance for another object");return nullptr;}
         if(!type->CppType||typeid(*_Instance)!=*type->CppType) {Fail("Native script factory returned a different C++ type");return nullptr;}
         _Instance->_ComponentInstanceID=GetComponentInstanceID();
+        _Runtime.TrackComponentAddress(_Instance,_GameObject->GetInstanceID());
         if(!IsAttached()||!_Enabled||_StopRequested) return nullptr;
         _Lifetime=_Runtime.RegisterScriptLifetime(_Instance,*this);
         return IsAttached()&&_Enabled&&!_StopRequested?_Instance:nullptr;

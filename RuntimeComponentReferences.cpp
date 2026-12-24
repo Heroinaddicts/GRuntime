@@ -2,21 +2,52 @@
 #include "GameObject.h"
 #include "Scene.h"
 #include "Components/ScriptComponent.h"
+#include "../Tools/FrameTiming.h"
 
 namespace GRuntime {
+namespace {
+const IScript* NativeAlias(const GameObjectState::ComponentEntry& entry) {
+    if(entry.BuiltinType)return nullptr;
+    const auto* script=dynamic_cast<const ScriptComponent*>(entry.Pointer);
+    return script?script->PeekNativeInstance():nullptr;
+}
+}
+void Runtime::TrackComponentAddress(const IComponent* component,std::uint64_t objectID) noexcept {
+    if(!_ComponentOwners)return;
+    try { _ComponentOwners->insert_or_assign(component,objectID); }
+    catch(...) { _ComponentOwners.reset(); } // A partial index must never serve negative results.
+}
+void Runtime::ForgetComponentAddress(const IComponent* component) noexcept {
+    if(_ComponentOwners)_ComponentOwners->erase(component);
+}
 IComponent* Runtime::NormalizeComponent(const IComponent* input) const {
     if(!input)return nullptr;
-    // The input may be a stale address, so never call through it before finding
-    // a live Runtime entry. Native script instances map to their authored wrapper.
-    for(const auto& [id,node]:_Nodes) {
-        if(IsParked(node))continue;
+    // Pending removals must keep resolving until invalidation finishes.
+    // A stopping native is still a valid alias after dispatch has been revoked.
+    const auto resolve=[&](const GameObjectState* node)->IComponent* {
+        if(!node||IsParked(node))return nullptr;
         for(const auto& entry:node->Components) {
-            if(entry.Pointer==input)return entry.Pointer;
-            if(const auto* script=dynamic_cast<const ScriptComponent*>(entry.Pointer);
-               script&&script->PeekNativeInstance()==input)return entry.Pointer;
+            if(entry.Pointer==input||NativeAlias(entry)==input)return entry.Pointer;
+        }
+        return nullptr;
+    };
+    if(!_ComponentOwners) {
+        GAMESPROUT_FRAME_SCOPE(Runtime,"lifecycle/index_component_addresses");
+        try {
+            auto owners=std::make_unique<ComponentOwners>();
+            owners->reserve(_Nodes.size());
+            for(const auto& [id,node]:_Nodes)for(const auto& entry:node->Components) {
+                owners->emplace(entry.Pointer,id);
+                if(auto* alias=NativeAlias(entry))owners->emplace(alias,id);
+            }
+            _ComponentOwners=std::move(owners);
+        } catch(...) {
+            for(const auto& [id,node]:_Nodes)if(auto* component=resolve(node))return component;
+            return nullptr;
         }
     }
-    return nullptr;
+    const auto found=_ComponentOwners->find(input);
+    return found==_ComponentOwners->end()?nullptr:resolve(Find(found->second));
 }
 bool Runtime::IsComponentType(const IComponent* input,const std::string& type) const {
     const auto* component=NormalizeComponent(input);if(!component)return false;
@@ -114,6 +145,7 @@ void Runtime::InvalidateNativeScriptReferences(ScriptComponent* target) {
 }
 
 void Runtime::InvalidateScriptComponentReferences(IComponent* component) {
+    GAMESPROUT_FRAME_SCOPE(Runtime,"lifecycle/invalidate_component");
     if(_ScriptExecutionEnabled) {
         RuntimeOperation operation(*this);
         const auto scripts=SnapshotScriptIdentities();

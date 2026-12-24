@@ -4,11 +4,46 @@
 #include "Api/Internal/RuntimeScriptBindings.h"
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 
 using namespace GRuntime;
 namespace {
 void Check(bool condition,const std::string& error){if(!condition)throw std::runtime_error(error);}
+void SparseNodeOrder(Runtime& runtime) {
+    auto* scene=runtime.CreateScene("Sparse index");
+    auto* first=runtime.Find(scene->CreateGameObject("First"));
+    auto* second=runtime.Find(scene->CreateGameObject("Second"));
+    const auto last=std::numeric_limits<std::uint64_t>::max();
+    RuntimeNodeIndex nodes;
+    nodes.insert(last,second);
+    nodes.insert(32,first);
+    nodes.insert(31,first);
+    nodes.insert(31,second);
+    nodes.insert(1,second);
+    nodes.insert(63,second);
+    nodes.insert(64,first);
+    Check(nodes.size()==6&&nodes.find(31)==first&&nodes.find(last)==second&&
+          !nodes.find(0)&&!nodes.find(last-1),"ID page alias or duplicate insertion");
+    std::vector<std::uint64_t> visited;
+    for(const auto& [id,node]:nodes) {
+        Check(node==nodes.find(id),"Wrong node during ordered traversal");
+        visited.push_back(id);
+        if(id==1) {
+            nodes.erase(31);
+            nodes.erase(64);
+            nodes.insert(30,first);
+        }
+    }
+    Check(visited==std::vector<std::uint64_t>{1,30,32,63,last},"Sparse node traversal order changed");
+    for(auto id:visited) {
+        Check(nodes.first()==nodes.find(id),"Teardown order changed");
+        nodes.erase(id);
+        nodes.erase(id);
+    }
+    Check(nodes.size()==0&&!nodes.first()&&nodes.begin()==nodes.end(),"Retired page remained reachable");
+    Check(runtime.DestroyScene(scene),"Cannot retire sparse index test");
+}
 void Matrix(const Mat4d& actual,const Mat4d& expected,const char* message) {
     for(unsigned index=0;index<16;++index)
         Check(std::fabs(actual.Data[index]-expected.Data[index])<.0003f,message);
@@ -246,7 +281,7 @@ void SuspendedScenes(Runtime& runtime) {
 }
 }
 int main() {
-    try{Runtime runtime;WorldPrecision(runtime);Transforms(runtime);VisualAuthoringBoundary(runtime);LargeAuthoringBatches(runtime);SuspendedScenes(runtime);
+    try{Runtime runtime;SparseNodeOrder(runtime);WorldPrecision(runtime);Transforms(runtime);VisualAuthoringBoundary(runtime);LargeAuthoringBatches(runtime);SuspendedScenes(runtime);
         std::cout<<"PASS transform cache: ancestors, reparent/deferred/detached/deep trees, authored/animation/physics precedence, suspension preserves initialization/events and resumes ticks\n";return 0;
     }catch(const std::exception& error){std::cerr<<"FAIL "<<error.what()<<'\n';return 1;}
 }

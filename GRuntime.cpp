@@ -30,7 +30,7 @@ Runtime::~Runtime() {
         DestroyNow(scene->State());
     }
     // 包括尚未挂载的创建请求，保证异常/关闭时没有遗留对象。
-    while (!_Nodes.empty()) DestroyNow(*_Nodes.begin()->second);
+    while (auto* node=_Nodes.first()) DestroyNow(*node);
     StopGameModules();
     ReleaseGraphics();
 }
@@ -39,13 +39,13 @@ std::uint64_t Runtime::NextID() {
     return ++_NextID;
 }
 bool Runtime::RegisterNode(GameObjectState& state) {
-    _Nodes.emplace(state.ID,&state);
+    _Nodes.insert(state.ID,&state);
     try { _ByPointer.emplace(state.Object,&state);_TaggedObjects[state.TagID].insert(state.ID); }
     catch (...) { ForgetObjectTag(state);_ByPointer.erase(state.Object);_Nodes.erase(state.ID); throw; }
     return true;
 }
 GameObjectState* Runtime::Find(std::uint64_t id) const {
-    const auto found=_Nodes.find(id);return found==_Nodes.end()?nullptr:found->second;
+    return _Nodes.find(id);
 }
 GameObjectState* Runtime::Find(IGameObject* object) const {
     const auto found=_ByPointer.find(object);return found==_ByPointer.end()?nullptr:found->second;

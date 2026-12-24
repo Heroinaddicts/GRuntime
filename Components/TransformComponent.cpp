@@ -134,10 +134,10 @@ bool TransformComponent::SetEvaluatedPose(std::uint64_t animatorID,const Mat4d& 
     for(unsigned index=0;index<16&&!changed;++index)changed=_EvaluatedMatrix.Data[index]!=matrix.Data[index];
     _EvaluatedMatrix=matrix;_EvaluatedRotation=unit;_PoseOwner=animatorID;
     SetPresentationPhysicsPose(nullptr);
-    if(changed){InvalidateLocalMatrix();NotifyRuntimePropertiesChanged(_GameObject);}
+    if(changed){InvalidateLocalMatrix();NotifyRuntimePropertiesChanged(_OwnerState);}
     return true;
 }
-void TransformComponent::ClearEvaluatedPose(std::uint64_t animatorID) {if(_PoseOwner==animatorID){_PoseOwner=0;InvalidateLocalMatrix();NotifyRuntimePropertiesChanged(_GameObject);}}
+void TransformComponent::ClearEvaluatedPose(std::uint64_t animatorID) {if(_PoseOwner==animatorID){_PoseOwner=0;InvalidateLocalMatrix();NotifyRuntimePropertiesChanged(_OwnerState);}}
 
 Mat4d TransformComponent::GetWorldMatrix() const {
     if(!_OwnerState) {
@@ -260,14 +260,14 @@ bool TransformComponent::SetPhysicsPose(const Mat4d& local,bool dynamic) {
     for(unsigned index=0;index<16&&!changed;++index)changed=_PhysicsMatrix.Data[index]!=local.Data[index];
     _PhysicsPosition=position;_PhysicsRotation=rotation;_PhysicsMatrix=local;
     _HasPhysicsPose=true;_PhysicsDynamic=dynamic;
-    if(changed){InvalidateLocalMatrix();NotifyRuntimePropertiesChanged(_GameObject);}
+    if(changed){InvalidateLocalMatrix();NotifyRuntimePropertiesChanged(_OwnerState);}
     return true;
 }
 void TransformComponent::ClearPhysicsPose(){
     const bool changed=_HasPhysicsPose;
     _HasPhysicsPose=false;_PhysicsDynamic=false;
     SetPresentationPhysicsPose(nullptr);
-    if(changed){InvalidateLocalMatrix();NotifyRuntimePropertiesChanged(_GameObject);}
+    if(changed){InvalidateLocalMatrix();NotifyRuntimePropertiesChanged(_OwnerState);}
 }
 void TransformComponent::SetPresentationPhysicsPose(const Mat4d* world,Quaternion rotation) {
     const bool available=world!=nullptr;
@@ -284,6 +284,6 @@ void TransformComponent::SetPresentationPhysicsPose(const Mat4d* world,Quaternio
         _OwnerState->Owner.InvalidatePresentationTransforms();
     }
     _HasPresentationPhysicsWorld=available;
-    NotifyRuntimePropertiesChanged(_GameObject,false);
+    NotifyRuntimePropertiesChanged(_OwnerState,false);
 }
 }

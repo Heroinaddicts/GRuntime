@@ -274,6 +274,14 @@ endif()
 add_test(NAME Runtime.Animation COMMAND RuntimeAnimationChecks
     "$<TARGET_FILE_DIR:GRuntime::GRuntime>")
 
+add_executable(RuntimePoseWorkloadChecks RuntimePoseWorkloadChecks.cpp)
+target_link_libraries(RuntimePoseWorkloadChecks PRIVATE GRuntime::GRuntimeApi)
+if(TARGET GRuntime)
+    add_dependencies(RuntimePoseWorkloadChecks GRuntime)
+endif()
+add_test(NAME Runtime.PoseWorkload COMMAND RuntimePoseWorkloadChecks
+    "$<TARGET_FILE_DIR:GRuntime::GRuntime>")
+
 add_executable(RuntimeMotionChecks RuntimeMotionChecks.cpp)
 target_link_libraries(RuntimeMotionChecks PRIVATE GRuntime::GRuntimeApi)
 if(TARGET GRuntime)
@@ -477,6 +485,15 @@ if(TARGET GRuntime)
 endif()
 add_test(NAME Runtime.RecursiveScriptFields COMMAND RuntimeRecursiveScriptChecks
     "$<TARGET_FILE_DIR:GRuntime::GRuntime>")
+add_executable(RuntimeReferenceDestructionChecks RuntimeReferenceDestructionChecks.cpp)
+target_link_libraries(RuntimeReferenceDestructionChecks PRIVATE GRuntime::GRuntimeApi)
+if(TARGET GRuntime)
+    add_dependencies(RuntimeReferenceDestructionChecks GRuntime)
+endif()
+add_test(NAME Runtime.ReferenceDestruction COMMAND RuntimeReferenceDestructionChecks
+    "$<TARGET_FILE_DIR:GRuntime::GRuntime>")
+set_tests_properties(Runtime.ReferenceDestruction PROPERTIES TIMEOUT 30)
+
 add_executable(RuntimeMeshColliderChecks RuntimeMeshColliderChecks.cpp)
 target_link_libraries(RuntimeMeshColliderChecks PRIVATE GRuntime::GRuntimeApi)
 if(TARGET GRuntime)
