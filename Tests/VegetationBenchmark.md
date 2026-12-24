@@ -22,6 +22,26 @@ ctest --test-dir $build -C Release -R '^Runtime\.Vegetation10000GPU$' -V --no-te
 
 若已启用 `GRUNTIME_BUILD_TESTS`，也可对 Runtime 构建目录执行最后两条命令。CTest 自动先运行 `Runtime.VegetationBenchmarkFixture` 写场景，再启动独立进程运行 `Runtime.Vegetation10000GPU` 冷开场景。测试程序的参数为 `RuntimeVegetationGPUChecks <SDK目录> write|run|capture <场景文件>`。
 
+## 自动植被细节层次与拓扑
+
+[距离选择](../Renderer/RuntimeVegetationDistance.h)使用相机到整株原点的世界空间距离。树干、叶冠等分件共用这个距离，分件的局部偏移和包围盒不改变档位。默认在 60 米与 80 米切换，中间过渡带总宽度由 [LODTransitionWidth](../Api/RuntimeVegetationEffectsApi.h) 控制，默认 4 米。原型中有显式分件范围时改用 [MinDistance 和 MaxDistance](../Api/RuntimeTerrainVegetationApi.h)。单元装载距离、可见性裁剪和上层视野均独立于网格简化。
+
+[生成器](../Renderer/RuntimeVegetationLOD.cpp)只处理无显式范围的普通静态植被网格。[资源准备](../Renderer/RuntimeResources.cpp)对至少 2,048 个三角形的网格尝试从原始数据分别生成中档与远档，目标为 1,440 和 576 面。首次生成和资源修订时需构建临时邻接数据，稳定帧复用已有缓冲及拾取数据。保护接缝可能使面数高于目标。任一档生成、上传或拾取缓存准备失败时保留原网格。
+
+- 连续表面只将内部闭合扇区的顶点折叠到本段相邻的原端点。通过邻接、绕序与 UV 方向检查后才执行折叠，保留开口边、材质边界和由拆分顶点形成的 UV 缝与硬边。
+- 同段大量独立小面片按三角形数分组，再沿空间跨度最大的轴分区。每区保留原有完整面片并按局部面积作有限等比补偿，限制在本段包围内。保留原法线、UV、颜色和风权重。不会拼接不同几何岛的顶点。
+- 对足够多的分离分量，远档可整簇省去内部的微小紧凑分量。筛选上限为分段对角线的 5%、单簇表面积占比 0.2%、累计占比 2%。触及外包围、跨材质共点及检测到邻近接缝的小簇保留。这个面积上限只约束整簇移除，投影覆盖和纹理透明度仍需单独验收。
+- 两个生成档只有在顶点和索引字节、布局计数、材质段范围都相同时才共用一份派生几何。此时中远过渡只提交一次完整覆盖，颜色、阴影与拾取使用一致的几何。逻辑档位统计继续按相机距离计数。
+
+在上面的独立构建目录或启用了 GRUNTIME_BUILD_TESTS 的 Runtime 构建目录中执行以下检查。
+
+```powershell
+cmake --build $build --config Release --parallel 2 --target RuntimeVegetationTopologyChecks RuntimeVegetationRenderingChecks RuntimeFoliageCoverageChecks RuntimeInstancingGPUChecks
+ctest --test-dir $build -C Release --no-tests=error --output-on-failure -j 1 -R '^Runtime[.](VegetationTopology|VegetationRenderingGPU|FoliageCoverageGPU|AutomaticInstancingGPU)$'
+```
+
+[拓扑检查](RuntimeVegetationTopologyChecks.cpp)覆盖分段管面、硬边与 UV 缝、独立卡片和混合网格、相邻小簇、越界与非有限输入，并验证失败时输出不变。[离屏检查](RuntimeVegetationRenderingChecks.cpp)还覆盖不同档和相同档的过渡、阴影、拾取、资源修订与多视口。出现跳过时请单独记录图形设备可用性。
+
 ## 判定与统计
 
 - [草丛网格](VegetationBenchmarkAssets.h)含九片草叶，每片三个三角形。每株一个材质段，81 个顶点各含位置、法线、UV 和颜色。100 × 100 株按固定序号铺在 80 × 48 米的 5 × 3 个地块中，每块只有一个植被组件。

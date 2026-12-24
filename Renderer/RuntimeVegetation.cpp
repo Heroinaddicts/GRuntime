@@ -237,7 +237,7 @@ void Renderer::PrepareVegetationCells(const RenderFrustum::Frustum& frustum,Worl
                 // parts without derived geometry fully visible in every band.
                 draw.VegetationLOD=automatic.LOD;
                 continue;
-            }
+            } else selected=ResolveAutomaticVegetationLOD(selected,bool(draw.Geometry->VegetationLODs[1]));
             if(draw.VegetationRangeCulled==selected.Culled&&draw.VegetationLOD==selected.LOD&&
                 draw.SecondaryLOD==selected.SecondaryLOD&&draw.VegetationFade==selected.Fade)continue;
             if(!cell.HasRanges&&(draw.VegetationLOD!=selected.LOD||draw.SecondaryLOD!=selected.SecondaryLOD||

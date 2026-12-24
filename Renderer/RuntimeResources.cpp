@@ -509,9 +509,19 @@ void Renderer::PrepareVegetationLODs(const ResourceReference& reference,MeshGPU&
         input=&reloaded;
     }
     std::array<std::unique_ptr<MeshGPU>,2> levels;
-    for(unsigned level=1;level<=levels.size();++level) {
+    MeshRenderData middle,far;
+    if(!BuildVegetationLOD(*input,1,middle)||!BuildVegetationLOD(*input,2,far))return;
+    // Both builds copy the same source layout and bounds. Compare every byte
+    // and material range before sharing an upload, never just the face counts.
+    const bool identical=middle.VertexCount==far.VertexCount&&middle.IndexOffset==far.IndexOffset&&
+        middle.IndexCount==far.IndexCount&&middle.Bytes==far.Bytes&&
+        std::equal(middle.Sections.begin(),middle.Sections.end(),far.Sections.begin(),far.Sections.end(),
+            [](const MeshSection& a,const MeshSection& b) {
+                return a.FirstIndex==b.FirstIndex&&a.IndexCount==b.IndexCount&&a.MaterialSlot==b.MaterialSlot;
+            });
+    for(unsigned level=1;level<=(identical?1u:2u);++level) {
         auto geometry=std::make_unique<MeshGPU>();
-        if(!BuildVegetationLOD(*input,level,geometry->Data))return;
+        geometry->Data=std::move(level==1?middle:far);
         PrepareMeshGeometry(*geometry);
         if(!geometry->Buffer){Diagnostic("Upload vegetation LOD: "+geometry->Error);return;}
         // A generated LOD has no provider reference to reload on demand.

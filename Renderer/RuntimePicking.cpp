@@ -344,11 +344,12 @@ void Renderer::PickVegetation(const TerrainVegetationData& data,const Mat4d& wor
                 if(!part.Mesh||part.Sections.empty())continue;
                 const bool simplified=automatic&&part.Mesh->VegetationLODs[0];
                 const auto choice=authored?SelectVegetationPart(part.Range,distanceSquared,width):
-                    (simplified?lod:VegetationDistanceSelection{});
+                    (simplified?ResolveAutomaticVegetationLOD(lod,bool(part.Mesh->VegetationLODs[1])):
+                        VegetationDistanceSelection{});
                 if(choice.Culled)continue;
                 const auto model=world*(plant.LocalTransform*part.LocalTransform);
                 const auto geometry=[&](unsigned level) {
-                    return level?part.Mesh->VegetationLODs[level-1].get():part.Mesh;
+                    return part.Mesh->VegetationGeometry(level);
                 };
                 test(i,plant.ID,root,model,geometry(choice.LOD),choice.Fade);
                 if(simplified&&choice.Fade)test(i,plant.ID,root,model,geometry(choice.SecondaryLOD),choice.Fade^64u);

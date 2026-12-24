@@ -675,3 +675,8 @@ if(TARGET GRuntime)
 endif()
 add_test(NAME Runtime.FoliageCoverageGPU COMMAND RuntimeFoliageCoverageChecks "${vegetation_sdk}")
 set_tests_properties(Runtime.FoliageCoverageGPU PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+
+add_executable(RuntimeVegetationTopologyChecks RuntimeVegetationTopologyChecks.cpp ../Renderer/RuntimeVegetationLOD.cpp)
+target_include_directories(RuntimeVegetationTopologyChecks PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/..")
+target_link_libraries(RuntimeVegetationTopologyChecks PRIVATE GRuntime::GRuntimeApi)
+add_test(NAME Runtime.VegetationTopology COMMAND RuntimeVegetationTopologyChecks)

@@ -54,6 +54,27 @@ public:
     }
     bool LoadMesh(const ResourceReference& ref,MeshRenderData& mesh,std::string&)override {
         if(ref.LocalID==4){mesh=RoundedMesh(Rings);return true;}
+        if(ref.LocalID==5) {
+            // More than 1440 boundary edges remain after every legal collapse.
+            // The two derived meshes should be identical despite a real reduction.
+            constexpr unsigned columns=768;
+            mesh={};
+            mesh.VertexStride=24;
+            mesh.VertexCount=3*(columns+1);
+            for(unsigned row=0;row<3;++row)for(unsigned i=0;i<=columns;++i) {
+                for(float value:{float(i)*4.f/columns-2.f,2.f*row-2.f,0.f,0.f,0.f,1.f})
+                    Append(mesh.Bytes,std::bit_cast<std::uint32_t>(value));
+            }
+            mesh.IndexOffset=mesh.Bytes.size();
+            for(unsigned row=0;row<2;++row)for(unsigned i=0;i<columns;++i) {
+                const auto a=row*(columns+1)+i,b=a+columns+1;
+                for(unsigned v:{a,a+1,b,b,a+1,b+1})Append(mesh.Bytes,v);
+            }
+            mesh.IndexCount=columns*12;
+            mesh.Sections={{0,mesh.IndexCount,0}};
+            mesh.LocalBounds={{},{2,2,.01f}};
+            return true;
+        }
         mesh={};
         // Two adjacent quads make both material slots visible in every plant.
         // Mesh 1 is the ordinary receiving plane painted with one material.
@@ -351,6 +372,28 @@ void CheckDistanceLOD(IGRuntime& runtime,IRuntimeViewport& viewport,Resources& r
     std::cout<<"LOD GPU: source/middle/far triangles per plant "<<reference.Stats.Triangles/2<<'/'
         <<middle.Stats.Triangles/2<<'/'<<far.Stats.Triangles/2<<", source/mixed shadow submissions "
         <<originalShadow.Stats.ShadowDrawCalls<<'/'<<reducedShadow.Stats.ShadowDrawCalls<<'\n';
+    // A protected outline can leave both budgets at the same mesh. Verify
+    // that neither colour nor shadow submits it twice in the transition.
+    view.DrawScene=true;
+    owner->GetTransform()->SetLocalPosition({0,0,0});
+    data.Parts[0].Mesh={Guid,5};
+    data.Parts[0].Materials={{Guid,11}};
+    data.Instances={{1,Translation(0,0,0)}};
+    Check(group->SetData(data,error),error);
+    view.ReuseShadowsWhileNavigating=false;
+    aim(70);
+    const auto protectedMiddle=Render(viewport,view);
+    Check(protectedMiddle.Stats.Triangles<3072&&protectedMiddle.Stats.Triangles>1440&&levels()==Levels{0,1,0},
+        "Open sheet did not retain its perimeter");
+    for(float d:{79.f,81.f,96.f}) {
+        aim(d);
+        const auto frame=Render(viewport,view);
+        Check(frame.Stats.Triangles==protectedMiddle.Stats.Triangles&&frame.Stats.ShadowDrawCalls==1&&
+            levels()==(d<80?Levels{0,1,0}:Levels{0,0,1}),"A repeated LOD was submitted twice or lost its level");
+        const WorldRay sheetRay{{.325,.43,d},{0,0,-1}};
+        Check(viewport.Raycast(scene,sheetRay,hit)&&hit.InstanceID==1&&hit.TriangleIndex<frame.Stats.Triangles,
+            "Identical LOD picking diverged from drawing");
+    }
     Check(runtime.DestroyScene(scene),"Destroy LOD fixture");
 }
 void CheckAuthoredRanges(IGRuntime& runtime,IRuntimeViewport& viewport,const Resources& resources) {

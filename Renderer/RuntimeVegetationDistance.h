@@ -59,6 +59,13 @@ inline VegetationDistanceSelection SelectVegetationPart(const VegetationPartRang
     return result;
 }
 
+// Keep the logical level for statistics. Complementary coverage between
+// identical meshes reduces to one fully covered draw, including picking.
+inline VegetationDistanceSelection ResolveAutomaticVegetationLOD(VegetationDistanceSelection choice,bool distinctFar) {
+    if(!distinctFar&&choice.LOD&&choice.SecondaryLOD)choice.Fade=choice.SecondaryLOD=0;
+    return choice;
+}
+
 inline VegetationDistanceSelection SelectAutomaticVegetationLOD(double distanceSquared,float width) {
     constexpr double middle=60,far=80;
     VegetationDistanceSelection result;

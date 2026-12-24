@@ -98,6 +98,11 @@ private:
         GRHI::IBuffer* ShaderVertexBuffer=nullptr; // Canonical P/N/C/UV, only allocated for user shaders.
         ~MeshGPU() {delete ShaderVertexBuffer;delete Buffer;}
         std::array<std::unique_ptr<MeshGPU>,2> VegetationLODs;
+        // An empty second entry means both derived meshes were byte-identical.
+        MeshGPU* VegetationGeometry(unsigned level) {
+            if(!level||!VegetationLODs[0])return this;
+            return VegetationLODs[level>1&&VegetationLODs[1]?1:0].get();
+        }
         bool VegetationLODChecked=false;
         float CardMode=2; // Side count and angular origin for authored card fans.
         std::unique_ptr<GRHI::IBuffer> SkinColorIndices,SkinOrderedColorIndices,SkinDepthIndices;
@@ -277,8 +282,7 @@ private:
         }
         MeshGPU* RenderGeometry(bool secondary=false) const {
             const auto level=secondary?SecondaryLOD:VegetationLOD;
-            if(level&&Geometry&&Geometry->VegetationLODs[0])return Geometry->VegetationLODs[level-1].get();
-            return Geometry;
+            return Geometry?Geometry->VegetationGeometry(level):nullptr;
         }
         const auto& MaterialBindings() const {return Vegetation?Vegetation->Materials:Materials;}
         const auto& CachedMaterials() const {return Vegetation?Vegetation->MaterialCache:MaterialCache;}
