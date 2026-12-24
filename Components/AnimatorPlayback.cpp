@@ -9,14 +9,10 @@ void AnimatorComponent::PlaybackChanged() {
     auto& state=dynamic_cast<ObjectAccess*>(_GameObject)->State();
     if(state.HasPropertyObservers)state.Owner.MarkObjectPropertiesChanged(state.ID,RuntimePropertyChange::AnimationPlayback);
 }
-void AnimatorComponent::Replayed(std::uint32_t index) {
-    _Layers[index].ReplaySequence=++_ReplaySequence;
-    PlaybackChanged();
-}
 
 bool AnimatorComponent::RestoreClipPlaybackState(const AnimationClipPlaybackState& state) {
-    if(!Owner().IsOwnerThread()||_DispatchIK)return false;
-    if(!state.Active){StopClip();return true;}
+    if(!Owner().IsOwnerThread()||_DispatchIK||Owner().IsDispatchingAnimatorOperation())return false;
+    if(!state.Active){StopClipInternal();return true;}
     if(state.Clip.Guid.empty()||!state.Clip.LocalID||!std::isfinite(state.Time)||state.Time<0||
        !std::isfinite(state.Speed)||state.Speed<0) {
         _Error="Invalid direct clip playback state";return false;
@@ -24,12 +20,12 @@ bool AnimatorComponent::RestoreClipPlaybackState(const AnimationClipPlaybackStat
     auto candidate=state;
     if(!ApplyClipPlayback(candidate))return false;
     _ClipPlayback=std::move(candidate);
-    _Playing=false;_Stopped=true;_ReplaySequence=std::max(_ReplaySequence,state.ReplaySequence);
+    _Playing=false;_Stopped=true;
     ++_SignalVersion;PlaybackChanged();return true;
 }
 
 bool AnimatorComponent::RestorePlaybackState(const AnimatorPlaybackState& state) {
-    if(!Owner().IsOwnerThread()||_DispatchIK||!Ensure())return false;
+    if(!Owner().IsOwnerThread()||_DispatchIK||Owner().IsDispatchingAnimatorOperation()||!Ensure())return false;
     const auto index=state.LayerIndex;
     const auto valid=[](float value){return std::isfinite(value)&&value>=0;};
     if(index>=_Layers.size()||!valid(state.Speed)||!valid(state.Time)||!valid(state.LayerWeight)||
@@ -72,7 +68,7 @@ bool AnimatorComponent::RestorePlaybackState(const AnimatorPlaybackState& state)
         auto& layer=_Layers[i];
         layer.Current=current;layer.Next=next;layer.Time=state.Time;layer.NextTime=state.NextTime;
         layer.TransitionSeconds=state.TransitionSeconds;layer.TransitionElapsed=state.TransitionElapsed;
-        layer.ReplaySequence=state.ReplaySequence;layer.Frozen=false;
+        layer.Frozen=false;
         layer.StartMarkers.clear();layer.EnteredStates.clear();layer.EnteredStates.insert(current);
         if(next>=0)layer.EnteredStates.insert(next);
     }
@@ -85,7 +81,6 @@ bool AnimatorComponent::RestorePlaybackState(const AnimatorPlaybackState& state)
     }
     if(state.Stopped)ClearPoses();
     _Speed=state.Speed;_Playing=state.Playing;_Stopped=!state.Playing;
-    _ReplaySequence=std::max(_ReplaySequence,state.ReplaySequence);
     _RootMotionDelta={};_AccumulatedMotion={};_Error.clear();++_SignalVersion;PlaybackChanged();
     return true;
 }

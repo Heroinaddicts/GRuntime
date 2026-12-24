@@ -1,9 +1,14 @@
 #include "GRuntimeExport.h"
 #include "RuntimeResourceApi.h"
 #include "RuntimePropertyObserver.h"
+#include "AnimatorOperationProbe.h"
+#include <algorithm>
+#include <chrono>
+#include <string_view>
 #include <cmath>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <stdexcept>
 
 static void Check(bool value,const std::string& message){if(!value)throw std::runtime_error(message);}
@@ -71,6 +76,100 @@ static Character Create(GRuntime::IScene& scene){
     c.Animator->SetSkeleton({Guid,10});c.Animator->SetController({Guid,11});Check(c.Animator->SetNodeBindings({{"/Root#0",importedRoot->GetInstanceID()},{"/Root#0/Bone#0",c.Bone->GetInstanceID()}}),"Explicit skeleton binding failed");return c;
 }
 
+static void CheckOperations(GRuntime::IGRuntime& unobserved,const char* directory) {
+    using namespace GRuntime;
+    using Kind=AnimatorOperationKind;
+    // Invalid Resume deliberately probes a missing binding. Give this test
+    // its own provider and cache so sharing and hot-reload tests start cold.
+    Resources resources;
+    std::unique_ptr<IGRuntime> isolated(Export(directory));
+    Check(bool(isolated),"Cannot load isolated Runtime");
+    auto& runtime=*isolated;
+    runtime.SetResourceProvider(&resources);
+    auto* scene=runtime.CreateScene("Operation order");
+    auto a=Create(*scene),b=Create(*scene);
+    auto* animator=a.Animator;
+    Test::AnimatorOperationProbe first,second;
+    std::vector<AnimatorPlaybackState> states;
+    bool readOnly=false,registered=false;
+    first.Read=[&](const AnimatorOperation& op) {
+        const auto* owner=runtime.QueryGameObject(op.ObjectID);
+        if(owner)states.push_back(owner->GetComponent<IAnimatorComponent>()->GetPlaybackState(op.LayerIndex));
+        if(first.Calls.size()==1) {
+            runtime.UnregisterAnimatorOperationObserver(&second);
+            registered=runtime.RegisterAnimatorOperationObserver(&second);
+            readOnly=!animator->Seek(.95f);
+            throw std::runtime_error("observer error");
+        }
+        if(first.Calls.size()==2)throw std::runtime_error("another observer must still receive it");
+    };
+    Check(!runtime.RegisterAnimatorOperationObserver(nullptr)&&runtime.RegisterAnimatorOperationObserver(&first)&&
+          !runtime.RegisterAnimatorOperationObserver(&first)&&runtime.RegisterAnimatorOperationObserver(&second),
+          "Observer registration contract failed");
+    Check(animator->Play("",.3f)&&animator->Play("",.3f)&&b.Animator->Play("Run",.6f)&&
+          animator->CrossFade("Run",0,.2f)&&animator->Seek(.25f)&&animator->Seek(.25f),
+          "Cannot issue repeated commands");
+    animator->Pause();animator->Pause();animator->Resume();
+    Check(registered&&readOnly&&states.size()==9&&second.Calls.size()==8&&
+          first.Calls[0].SceneID==scene->GetInstanceID()&&first.Calls[0].ObjectID==a.Root->GetInstanceID()&&
+          first.Calls[0].ComponentInstanceID==animator->GetComponentInstanceID()&&
+          first.Calls[0].Name.empty()&&Near(first.Calls[0].NormalizedTime,.3f)&&
+          first.Calls[2].ObjectID==b.Root->GetInstanceID()&&first.Calls[3].Name=="Run"&&
+          Near(first.Calls[3].NormalizedTime,.2f)&&Near(first.Calls[3].Seconds,0)&&
+          Near(first.Calls[4].Seconds,.25f)&&Near(states[0].Time,.3f)&&Near(states[1].Time,.3f)&&
+          states[2].CurrentState=="Run"&&Near(states[2].Time,.6f)&&Near(states[3].Time,.2f)&&
+          Near(states[5].Time,.25f)&&!states[6].Playing&&!states[7].Playing&&states[8].Playing,
+          "Immediate result or subscription changed during dispatch");
+    Check(animator->SetSpeed(1)&&animator->SetSpeed(1),"Repeated speeds failed");
+    animator->SetLoop(false);animator->SetLoop(false);
+    Check(animator->SetFloat("Speed",.25f)&&animator->SetInt("Index",-12)&&animator->SetBool("Flag",true)&&
+          animator->SetTrigger("Go")&&animator->ResetTrigger("Go")&&animator->ResetTrigger("Go"),
+          "Cannot issue typed commands");
+    const auto saved=animator->GetPlaybackState();
+    Check(!animator->Play("missing")&&!animator->CrossFade("Run",-1)&&!animator->Seek(-1)&&
+          !animator->SetSpeed(-1)&&!animator->SetInt("Flag",2)&&!animator->SetTrigger("missing")&&
+          !animator->RestorePlaybackState({})&&animator->RestorePlaybackState(saved),
+          "Invalid command or state restoration failed");
+    animator->Stop();animator->Stop();
+    const std::vector expected{Kind::Play,Kind::Play,Kind::Play,Kind::CrossFade,Kind::Seek,Kind::Seek,
+        Kind::Pause,Kind::Pause,Kind::Resume,Kind::SetSpeed,Kind::SetSpeed,Kind::SetLoop,Kind::SetLoop,
+        Kind::SetFloat,Kind::SetInt,Kind::SetBool,Kind::SetTrigger,Kind::ResetTrigger,Kind::ResetTrigger,
+        Kind::Stop,Kind::Stop};
+    const auto& calls=first.Calls;
+    Check(calls.size()==expected.size()&&states.size()==calls.size()&&second.Calls.size()+1==calls.size(),
+          "Failure, replay or restore changed operation count");
+    for(std::size_t i=0;i<expected.size();++i)
+        Check(calls[i].Kind==expected[i]&&(!i||second.Calls[i-1].Kind==expected[i]),"Operation order changed");
+    Check(calls[9].Speed==1&&!calls[11].Loop&&calls[13].Name=="Speed"&&calls[13].Value==.25&&
+          calls[14].Value==-12&&calls[15].Value==1&&calls[16].Name=="Go"&&states.back().Stopped,
+          "Operation arguments were not retained");
+    first.Read=[&](const AnimatorOperation&){runtime.UnregisterAnimatorOperationObserver(&first);};
+    animator->Pause();animator->Pause();
+    Check(first.Calls.size()==expected.size()+1&&second.Calls.size()==expected.size()+1,"Self removal failed");
+    const auto before=second.Calls.size();
+    auto* foreignScene=unobserved.CreateScene("Unobserved");
+    auto* foreign=foreignScene->CreateGameObject("Other")->AddComponent<IAnimatorComponent>();
+    Check(foreign&&foreign->SetSpeed(2)&&second.Calls.size()==before,"Another Runtime leaked operations");
+    Check(unobserved.DestroyScene(foreignScene),"Cannot retire unobserved scene");
+    auto* replacement=scene->CreateGameObject("Replacement");
+    auto* original=replacement->AddComponent<IAnimatorComponent>();
+    const auto oldID=original->GetComponentInstanceID();
+    original->Resume();
+    Check(second.Calls.size()==before,"Failed Resume emitted an operation");
+    original->StopClip();
+    Check(replacement->RemoveComponent<IAnimatorComponent>(),"Cannot remove observed component");
+    auto* current=replacement->AddComponent<IAnimatorComponent>();
+    Check(current&&current->GetComponentInstanceID()!=oldID&&current->SetSpeed(2)&&
+          second.Calls.size()==before+2&&second.Calls[before].ComponentInstanceID==oldID&&
+          second.Calls.back().ComponentInstanceID==current->GetComponentInstanceID(),
+          "Replaced Animator retained an earlier instance identity");
+    Check(scene->DestroyGameObject(replacement)&&second.Calls.size()==before+2,
+          "Retirement reported an explicit stop");
+    runtime.UnregisterAnimatorOperationObserver(&second);
+    runtime.UnregisterAnimatorOperationObserver(&first);
+    Check(runtime.DestroyScene(scene),"Cannot retire operation scene");
+}
+
 static void CheckBindingLifecycle(GRuntime::IGRuntime& runtime) {
     using namespace GRuntime;
     auto* scene=runtime.CreateScene("External animation bindings");
@@ -127,11 +226,68 @@ static void CheckBindingLifecycle(GRuntime::IGRuntime& runtime) {
     Check(runtime.DestroyScene(scene)&&runtime.DestroyScene(foreign),"Cannot retire animation binding fixtures");
 }
 
+// Mesh order is independent of skeleton order. Read fresh matrices even when
+// the caller reuses its vector, changes order or rebinds the same path.
+static void CheckPaletteReads(GRuntime::IGRuntime& runtime,bool benchmark) {
+    using namespace GRuntime;
+    auto* scene=runtime.CreateScene("Palette reads");
+    for(unsigned count:{32u,64u,128u}) {
+        auto* root=scene->CreateGameObject("Rig");
+        auto* mesh=scene->CreateGameObject("Surface",root);
+        auto* animator=root->AddComponent<IAnimatorComponent>();
+        auto* skin=mesh->AddComponent<ISkinnedMeshRendererComponent>();
+        std::vector<AnimationNodeBinding> bindings;
+        std::vector<SkinBinding> bones;
+        for(unsigned i=0;i<count;++i) {
+            const auto path="/root#0/rig#0/spine#0/bone"+std::to_string(i+100)+"#0";
+            auto* bone=scene->CreateGameObject("Joint",root);
+            bone->GetTransform()->SetLocalPosition({double(i),0,0});
+            bindings.push_back({path,bone->GetInstanceID()});
+            bones.push_back({path,{}});
+        }
+        Check(animator&&skin&&animator->SetNodeBindings(bindings)&&
+              skin->SetAnimatorObjectID(root->GetInstanceID()),"Cannot bind palette");
+        std::string error;
+        std::vector<Mat4> matrices;
+        for(bool reversed:{false,true}) {
+            if(reversed)std::reverse(bones.begin(),bones.end());
+            Check(skin->GetSkinMatrices(bones,matrices,error)&&matrices.size()==count,error);
+            for(unsigned i=0;i<count;++i)
+                Check(Near(matrices[i](0,3),float(reversed?count-i-1:i)),"Palette order changed");
+            if(benchmark)for(unsigned sample=0;sample<5;++sample) {
+                constexpr unsigned repeats=1500;
+                const auto start=std::chrono::steady_clock::now();
+                for(unsigned i=0;i<repeats;++i)Check(skin->GetSkinMatrices(bones,matrices,error),error);
+                const auto us=std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-start);
+                std::cout<<"bones="<<count<<" reversed="<<reversed<<" us="<<us.count()/repeats<<'\n';
+            }
+        }
+        bones.push_back(bones.front());
+        Check(skin->GetSkinMatrices(bones,matrices,error)&&Near(matrices.back()(0,3),float(count-1)),
+              "Repeated mesh paths lost their bone");
+        std::swap(bindings.front().ObjectID,bindings.back().ObjectID);
+        Check(animator->SetNodeBindings(bindings)&&skin->GetSkinMatrices(bones,matrices,error)&&
+              Near(matrices.front()(0,3),0),"Palette reused an old binding");
+        auto* moved=runtime.QueryGameObject(bindings.back().ObjectID);
+        Check(moved->SetParent(nullptr,false)&&!skin->GetSkinMatrices(bones,matrices,error)&&matrices.empty(),
+              "Detached bone remained readable");
+        Check(scene->AddChild(moved,false)&&skin->GetSkinMatrices(bones,matrices,error),error);
+        bones.back().NodePath="missing";
+        Check(!skin->GetSkinMatrices(bones,matrices,error)&&matrices.empty()&&!error.empty(),
+              "Missing bone published a partial palette");
+        Check(scene->DestroyGameObject(root),"Cannot retire rig");
+    }
+    Check(runtime.DestroyScene(scene),"Cannot retire palette fixture");
+}
+
 int main(int argc,char** argv){
-    if(argc!=2)return 2;
+    const bool benchmark=argc==3&&std::string_view(argv[2])=="--benchmark";
+    if(argc!=2&&!benchmark)return 2;
     auto* runtime=Export(argv[1]);if(!runtime)return 3;
     Resources resources;runtime->SetResourceProvider(&resources);
     try{
+        CheckPaletteReads(*runtime,benchmark);
+        CheckOperations(*runtime,argv[1]);
         auto* scene=runtime->CreateScene("Animation");auto first=Create(*scene),second=Create(*scene);
         PoseObserver observer;
         Check(runtime->RegisterObjectPropertyObserver(first.Bone->GetInstanceID(),&observer),"Cannot observe animated bone properties");
@@ -160,11 +316,11 @@ int main(int argc,char** argv){
               "Unrelated resource import reloaded animations or reset playback/parameters");
         Check(first.Animator->CrossFade("Run",.2f),first.Animator->GetLastError());runtime->Update(.1f);
         const auto transition=first.Animator->GetPlaybackState();
-        Check(transition.ReplaySequence>beforeImport.ReplaySequence&&transition.Playing&&
+        Check(transition.Playing&&
               transition.NextState=="Run"&&Near(transition.NextTime,.1f)&&Near(transition.NextNormalizedTime,.1f)&&
               Near(transition.TransitionElapsed,.1f)&&Near(transition.TransitionSeconds,.2f)&&
               Near(transition.TransitionWeight,.5f)&&transition.Loop&&Near(transition.LayerWeight,1),
-              "Transition readback lost replay identity, timing or layer configuration");
+              "Transition readback lost timing or layer configuration");
         Check(Near(first.Bone->GetTransform()->GetWorldMatrix()(0,3),8.5f),"CrossFade did not sample both advancing clips");
         Check(observer.Changes==1,"CrossFade pose change did not notify the selected bone");
         runtime->UnregisterObjectPropertyObserver(first.Bone->GetInstanceID(),&observer);
@@ -173,25 +329,28 @@ int main(int argc,char** argv){
         runtime->Update(.2f);Check(first.Animator->GetPlaybackState().CurrentState=="Jump","CrossFade completion failed");
         PlaybackObserver playback;
         Check(runtime->RegisterObjectPropertyObserver(first.Root->GetInstanceID(),&playback),"Cannot observe playback");
-        Check(first.Animator->Play("Idle"),"Cannot restart Idle");
-        const auto initial=first.Animator->GetPlaybackState();
-        Check(first.Animator->Play("Idle")&&first.Animator->GetPlaybackState().ReplaySequence>initial.ReplaySequence,
-              "Same-state Play did not advance replay sequence");
+        Test::AnimatorOperationProbe explicitCalls;
+        Check(runtime->RegisterAnimatorOperationObserver(&explicitCalls),"Cannot observe explicit replay");
+        Check(first.Animator->Play("Idle")&&first.Animator->Play("Idle")&&explicitCalls.Calls.size()==2,
+              "Same-state Play did not emit two calls");
         Check(first.Animator->SetTrigger("Go"),"Cannot set Trigger");runtime->ProcessPendingEvents();
         playback.Changes=0;runtime->Update(.01f);
-        Check(playback.Changes==1,"Automatic transition did not notify the subscribed Animator");
+        Check(playback.Changes==1&&explicitCalls.Calls.size()==3&&
+              explicitCalls.Calls.back().Kind==GRuntime::AnimatorOperationKind::SetTrigger,
+              "Automatic transition missed the state change or generated a spurious explicit call");
         runtime->UnregisterObjectPropertyObserver(first.Root->GetInstanceID(),&playback);
         Check(first.Animator->GetPlaybackState().CurrentState=="Jump","AnyState trigger transition failed");double parameter=1;Check(first.Animator->GetParameter("Go",parameter)&&parameter==0,"Trigger was not consumed");
         const auto automatic=first.Animator->GetPlaybackState();
         auto malformed=automatic;malformed.Parameters.at(0).Name="missing";
         Check(!first.Animator->RestorePlaybackState(malformed)&&
-              first.Animator->GetPlaybackState().ReplaySequence==automatic.ReplaySequence,
+              first.Animator->GetPlaybackState().CurrentState==automatic.CurrentState&&
+              Near(first.Animator->GetPlaybackState().Time,automatic.Time),
               "Invalid playback state mutated the active clock");
-        Check(automatic.ReplaySequence>transition.ReplaySequence&&
-              first.Animator->RestorePlaybackState(transition)&&
-              first.Animator->GetPlaybackState().ReplaySequence==transition.ReplaySequence&&
+        Check(first.Animator->RestorePlaybackState(transition)&&
+              first.Animator->GetPlaybackState().NextState==transition.NextState&&
               Near(first.Animator->GetPlaybackState().NextTime,.1f)&&
-              first.Animator->RestorePlaybackState(automatic),"Transition round trip failed");
+              first.Animator->RestorePlaybackState(automatic)&&explicitCalls.Calls.size()==3,"Transition round trip failed");
+        runtime->UnregisterAnimatorOperationObserver(&explicitCalls);
         runtime->Update(3.3f);Check(first.Animator->GetPlaybackState().CurrentState=="Idle","ExitTime skipped a threshold across several loops");
         Check(first.Animator->SetFloat("Speed",.5f)&&first.Animator->Play("Blend",.5f),"Cannot play 1D BlendTree");
         Check(Near(first.Bone->GetTransform()->GetWorldMatrix()(0,3),10),"1D BlendTree pose blend failed");

@@ -91,7 +91,10 @@ bool AnimatorComponent::ApplyPose(){
     if(!Owner().IsInScene(Owner().Find(_GameObject))){_Error="Animator is not attached to a live scene";return false;}
     if(_ClipPlayback.Active)return true;
     if(!_ControllerData||!_SkeletonData||_Layers.empty())return false;
-    std::vector<TransformPose> output;for(const auto& node:_SkeletonData->Nodes)output.push_back(node.Transform);
+    // The complete skeleton is known before sampling any layer.
+    std::vector<TransformPose> output;
+    output.reserve(_SkeletonData->Nodes.size());
+    for(const auto& node:_SkeletonData->Nodes)output.push_back(node.Transform);
     for(std::uint32_t index=0;index<_Layers.size();++index){if(_Layers[index].Weight==0)continue;
         std::vector<TransformPose> next;if(!LayerPose(index,output,next))return false;output=std::move(next);
     }

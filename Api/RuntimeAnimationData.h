@@ -130,7 +130,6 @@ struct AnimationClipPlaybackState {
     ResourceReference Clip;
     bool Active = false, Playing = false, Loop = true;
     float Time = 0, Duration = 0, Speed = 1;
-    std::uint64_t ReplaySequence = 0;
 };
 struct AnimatorParameterValue {
     std::string Name;
@@ -151,9 +150,6 @@ struct AnimatorPlaybackState {
     float NextTime = 0, NextNormalizedTime = 0, NextDuration = 0, NextStateSpeed = 1;
     bool NextLoop = false;
     float TransitionSeconds = 0, TransitionElapsed = 0;
-    // Per Animator, shared by synchronized layers. Changes on successful Play
-    // or transition start (including self), never on a query, Seek or Resume.
-    std::uint64_t ReplaySequence = 0;
     std::vector<AnimatorParameterValue> Parameters; // All current values on layer 0 only.
 };
 }

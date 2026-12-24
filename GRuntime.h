@@ -83,6 +83,31 @@ public:
     bool IsPrefabAssemblyActive() const override {return IsOwnerThread() && _PrefabAssemblyBase!=0;}
     bool RegisterObjectPropertyObserver(std::uint64_t,IRuntimePropertyObserver*) override;
     void UnregisterObjectPropertyObserver(std::uint64_t,IRuntimePropertyObserver*) override;
+    bool RegisterAnimatorOperationObserver(IRuntimeAnimatorOperationObserver*) override;
+    void UnregisterAnimatorOperationObserver(IRuntimeAnimatorOperationObserver*) override;
+    bool IsDispatchingAnimatorOperation() const {return _DispatchingAnimatorOperation;}
+    template<class Fill>
+    void ReportAnimatorOperation(const IAnimatorComponent& animator,AnimatorOperationKind kind,Fill fill) noexcept {
+        if(_AnimatorObservers.empty()||_DispatchingAnimatorOperation||_ShuttingDown||!IsOwnerThread())return;
+        if((kind==AnimatorOperationKind::SetSpeed||kind==AnimatorOperationKind::SetLoop)&&
+           (_RestoringAnimatorSettings==animator.GetGameObject()||
+            (_PrefabAssemblyBase&&animator.GetGameObject()->GetInstanceID()>_PrefabAssemblyBase)))return;
+        try {
+            AnimatorOperation op;
+            op.Kind=kind;
+            const auto* object=animator.GetGameObject();
+            if(const auto* scene=object->GetScene())op.SceneID=scene->GetInstanceID();
+            op.ObjectID=object->GetInstanceID();
+            op.ComponentInstanceID=animator.GetComponentInstanceID();
+            fill(op);
+            DispatchAnimatorOperation(op);
+        } catch(...) {
+            // Observation cannot change a committed operation's return value.
+        }
+    }
+    void ReportAnimatorOperation(const IAnimatorComponent& animator,AnimatorOperationKind kind) noexcept {
+        ReportAnimatorOperation(animator,kind,[](AnimatorOperation&){});
+    }
     bool SynchronizePhysics(std::string&) override;
     MeshCollisionCooker GetMeshCollisionCooker() const override;
     void MarkObjectPropertiesChanged(std::uint64_t objectID, RuntimePropertyChange change);
@@ -455,6 +480,10 @@ private:
     std::map<std::uint64_t,IRuntimeLogListener*> _LogListeners;
     std::uint64_t _NextLogListener = 0;
     bool _DispatchingLog = false;
+    void DispatchAnimatorOperation(const AnimatorOperation&);
+    std::vector<IRuntimeAnimatorOperationObserver*> _AnimatorObservers;
+    bool _DispatchingAnimatorOperation=false;
+    const IGameObject* _RestoringAnimatorSettings=nullptr;
     struct ObjectPropertyObservation {
         std::uint64_t SceneID=0;
         std::map<IRuntimePropertyObserver*,std::uint64_t> Observers;

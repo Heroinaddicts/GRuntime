@@ -1,4 +1,5 @@
 #include "GRuntimeExport.h"
+#include "AnimatorOperationProbe.h"
 #include "RuntimeResourceApi.h"
 #include "HumanoidValidation.h"
 #include <iostream>
@@ -139,6 +140,12 @@ int main(int argc,char** argv){if(argc!=2)return 2;auto* runtime=Export(argv[1])
         listener.Stop=true;runtime->Update(.1f);Check(!animator->GetPlaybackState().Playing&&animator->GetIKGoal(GRuntime::AvatarIKGoal::LeftHand).PositionWeight==0,"Stop in IK callback did not cancel safely");
         listener.Stop=false;listener.Destroy=true;Check(animator->Play("Move"),animator->GetLastError());const auto destroyed=first.Object->GetInstanceID();runtime->Update(.1f);Check(!runtime->QueryGameObject(destroyed),"Destroy in IK callback was not safely flushed");runtime->UnregisterListener(&listener);
         auto sync=Make(*scene,resources);GRuntime::AnimatorLayer layer;layer.Name="Sync";layer.SyncedLayerIndex=0;layer.DefaultWeight=.5f;layer.MotionOverrides={{"Move",{Guid,12}}};resources.Controller.Layers.push_back(layer);++resources.Revision;
+        Test::AnimatorOperationProbe probe;
+        Check(runtime->RegisterAnimatorOperationObserver(&probe)&&sync.Animator->Play("Move",0,1)&&
+              sync.Animator->Seek(.1f,1)&&sync.Animator->CrossFade("Move",0,.1f,1)&&
+              probe.Calls.size()==3&&probe.Calls[0].LayerIndex==1&&probe.Calls[1].LayerIndex==1&&
+              probe.Calls[2].LayerIndex==1,"Synchronized layer operation replaced the requested layer with its source");
+        runtime->UnregisterAnimatorOperationObserver(&probe);
         Check(sync.Animator->Play("Move"),sync.Animator->GetLastError());runtime->Update(.4f);Check(Near(sync.Animator->GetPlaybackState(0).NormalizedTime,.4f)&&Near(sync.Animator->GetPlaybackState(1).NormalizedTime,.4f),"Sync did not share source phase");
         Check(sync.Animator->Seek(.25f,1)&&Near(sync.Animator->GetPlaybackState(0).Time,.25f),"Sync Seek did not target owner FSM");
         resources.Controller.Layers[1].SyncedLayerAffectsTiming=true;++resources.Revision;Check(sync.Animator->Play("Move"),sync.Animator->GetLastError());runtime->Update(.3f);Check(Near(sync.Animator->GetPlaybackState().NormalizedTime,.2f),"Sync timing did not lerp source duration with weight");

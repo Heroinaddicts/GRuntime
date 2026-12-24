@@ -8,6 +8,7 @@
 
 namespace GRuntime {
 Runtime::~Runtime() {
+    _AnimatorObservers.clear();
     if(!_ActiveGameModules.empty()) {
         try {
             std::string error;

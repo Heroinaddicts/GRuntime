@@ -36,7 +36,7 @@ GameLogic 工厂通过接收 IGRuntime* 的构造函数创建 Script 和 Module 
 实例借用当前执行会话的 Runtime。脚本工厂在调用构造函数前绑定所属 GameObject。
 构造函数只绑定实例状态。脚本依赖同批装配结果的逻辑放在 OnInitialized，
 模块查找其他模块的逻辑放在 Initialize 或之后的阶段。
-GameLogic 的创建回调显式接收 Runtime 指针。当前 Runtime ABI 为 10，脚本模块 ABI 为 20。场景状态接口新增资源枚举虚方法，宿主和项目动态库须使用匹配的 SDK 重新构建。
+GameLogic 的创建回调显式接收 Runtime 指针。当前 Runtime ABI 为 11，脚本模块 ABI 为 21。动画操作观察接口和播放状态布局已变更，宿主和项目动态库须使用匹配的 SDK 重新构建。
 
 脚本执行域与回调
 每个 Runtime 默认使用 ScriptExecutionDomain::Standalone。宿主在所属线程、执行已停止且 Runtime 空闲时调用 SetScriptExecutionDomain(domain, error)，用 GetScriptExecutionDomain() 查询。非法值、构造或执行期间的设置返回 false 并保留原值。EndExecution 后保留当前选择。
@@ -82,7 +82,8 @@ ReadSceneNodes 按传入 ID 顺序返回独立值。根节点的 ParentID 为零
 空世界复建时先 BeginConstruction，再 CreateScene 并为各节点创建空对象。建立包含场景根在内的源实例 ID 到本地实例 ID 的完整映射。按父子和依赖顺序分批调用 WriteSceneNodes，Animator 先于引用它的蒙皮组件。保留未列出的组件，可省略 Transform 保留本地 TRS。要删除指定实例用 RemoveComponentInstance。场景内已绑定的 FileID 不得变更。重复脚本按声明和来源匹配，本地脚本实例号保留。写入失败时 completed 表示完整成功的前缀，当前节点可能已变更，应销毁候选后再 EndConstruction。
 
 动画播放状态
-GetPlaybackState(layer) 返回当前和目标状态、逻辑秒数、归一化进度、层权重、全局及状态速率、循环和过渡时钟。第零层带控制器参数。GetClipPlaybackState 读取独立片段。ReplaySequence 区分同一动作的重复播放，同步层共享源层序号。Seek、暂停与继续不会递增序号。
+GetPlaybackState(layer) 返回当前和目标状态、逻辑秒数、归一化进度、层权重、全局及状态速率、循环和过渡时钟。第零层带控制器参数。GetClipPlaybackState 读取独立片段。
+RegisterAnimatorOperationObserver 在属主线程逐次报告显式成功调用，包括同参重播。回调中只读当次结果，复制需要保留的值，释放前调用 UnregisterAnimatorOperationObserver。控制器自动推进和恢复不生成显式操作。RestoreClipPlaybackState({}) 可静默退出独立片段。详见 Animation/AnimatorOperations.md。
 在具有相同资源和绑定的目标上先逐层 RestorePlaybackState，最后按需 RestoreClipPlaybackState。恢复逻辑时钟不补发历史通知和根运动。已中断过渡的冻结姿态、IK、已累积运动和已发事件不属于播放时钟。通过 RuntimePropertyChange::AnimationPlayback 观察播放、参数和时钟变化，通知在现有属性事件边界合并。
 
 所有权与节点树

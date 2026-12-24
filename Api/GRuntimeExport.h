@@ -46,7 +46,7 @@ extern "C" GRUNTIME_API GRuntime::IGRuntime*
 
 namespace GRuntime {
     // Bump when a public C++ layout or calling contract changes. Unversioned SDKs predate 1.
-    inline constexpr unsigned RuntimeABIVersion = 10;
+    inline constexpr unsigned RuntimeABIVersion = 11;
 }
 
 #if !defined(GRUNTIME_STATIC_LINK)

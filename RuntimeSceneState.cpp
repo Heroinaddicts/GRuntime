@@ -287,6 +287,14 @@ bool Runtime::WriteSceneNodes(IScene* scene,std::span<const SceneNodeState> node
                     checkLive();
                 } else if(collider&&item)ScenePhysicsDocument::Apply(data,*item);
                 else {
+                    // Document restoration writes authored speed and loop via
+                    // their public setters. Do not suppress a script's own calls.
+                    struct RestoreScope {
+                        const IGameObject*& Slot;
+                        const IGameObject* Prior;
+                        ~RestoreScope(){Slot=Prior;}
+                    } scope{_RestoringAnimatorSettings,_RestoringAnimatorSettings};
+                    if(record.Type=="GRuntime.Animator")_RestoringAnimatorSettings=object;
                     if(!SceneDocument::RestoreComponent(data,*object,*this,error))throw std::runtime_error(record.Type+" "+error);
                     item=find();
                 }

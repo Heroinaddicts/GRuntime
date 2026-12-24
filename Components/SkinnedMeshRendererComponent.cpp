@@ -1,4 +1,5 @@
 #include "SkinnedMeshRendererComponent.h"
+#include "AnimatorComponent.h"
 #include "ComponentFactory.h"
 #include "GameObject.h"
 #include "RuntimeMath.h"
@@ -7,6 +8,10 @@
 #include <cstring>
 #if defined(__SSE2__) || defined(_M_X64)
 #include <emmintrin.h>
+#elif defined(_M_ARM64) && !defined(__clang__)
+#include <arm64_neon.h>
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
 #endif
 namespace GRuntime {
 namespace {
@@ -26,6 +31,20 @@ bool IsFiniteSkinPose(std::span<const Mat4> matrices) {
         const auto invalid=_mm_or_si128(_mm_or_si128(badExponent(0),badExponent(4)),
             _mm_or_si128(badExponent(8),badExponent(12)));
         if(_mm_movemask_epi8(invalid))return false;
+    }
+    return true;
+#elif (defined(_M_ARM64) && !defined(__clang__)) || (defined(__aarch64__) && defined(__ARM_NEON))
+    // Removing the sign gives ordered IEEE-754 magnitudes. A maximum at
+    // or above +Inf rejects every infinity and NaN, including negative NaNs.
+    const auto magnitude=vdupq_n_u32(0x7fffffffu);
+    const auto load=[&](const float* values) {
+        return vandq_u32(vreinterpretq_u32_f32(vld1q_f32(values)),magnitude);
+    };
+    for(const auto& matrix:matrices) {
+        const auto* p=matrix.Data;
+        const auto lo=vmaxq_u32(load(p),load(p+4));
+        const auto hi=vmaxq_u32(load(p+8),load(p+12));
+        if(vmaxvq_u32(vmaxq_u32(lo,hi))>=0x7f800000u)return false;
     }
     return true;
 #else
@@ -82,8 +101,18 @@ bool SkinnedMeshRendererComponent::BuildSkinMatrices(const std::vector<SkinBindi
     };
     Mat4d inverse;if(!RuntimeMath::TryInverseAffine(worldMatrix(*_GameObject),inverse)){error="SkinnedMeshRenderer transform is singular";return false;}
     output.reserve(bones.size());
-    for(const auto& bone:bones){std::uint64_t id=0;if(!animator->ResolveBone(bone.NodePath,id)){output.clear();error="Skin bone is missing: "+bone.NodePath;return false;}
-        auto* node=runtime.Find(id);if(!runtime.IsUsable(node)){output.clear();error="Skin bone was destroyed";return false;}
+    const auto* builtin=dynamic_cast<const AnimatorComponent*>(animator);
+    std::size_t cursor=0;
+    for(const auto& bone:bones){
+        GameObjectState* node=nullptr;
+        std::uint64_t id=0;
+        if(builtin)node=builtin->ResolveBoundNode(*state,bone.NodePath,cursor);
+        const bool resolved=builtin?node!=nullptr:animator->ResolveBone(bone.NodePath,id);
+        if(!resolved){
+            output.clear();error="Skin bone is missing: "+bone.NodePath;return false;
+        }
+        if(!builtin)node=runtime.Find(id);
+        if(!runtime.IsUsable(node)){output.clear();error="Skin bone was destroyed";return false;}
         Mat4 matrix;
         if(!RuntimeMath::TryNarrow(inverse*worldMatrix(*node->Object)*bone.InverseBindMatrix,matrix)){output.clear();error="Skin matrix is not finite";return false;}output.push_back(matrix);
     }return true;

@@ -1,4 +1,5 @@
 #include "GRuntimeExport.h"
+#include "AnimatorOperationProbe.h"
 #include "RuntimeResourceApi.h"
 #include "RuntimeSceneStateApi.h"
 #include "RuntimePropertyObserver.h"
@@ -39,6 +40,8 @@ public:
         Check(Target&&Target==_GameObject->FindChild("Target"),"Prefab OnCreate has an unresolved/cross-instance reference");
         Check(Target->GetTransform()->GetLocalPosition().X==3,"Prefab OnCreate ran before authored child properties");
         Check(_GameObject->GetComponent<GRuntime::IImageComponent>(),"Prefab OnCreate ran before all components existed");
+        auto* animator=_GameObject->GetComponent<GRuntime::IAnimatorComponent>();
+        Check(animator&&animator->SetSpeed(animator->GetSpeed()),"Explicit OnCreate operation failed");
     }
     void OnInitialized(GRuntime::IGRuntime*)override {
         ++Initialized;
@@ -182,17 +185,25 @@ void CheckInStep(GRuntime::IGRuntime& runtime,Provider& provider) {
     auto* owner=scene->CreateGameObject("Driver");
     Check(runtime.AddScriptComponent(owner,"assembly-probe",Source,1,error)&&runtime.BeginExecution(error),error);
     auto* script=owner->GetComponent<AssemblyProbe>();Check(script,"Driver not active");
+    Test::AnimatorOperationProbe playback;
+    Check(runtime.RegisterAnimatorOperationObserver(&playback),"Cannot observe prefab playback");
     runtime.FixedUpdate(.02f);
     Check(script->Runs==1&&script->Failure.empty()&&script->Spawned,script->Failure);
     auto* root=runtime.QueryGameObject(script->Spawned);
     Check(root&&root->GetTransform()->GetLocalPosition().X==17&&root->GetChildCount()==1&&
           Created==1&&Initialized==1,"Incorrect initial state or double activation");
-    bool rejected=false;
+    Check(playback.Calls.size()==1&&playback.Calls.front().Kind==AnimatorOperationKind::SetSpeed&&
+          playback.Calls.front().ObjectID==root->GetInstanceID(),
+          "Prefab settings generated commands or silenced the first explicit OnCreate operation");
+    runtime.UnregisterAnimatorOperationObserver(&playback);
+    bool rejected=false,observerRejected=false;
     std::thread foreign([&]{
+        observerRejected=!runtime.RegisterAnimatorOperationObserver(&playback);
         std::vector<PrefabObjectMapping> mapping;std::string detail;
         rejected=!runtime.InstantiatePrefabData(scene,provider.Data,nullptr,mapping,detail)&&!detail.empty();
     });
     foreign.join();Check(rejected,"Cross-thread assembly accepted");
+    Check(observerRejected,"Observer accepted registration off the world owner thread");
     std::vector<PrefabObjectMapping> mapping;
     scene->ForeachChild([&](IGameObject*) {
         Check(!runtime.InstantiatePrefabData(scene,provider.Data,nullptr,mapping,error),"Traversal allowed assembly");

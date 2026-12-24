@@ -73,28 +73,44 @@ bool AnimatorComponent::ApplyClipPlayback(AnimationClipPlaybackState& playback){
 }
 
 bool AnimatorComponent::PlayClip(const ResourceReference& clip,float seconds,float speed,bool loop){
+    if(_Owner.IsDispatchingAnimatorOperation())return false;
     if(clip.Guid.empty()||!clip.LocalID||!std::isfinite(seconds)||seconds<0||!std::isfinite(speed)||speed<0){_Error="Invalid direct Clip playback settings";return false;}
     AnimationClipPlaybackState next;next.Clip=clip;next.Active=true;next.Playing=true;next.Loop=loop;next.Time=seconds;next.Speed=speed;
     if(!ApplyClipPlayback(next))return false;
-    next.ReplaySequence=++_ReplaySequence;
-    ++_SignalVersion;_ClipPlayback=next;_Playing=false;_Stopped=true;PlaybackChanged();return true;
+    ++_SignalVersion;_ClipPlayback=next;_Playing=false;_Stopped=true;PlaybackChanged();
+    _Owner.ReportAnimatorOperation(*this,AnimatorOperationKind::PlayClip,[&](auto& op){
+        op.Clip=clip;op.Seconds=seconds;op.Speed=speed;op.Loop=loop;
+    });
+    return true;
 }
 
 bool AnimatorComponent::SetClipPlaybackPlaying(bool playing){
+    if(_Owner.IsDispatchingAnimatorOperation())return false;
     if(!_ClipPlayback.Active){_Error="No direct Clip playback is active";return false;}
     auto next=_ClipPlayback;
     if(!ApplyClipPlayback(next))return false;
-    next.Playing=playing;_ClipPlayback=next;++_SignalVersion;PlaybackChanged();return true;
+    next.Playing=playing;_ClipPlayback=next;++_SignalVersion;PlaybackChanged();
+    _Owner.ReportAnimatorOperation(*this,AnimatorOperationKind::SetClipPlaybackPlaying,[&](auto& op){op.Playing=playing;});
+    return true;
 }
 
 bool AnimatorComponent::SeekClip(float seconds){
+    if(_Owner.IsDispatchingAnimatorOperation())return false;
     if(!_ClipPlayback.Active||!std::isfinite(seconds)||seconds<0){_Error="Invalid direct Clip seek time";return false;}
     auto next=_ClipPlayback;next.Time=seconds;
     if(!ApplyClipPlayback(next))return false;
-    _ClipPlayback=next;++_SignalVersion;PlaybackChanged();return true;
+    _ClipPlayback=next;++_SignalVersion;PlaybackChanged();
+    _Owner.ReportAnimatorOperation(*this,AnimatorOperationKind::SeekClip,[&](auto& op){op.Seconds=seconds;});
+    return true;
 }
 
 void AnimatorComponent::StopClip(){
+    if(_Owner.IsDispatchingAnimatorOperation())return;
+    StopClipInternal();
+    _Owner.ReportAnimatorOperation(*this,AnimatorOperationKind::StopClip);
+}
+
+void AnimatorComponent::StopClipInternal(){
     if(!_ClipPlayback.Active)return;
     _ClipPlayback={};_Playing=false;_Stopped=true;++_SignalVersion;
     PlaybackChanged();
@@ -119,6 +135,6 @@ void AnimatorComponent::UpdateClipPlayback(float delta){
         if(next.Time!=_ClipPlayback.Time||next.Playing!=_ClipPlayback.Playing)PlaybackChanged();
         _ClipPlayback=next;return;
     }
-    const std::string error=_Error;StopClip();_Error=error;
+    const std::string error=_Error;StopClipInternal();_Error=error;
 }
 }

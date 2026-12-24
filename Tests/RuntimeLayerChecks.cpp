@@ -1,4 +1,5 @@
 #include "GRuntimeExport.h"
+#include "AnimatorOperationProbe.h"
 #include "RuntimeResourceApi.h"
 #include <cmath>
 #include <iostream>
@@ -72,10 +73,16 @@ int main(int argc,char** argv){
         Check(animator->GetLayerCount()==2&&animator->GetLayerName(1)=="Upper","Layer names/count missing");
         Check(Near(first.Arm->GetTransform()->GetLocalMatrix()(0,3),7)&&Near(first.Hand->GetTransform()->GetLocalMatrix()(0,3),8)&&Near(first.Leg->GetTransform()->GetLocalMatrix()(0,3),4),"Override mask failed Parent inheritance or lower-body preservation");
         Check(resources.MaskLoads==1&&resources.ControllerLoads==1,"Immutable masks/controllers were not shared");
+        Test::AnimatorOperationProbe probe;
+        Check(runtime->RegisterAnimatorOperationObserver(&probe),"Cannot observe layers");
         Check(!animator->SetLayerWeight(0,1)&&!animator->SetLayerWeight(1,-1)&&!animator->SetLayerWeight(1,2)&&!animator->Play("Idle",0,2),"Invalid layer API input accepted");
         runtime->Update(0);listener.Changes=0;Check(animator->SetLayerWeight(1,0),"Cannot mute upper layer");
         Check(Near(first.Arm->GetTransform()->GetLocalMatrix()(0,3),2)&&Near(second.Arm->GetTransform()->GetLocalMatrix()(0,3),7),"Layer weights leak across Animator instances");
-        Check(animator->SetLayerWeight(1,.5f)&&animator->Seek(.1f,0)&&animator->Seek(.8f,1),"Layer seek failed");
+        Check(animator->SetLayerWeight(1,.5f)&&animator->SetLayerWeight(1,.5f)&&animator->Seek(.1f,0)&&animator->Seek(.8f,1),"Layer seek failed");
+        Check(probe.Calls.size()==5&&probe.Calls[1].Kind==GRuntime::AnimatorOperationKind::SetLayerWeight&&
+              probe.Calls[2].LayerIndex==1&&Near(probe.Calls[2].Weight,.5f)&&probe.Calls[4].LayerIndex==1,
+              "Layer operation lost repeated weight or requested layer");
+        runtime->UnregisterAnimatorOperationObserver(&probe);
         Check(Near(animator->GetPlaybackState().Time,.1f)&&Near(animator->GetPlaybackState(1).Time,.8f),"Layer clocks are shared");
         Check(listener.Changes==0,"Layer preview marked authoring scene dirty");
         Check(animator->Play("Idle",0,1)&&animator->CrossFade("Go",.4f,0,1),"Upper CrossFade failed");runtime->Update(.2f);

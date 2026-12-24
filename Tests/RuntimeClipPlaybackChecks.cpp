@@ -1,4 +1,5 @@
 #include "GRuntimeExport.h"
+#include "AnimatorOperationProbe.h"
 #include "RuntimeResourceApi.h"
 #include <algorithm>
 #include <chrono>
@@ -154,13 +155,20 @@ int main(int argc,char** argv){
         Check(animator->Play("Idle",.5f)&&animator->SetTrigger("Go"),animator->GetLastError());runtime->Update(0);animator->Pause();
         const auto original=animator->GetPlaybackState();const auto controller=animator->GetController(),defaultClip=animator->GetDefaultClip();
         Listener listener;runtime->RegisterListener(&listener);
+        using Kind=GRuntime::AnimatorOperationKind;
+        Test::AnimatorOperationProbe probe;
+        std::vector<GRuntime::AnimationClipPlaybackState> results;
+        probe.Read=[&](const auto&){results.push_back(animator->GetClipPlaybackState());};
+        Check(runtime->RegisterAnimatorOperationObserver(&probe),"Cannot observe direct clips");
         Check(animator->PlayClip({Guid,2},.25f),animator->GetLastError());runtime->Update(.25f);
         const auto snapshot=animator->GetClipPlaybackState();
-        Check(snapshot.ReplaySequence&&animator->PlayClip({Guid,2},.25f)&&
-              animator->GetClipPlaybackState().ReplaySequence>snapshot.ReplaySequence&&
-              animator->RestoreClipPlaybackState(snapshot)&&
-              animator->GetClipPlaybackState().ReplaySequence==snapshot.ReplaySequence,
-              "Direct clip replay/restore identity lost");
+        Check(animator->PlayClip({Guid,2},.25f)&&probe.Calls.size()==2&&results.size()==2&&
+              probe.Calls[0].Kind==Kind::PlayClip&&probe.Calls[1].Kind==Kind::PlayClip&&
+              probe.Calls[0].Clip==snapshot.Clip&&Near(probe.Calls[1].Seconds,.25f)&&
+              Near(results[0].Time,.25f)&&Near(results[1].Time,.25f)&&
+              animator->RestoreClipPlaybackState({})&&!animator->GetClipPlaybackState().Active&&
+              animator->RestoreClipPlaybackState(snapshot)&&probe.Calls.size()==2,
+              "Repeated clip starts or silent clip restoration lost");
         Check(Near(Position(model),22),"AnyState transition overrode direct Clip");
         auto playback=animator->GetClipPlaybackState();Check(playback.Active&&playback.Playing&&Near(playback.Time,.5f),"Direct Clip clock did not advance");
         const auto frozen=animator->GetPlaybackState();double parameter=0;
@@ -176,7 +184,17 @@ int main(int argc,char** argv){
         Check(animator->GetController()==controller&&animator->GetDefaultClip()==defaultClip&&animator->GetLoop()&&Near(animator->GetSpeed(),1),"Direct Clip changed authored settings");
         Check(listener.Changes==0&&listener.Animations==0&&listener.IK==0&&listener.Root==0,"Direct Clip emitted authoring/gameplay callbacks");
         animator->StopClip();runtime->Update(.5f);Check(!animator->GetClipPlaybackState().Active&&Near(Position(model),7),"StopClip failed to restore authoring pose and freeze Controller");
+        Check(probe.Calls.size()==7&&probe.Calls[2].Kind==Kind::SetClipPlaybackPlaying&&!probe.Calls[2].Playing&&
+              probe.Calls[3].Kind==Kind::SeekClip&&Near(probe.Calls[3].Seconds,.8f)&&
+              !probe.Calls[4].Loop&&Near(probe.Calls[4].Speed,2)&&probe.Calls[5].Loop&&
+              probe.Calls[6].Kind==Kind::StopClip&&!results.back().Active,
+              "Invalid call, natural end or loop generated a spurious operation");
         animator->Resume();runtime->Update(0);Check(!animator->GetClipPlaybackState().Active&&Near(Position(model),2),"Controller cannot resume after Clip playback");animator->Stop();
+        Check(animator->PlayClip({Guid,2},1.25f)&&Near(probe.Calls.back().Seconds,1.25f)&&
+              Near(results.back().Time,.25f)&&animator->Play("Idle")&&probe.Calls.size()==11&&
+              probe.Calls.back().Kind==Kind::Play&&!results.back().Active,
+              "Switching playback modes reported internal calls or lost raw clip time");
+        runtime->UnregisterAnimatorOperationObserver(&probe);
         const int controllerLoads=resources.ControllerLoads;auto standalone=Make(*scene,false);
         Check(standalone.Animator->PlayClip({Guid,2},.25f),standalone.Animator->GetLastError());runtime->Update(.25f);
         Check(Near(Position(standalone),22)&&resources.ControllerLoads==controllerLoads,"Clip-only playback required Controller or DefaultClip");

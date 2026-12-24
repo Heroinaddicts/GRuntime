@@ -63,6 +63,7 @@ namespace GRuntime {
     class GRUNTIME_PUBLIC_TYPE ITransformComponent;
     class GRUNTIME_PUBLIC_TYPE ICameraComponent;
     class GRUNTIME_PUBLIC_TYPE IGRuntime;
+    class GRUNTIME_PUBLIC_TYPE IRuntimeAnimatorOperationObserver;
 
     class GRUNTIME_PUBLIC_TYPE IComponent : IObject {
     public:
@@ -909,6 +910,10 @@ namespace GRuntime {
             command.Enabled=enabled;
             return SendInputOutput(command);
         }
+        // Owner thread, borrowed until unregistered. Null, duplicate and
+        // shutdown registrations fail. Unregister before unloading the observer.
+        virtual bool RegisterAnimatorOperationObserver(IRuntimeAnimatorOperationObserver*) = 0;
+        virtual void UnregisterAnimatorOperationObserver(IRuntimeAnimatorOperationObserver*) = 0;
     };
 
 }

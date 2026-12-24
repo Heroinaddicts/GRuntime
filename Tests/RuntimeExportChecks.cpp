@@ -4,8 +4,10 @@
 #include <type_traits>
 #include <vector>
 
-static_assert(GRuntime::RuntimeABIVersion >= 10, "Scene component resource collection requires Runtime ABI 10");
-static_assert(GRuntime::ScriptModuleABIVersion >= 20, "Script access to playback state requires module ABI 20");
+static_assert(GRuntime::RuntimeABIVersion >= 11, "Animator operation observation requires Runtime ABI 11");
+static_assert(GRuntime::ScriptModuleABIVersion >= 21, "Animator state layout requires module ABI 21");
+static_assert(std::is_same_v<decltype(&GRuntime::IGRuntime::RegisterAnimatorOperationObserver),
+    bool (GRuntime::IGRuntime::*)(GRuntime::IRuntimeAnimatorOperationObserver*)>);
 
 GRuntime::IGRuntime* LoadFromOtherTranslationUnit(const std::string& path);
 

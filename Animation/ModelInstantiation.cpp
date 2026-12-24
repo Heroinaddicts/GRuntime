@@ -1,5 +1,6 @@
 #include "GRuntime.h"
 #include "GameObject.h"
+#include "Components/AnimatorComponent.h"
 #include "AnimationSampling.h"
 #include "RuntimeMath.h"
 #include <algorithm>
@@ -8,7 +9,10 @@
 namespace GRuntime {
 void Runtime::SetResourceProvider(IRuntimeResourceProvider* provider){
     if(provider==_AnimationResources.GetProvider()||IsExecuting())return;
-    for(const auto& entry:_Nodes)if(auto* animator=entry.second->Object->GetComponent<IAnimatorComponent>())animator->Stop();
+    for(const auto& entry:_Nodes)if(auto* animator=entry.second->Object->GetComponent<IAnimatorComponent>()){
+        if(auto* builtin=dynamic_cast<AnimatorComponent*>(animator))builtin->StopInternal();
+        else animator->Stop();
+    }
     _AnimationResources.SetProvider(provider);
 }
 IGameObject* Runtime::InstantiateModel(IScene* scene,const ResourceReference& reference,IGameObject* parent,std::string& error){

@@ -51,14 +51,27 @@ bool AnimatorComponent::StartTransition(std::uint32_t layerIndex,int state,float
         ExitStates(layerIndex);layer.Current=state;layer.Time=duration*offset;layer.Next=-1;layer.Frozen=false;
         EnterState(layerIndex,layer.Current);
         if(!ApplyPose())return false;
-        Replayed(layerIndex);return true;
+        PlaybackChanged();return true;
     }
     if(layer.Next>=0){for(std::uint32_t synced=0;synced<_Layers.size();++synced)if(_ControllerData->Layers[synced].SyncedLayerIndex==int(layerIndex)){auto& item=_Layers[synced];item.FrozenPose=item.Pose;item.FrozenCoverage=item.PoseCoverage;item.Frozen=!item.FrozenPose.empty();}
         ExitState(layerIndex,layer.Next);layer.FrozenPose=layer.Pose;layer.FrozenCoverage=layer.PoseCoverage;layer.Frozen=!layer.FrozenPose.empty();}
     layer.Next=state;layer.NextTime=duration*offset;layer.TransitionSeconds=seconds;layer.TransitionElapsed=0;
-    EnterState(layerIndex,layer.Current);EnterState(layerIndex,layer.Next);Replayed(layerIndex);return true;
+    EnterState(layerIndex,layer.Current);EnterState(layerIndex,layer.Next);PlaybackChanged();return true;
 }
-bool AnimatorComponent::CrossFade(const std::string& name,float seconds,float offset,std::uint32_t layerIndex){if(!std::isfinite(seconds)||seconds<0||!std::isfinite(offset)||offset<0||!Ensure()||layerIndex>=_Layers.size())return false;StopClip();layerIndex=SourceLayer(layerIndex);const int state=StateIndex(layerIndex,name);if(state<0){_Error="Animator state does not exist: "+name;return false;}if(!StartTransition(layerIndex,state,seconds,offset))return false;SynchronizeLayers(layerIndex);_Playing=true;_Stopped=false;return true;}
+bool AnimatorComponent::CrossFade(const std::string& name,float seconds,float offset,std::uint32_t layerIndex){
+    if(_Owner.IsDispatchingAnimatorOperation()||!std::isfinite(seconds)||seconds<0||!std::isfinite(offset)||offset<0||
+       !Ensure()||layerIndex>=_Layers.size())return false;
+    StopClipInternal();
+    const auto source=SourceLayer(layerIndex);
+    const int state=StateIndex(source,name);
+    if(state<0){_Error="Animator state does not exist: "+name;return false;}
+    if(!StartTransition(source,state,seconds,offset))return false;
+    SynchronizeLayers(source);_Playing=true;_Stopped=false;
+    _Owner.ReportAnimatorOperation(*this,AnimatorOperationKind::CrossFade,[&](auto& op){
+        op.Name=name;op.Seconds=seconds;op.NormalizedTime=offset;op.LayerIndex=layerIndex;
+    });
+    return true;
+}
 bool AnimatorComponent::Conditions(const AnimatorTransition& transition)const{
     for(const auto& c:transition.Conditions){const auto p=_Parameters.find(c.Parameter);if(p==_Parameters.end())return false;const auto value=p->second;bool pass=false;switch(c.Compare){case AnimatorCompare::Greater:pass=value>c.Value;break;case AnimatorCompare::Less:pass=value<c.Value;break;case AnimatorCompare::Equal:pass=value==c.Value;break;case AnimatorCompare::NotEqual:pass=value!=c.Value;break;case AnimatorCompare::If:pass=value!=0;break;case AnimatorCompare::IfNot:pass=value==0;break;}if(!pass)return false;}return true;
 }

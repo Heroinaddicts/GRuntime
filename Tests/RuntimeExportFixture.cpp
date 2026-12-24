@@ -19,6 +19,8 @@ public:
     GRuntime::RuntimeProjectSettings Settings;
     bool RegisterListener(GRuntime::IRuntimeListener*) override { return false; }
     void UnregisterListener(GRuntime::IRuntimeListener*) override {}
+    bool RegisterAnimatorOperationObserver(GRuntime::IRuntimeAnimatorOperationObserver*) override { return false; }
+    void UnregisterAnimatorOperationObserver(GRuntime::IRuntimeAnimatorOperationObserver*) override {}
     bool IsExecuting() const override { return false; }
     bool BeginConstruction(std::string& error) override { error.clear();return true; }
     bool EndConstruction(std::string& error) override { error.clear();return true; }

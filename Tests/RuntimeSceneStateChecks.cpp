@@ -1,4 +1,5 @@
 #include "GRuntimeExport.h"
+#include "AnimatorOperationProbe.h"
 #include "RuntimePropertyObserver.h"
 #include "RuntimeResourceApi.h"
 #include "RuntimeSceneStateApi.h"
@@ -256,11 +257,17 @@ void Run(IGRuntime& runtime,Provider& provider) {
     std::map<ID,ID> map{{ids[0],scene->GetInstanceID()},{rootID,owner->GetInstanceID()},{boneID,child->GetInstanceID()}};
     std::size_t completed=7;
     Check(!api.WriteSceneNodes(scene,nodes,map,completed,error)&&!completed,"Write escaped construction");
+    Test::AnimatorOperationProbe playback;
+    Check(runtime.RegisterAnimatorOperationObserver(&playback),"Cannot observe scene restoration");
     Check(runtime.BeginConstruction(error),error);
     const auto values=std::span<const SceneNodeState>(nodes);
     Check(api.WriteSceneNodes(scene,values.first(2),map,completed,error)&&completed==2,error);
     Check(api.WriteSceneNodes(scene,values.last(1),map,completed,error)&&completed==1,error);
     Check(api.WriteSceneNodes(scene,values.subspan(1,1),map,completed,error)&&completed==1,error);
+    Check(playback.Calls.empty()&&owner->GetComponent<IAnimatorComponent>()->SetSpeed(1)&&
+          playback.Calls.size()==1&&playback.Calls.front().Kind==AnimatorOperationKind::SetSpeed,
+          "Scene restoration emitted operations or muted explicit calls inside construction");
+    runtime.UnregisterAnimatorOperationObserver(&playback);
     Check(runtime.EndConstruction(error),error);
     Check(owner->GetName()=="Root"&&child->Parent()==owner&&owner->GetTransform()->GetLocalPosition().X==1.25&&
           runtime.QuerySceneComponentByFileID(scene,301)==owner->GetTransform()&&

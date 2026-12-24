@@ -4,6 +4,37 @@
 #include <span>
 
 namespace GRuntime {
+// A successful explicit call, including repeated equal arguments. Controller
+// evaluation, internal delegation and restoring a snapshot emit no operation.
+enum class AnimatorOperationKind {
+    Play, PlayClip, CrossFade, Pause, Resume, Stop, Seek,
+    SetSpeed, SetLoop, SetLayerWeight,
+    SetFloat, SetInt, SetBool, SetTrigger, ResetTrigger,
+    SetClipPlaybackPlaying, SeekClip, StopClip
+};
+
+struct AnimatorOperation {
+    AnimatorOperationKind Kind{};
+    // Local instance IDs at commit. A detached object has SceneID zero.
+    std::uint64_t SceneID{}, ObjectID{}, ComponentInstanceID{};
+    std::uint32_t LayerIndex{};
+    // State or parameter name. Keep the requested layer and input times.
+    std::string Name;
+    ResourceReference Clip;
+    float Seconds{}, NormalizedTime{}, Speed{1}, Weight{};
+    double Value{}; // SetFloat, SetInt or SetBool (0/1). Triggers use Name only.
+    bool Loop{}, Playing{};
+};
+
+class GRUNTIME_PUBLIC_TYPE IRuntimeAnimatorOperationObserver {
+public:
+    virtual ~IRuntimeAnimatorOperationObserver() = default;
+    // Owner thread, synchronously after commit. Query results or copy the
+    // value here. Do not mutate components or the world in this callback.
+    // May unregister. The reference expires on return.
+    virtual void OnAnimatorOperation(const AnimatorOperation&) = 0;
+};
+
 class GRUNTIME_PUBLIC_TYPE IAnimatorComponent : public IComponent {
 public:
     // Target human profile, authored in the scene. Empty means Generic animation.
@@ -68,10 +99,11 @@ public:
     // Restore authoring transforms and leave the Controller paused until Play/Resume.
     virtual void StopClip() = 0;
     virtual AnimationClipPlaybackState GetClipPlaybackState() const = 0;
-    // Apply one layer's logical clocks, weight, shared speed/loop and replay
-    // identity, without firing markers or root motion. Apply only to matching
+    // Apply one layer's logical clocks, weight and shared speed/loop without
+    // operations, markers or root motion. Apply only to matching
     // controller definitions. Synchronized layers share the source clock.
     virtual bool RestorePlaybackState(const AnimatorPlaybackState&) {return false;}
+    // An inactive value, including {}, silently leaves direct clip playback.
     virtual bool RestoreClipPlaybackState(const AnimationClipPlaybackState&) {return false;}
 protected:
     using IComponent::IComponent;
