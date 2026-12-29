@@ -14,10 +14,15 @@ class RuntimePhysicsSystem {
     RuntimePhysicsSystem(Runtime &runtime, GPhysics::PhysicsBackend backend) : _Runtime(runtime), _Backend(backend) {}
     ~RuntimePhysicsSystem();
     bool Prepare(std::string &error);
-    bool Step(float deltaSeconds, std::string &error);
+    struct StepFailure {
+        uint64_t SceneID = 0;
+        std::string Detail;
+    };
+    bool Step(float deltaSeconds, StepFailure &failure);
     void PublishPresentation(float alpha,bool collapseHistory);
     void ResetPresentation(uint64_t scene,const GameObjectState* subtree);
     void Reset();
+    void ForgetScene(uint64_t scene);
     void InvalidateScene(uint64_t scene, const GameObjectState &object, SceneNodeEventType type);
     void InvalidateTransform(uint64_t scene, uint64_t object);
     bool Sweep(const IScene &, const RigidbodyComponent &, Vector3d displacement, double &safeFraction,
@@ -28,6 +33,7 @@ class RuntimePhysicsSystem {
                    const PhysicsQuerySettings &, std::string &);
 
   private:
+    friend struct PhysicsStorageInspection;
     struct BodyRecord {
         GPhysics::BodySettings Description;
         uint64_t ComponentID = 0, ConfigurationRevision = 0, TransformRevision = 0;
@@ -85,6 +91,8 @@ class RuntimePhysicsSystem {
     bool AppendMeshCollider(BodyRequest &,MeshColliderComponent &,GPhysics::Shape &,const Mat4 &,std::string &);
     Runtime &_Runtime;
     const GPhysics::PhysicsBackend _Backend;
+    StepFailure _Stopped;
+    bool SessionReady(std::string &error) const;
     GPhysics::MeshCookCache _CookedMeshes;
     std::map<uint64_t, SceneWorld *> _Worlds;
     std::map<std::tuple<uint64_t, uint64_t, uint64_t>, uint64_t> _ColliderKeys;
@@ -110,6 +118,5 @@ class RuntimePhysicsSystem {
     bool AppendCollider(BodyRequest &, PhysicsColliderState &, PrimitiveFrameCache &, std::string &);
     bool PublishTransforms(SceneWorld &, bool completedStep,std::string &);
     void Dispatch(const std::vector<GPhysics::Contact> &);
-    void ForgetMissingScenes();
 };
 } // namespace GRuntime

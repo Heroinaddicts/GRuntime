@@ -47,6 +47,7 @@ bool Runtime::ParkAuthoringScenes(const std::vector<std::uint64_t>& sceneIDs,std
         _ParkedScenes.swap(parked);
         _PendingInitializations.swap(remainingInitializations);
         _ParkedInitializations.swap(parkedInitializations);
+        for(auto* scene:_ParkedScenes)ReleasePhysicsScene(scene->GetInstanceID());
         return true;
     } catch(const std::exception& exception) {error=exception.what();}
       catch(...) {error="Cannot prepare authoring-scene parking";}

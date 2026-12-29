@@ -100,24 +100,25 @@ void Runtime::PresentPhysicsTransforms(float alpha,bool collapseHistory) {
 void Runtime::ResetPhysicsPresentation(std::uint64_t scene,const GameObjectState* subtree) {
     if(_PhysicsSystem)_PhysicsSystem->ResetPresentation(scene,subtree);
 }
+void Runtime::ReleasePhysicsScene(std::uint64_t scene) {
+    if (_PhysicsSystem) _PhysicsSystem->ForgetScene(scene);
+}
 bool Runtime::StepPhysics(float delta) {
     if (!_ScriptExecutionEnabled)
         return false;
-    std::string error;
+    RuntimePhysicsSystem::StepFailure failure;
     RuntimeOperation operation(*this);
-    const bool success = EnsurePhysicsSystem(error) && _PhysicsSystem->Step(delta, error);
-    if (!success && error != _LastPhysicsError) {
-        _LastPhysicsError = error;
-        for (Scene *scene : _Scenes) {
-            SceneNodeEvent event;
-            event.Type = SceneNodeEventType::OperationFailed;
-            event.SceneID = scene->GetInstanceID();
-            event.ObjectID = event.SceneID;
-            event.ComponentType = "GRuntime.Physics";
-            event.Error = error;
-            _Events.push_back({++_EventSequence, std::move(event)});
-        }
-    } else if (error.empty())
+    const bool success = EnsurePhysicsSystem(failure.Detail) && _PhysicsSystem->Step(delta, failure);
+    if (!success && failure.Detail != _LastPhysicsError) {
+        _LastPhysicsError = failure.Detail;
+        SceneNodeEvent event;
+        event.Type = SceneNodeEventType::OperationFailed;
+        event.SceneID = failure.SceneID;
+        event.ObjectID = event.SceneID;
+        event.ComponentType = "GRuntime.Physics";
+        event.Error = std::move(failure.Detail);
+        _Events.push_back({++_EventSequence, std::move(event)});
+    } else if (success)
         _LastPhysicsError.clear();
     // Repeated diagnostics are coalesced, but every step has its own result.
     return success;

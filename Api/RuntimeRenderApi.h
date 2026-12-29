@@ -243,7 +243,9 @@ public:
 // window is destroyed. Recreate the viewport after a native handle replacement.
 class IRuntimeViewport : public IRuntimeRenderer {
 public:
-    // Readback is available for offscreen instances only; tightly packed RGBA8.
+    // Tightly packed RGBA8 after a successful offscreen submission, including
+    // clear-only frames. A new Render attempt or successful Resize invalidates
+    // the previous image. Failure clears pixels and reports the reason.
     virtual bool ReadPixels(std::vector<std::uint8_t>& pixels, std::string& error) = 0;
     // Zero dimensions suspend an offscreen viewport; no scene/camera is rendered.
     virtual bool Resize(std::uint32_t width, std::uint32_t height, std::string& error) = 0;

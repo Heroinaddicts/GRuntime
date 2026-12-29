@@ -843,6 +843,7 @@ private:
     RenderStatistics _Statistics;
     RenderedCamera _RenderedCamera;
     bool _HasRenderedCamera=false;
+    bool _PixelsReady=false;
     bool _LinearCaptureReady=false;
     StaticFlags _ObjectRequiredStaticFlags=StaticFlags::None;
     std::string _Error;

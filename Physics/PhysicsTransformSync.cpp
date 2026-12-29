@@ -26,6 +26,21 @@ Quaternion InterpolateRotation(Quaternion previous,Quaternion current,float alph
 }
 bool RuntimePhysicsSystem::PublishTransforms(SceneWorld &world,bool completedStep,std::string &error) {
     // Parents have already been published. No callbacks run between siblings.
+    // Only build a list of the committed prefix on failure. Component eligibility
+    // stays unchanged throughout this pass, including pre-initialization skips.
+    const auto fail = [&](uint64_t failed, const char* reason) {
+        error = std::string(reason) + " (object " + std::to_string(failed) + ", published objects=[";
+        bool first = true;
+        for (const auto& [depth, id] : world.DynamicBodies) {
+            if (id == failed) break;
+            if (!dynamic_cast<RigidbodyComponent*>(ResolveComponent(id, world.Bodies.at(id).ComponentID))) continue;
+            if (!first) error += ", ";
+            error += std::to_string(id);
+            first = false;
+        }
+        error += "])";
+        return false;
+    };
     IGameObject *lastParent = nullptr;
     Mat4d inverse;
     for (const auto &[depth, id] : world.DynamicBodies) {
@@ -35,7 +50,7 @@ bool RuntimePhysicsSystem::PublishTransforms(SceneWorld &world,bool completedSte
             continue;
         GPhysics::BodyState body;
         if (!world.Backend.GetBodyState(id, body))
-            continue;
+            return fail(id, "Cannot read the physics body state for publication");
         auto *object = rigid->GetGameObject();
         auto *transform = dynamic_cast<TransformComponent *>(object->GetTransform());
         const auto position = body.Transform.Position;
@@ -43,15 +58,13 @@ bool RuntimePhysicsSystem::PublishTransforms(SceneWorld &world,bool completedSte
                                              RuntimeRotation(body.Transform.Rotation), record.WorldScale);
         if (auto *parent = object->Parent()) {
             if (parent != lastParent && !RuntimeMath::TryInverseAffine(parent->GetTransform()->GetWorldMatrix(), inverse)) {
-                error = "Cannot publish physics pose through a singular parent transform";
-                return false;
+                return fail(id, "Cannot publish physics pose through a singular parent transform");
             }
             lastParent = parent;
             local = inverse * local;
         }
         if (!transform->SetPhysicsPose(local, rigid->Settings.MotionType == PhysicsMotionType::Dynamic)) {
-            error = "Physics result cannot be represented by this node's local TRS";
-            return false;
+            return fail(id, "Physics result cannot be represented by this node's local TRS");
         }
         rigid->LinearVelocity = RuntimeVector(body.LinearVelocity);
         rigid->AngularVelocity = RuntimeVector(body.AngularVelocity);
@@ -71,6 +84,10 @@ bool RuntimePhysicsSystem::PublishTransforms(SceneWorld &world,bool completedSte
     return true;
 }
 void RuntimePhysicsSystem::PublishPresentation(float alpha,bool collapseHistory) {
+    if (_Stopped.SceneID) {
+        alpha = 1.f;
+        collapseHistory = true;
+    }
     for(const auto& [sceneID,world]:_Worlds) {
         if(!world)continue;
         for(auto& [id,samples]:world->Presentation) {

@@ -415,6 +415,12 @@ int main(int argc,char** argv) {
         runtime=Export(argv[1]);Check(runtime,"Cannot load real Runtime SDK");
         renderer=runtime->CreateOffscreenRenderer(128,128,&provider,error);
         if(!renderer){delete runtime;std::cout<<"SKIP Runtime GPU unavailable: "<<error<<'\n';return 77;}
+        const auto checkUnreadable=[&]{
+            std::vector<std::uint8_t> stale{255};
+            Check(!renderer->ReadPixels(stale,error)&&stale.empty()&&!error.empty(),
+                  "Unsubmitted viewport exposed stale RGBA8 pixels");
+        };
+        checkUnreadable();
         CheckPresentation(*runtime,provider,*renderer);
         Check(!runtime->CreateOffscreenRenderer(128,128,nullptr,error),"Invalid viewport dependencies accepted");
         Check(!runtime->CreateViewport({},&provider,error),"Invalid native window accepted");
@@ -424,6 +430,9 @@ int main(int argc,char** argv) {
         const auto startupPixel=Center(*renderer);
         Check(startupPixel[0]==255&&startupPixel[1]==0&&startupPixel[2]==0&&provider.MeshLoads==0,
             "An empty startup view required a scene or loaded draw resources");
+        auto invalid=startupClear;invalid.DrawScene=true;invalid.Scene=nullptr;
+        Check(!renderer->Render(invalid),"Accepted a missing scene");
+        checkUnreadable();
         auto* scene=runtime->CreateScene("Offscreen scene");auto* object=scene->CreateGameObject("Real triangle");
         auto* mesh=object->AddComponent<GRuntime::IMeshComponent>();
         auto* meshRenderer=object->AddComponent<GRuntime::IMeshRendererComponent>();
@@ -510,6 +519,7 @@ int main(int argc,char** argv) {
         GRuntime::RenderedCamera unavailableCamera;
         Check(!renderer->GetRenderedCamera(unavailableCamera) && !unavailableCamera.Width,"Unavailable view retained a stale pixel camera");
         Check(renderer->Resize(128,128,error),error);
+        checkUnreadable();
         bool rejected=false;scene->ForeachChild([&](GRuntime::IGameObject*) {rejected=!renderer->Render(view);});
         Check(rejected,"Renderer ran from Runtime traversal callback");
         auto* empty=runtime->CreateScene("Grid only");view.Scene=empty;view.DrawGrid=true;view.Camera.Position={0,3,5};

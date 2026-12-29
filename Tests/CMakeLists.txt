@@ -613,14 +613,25 @@ target_link_libraries(RuntimeFramePhaseChecks PRIVATE GRuntime::GRuntime GRHI::G
 add_test(NAME Runtime.FramePhases COMMAND RuntimeFramePhaseChecks)
 set_tests_properties(Runtime.FramePhases PROPERTIES TIMEOUT 30)
 
+foreach(check PhysicsSceneLifetime OffscreenSubmission)
+    add_executable(Runtime${check}Checks Runtime${check}Checks.cpp)
+    target_include_directories(Runtime${check}Checks PRIVATE "${CMAKE_CURRENT_LIST_DIR}/..")
+    target_link_libraries(Runtime${check}Checks PRIVATE GRuntime::GRuntime GRHI::GRHIApi)
+    add_test(NAME Runtime.${check} COMMAND Runtime${check}Checks)
+    set_tests_properties(Runtime.${check} PROPERTIES TIMEOUT 60)
+endforeach()
+target_include_directories(RuntimePhysicsSceneLifetimeChecks PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../../GPhysics")
+
 if(WIN32 AND NOT GRUNTIME_STATIC)
     # These executables link the Runtime DLL directly. Other fixtures call Export
     # with the SDK directory and can run without a process-wide search path.
     set_tests_properties(Runtime.TransformCacheAndSuspendedTicks Runtime.SchedulingAndSceneAssembly
-        Runtime.FramePhases PROPERTIES WORKING_DIRECTORY "$<TARGET_FILE_DIR:GRuntime::GRuntime>")
+        Runtime.FramePhases Runtime.PhysicsSceneLifetime Runtime.OffscreenSubmission
+        PROPERTIES WORKING_DIRECTORY "$<TARGET_FILE_DIR:GRuntime::GRuntime>")
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     # Standalone checks link the imported SDK whose install name uses @rpath.
     set_property(TARGET RuntimeTransformCacheChecks RuntimeSchedulingAndAssemblyChecks RuntimeFramePhaseChecks
+        RuntimePhysicsSceneLifetimeChecks RuntimeOffscreenSubmissionChecks
         APPEND PROPERTY BUILD_RPATH "$<TARGET_FILE_DIR:GRuntime::GRuntime>")
 endif()
 

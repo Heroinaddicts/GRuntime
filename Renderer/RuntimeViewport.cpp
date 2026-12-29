@@ -158,11 +158,13 @@ bool Renderer::Resize(std::uint32_t width,std::uint32_t height,std::string& erro
         next=_Device.CreateTexture(description);
         if(!next){error=_Device.GetLastError();return false;}
     }
-    delete _ColorTarget;_ColorTarget=next;_Statistics={};_RenderedCamera={};_HasRenderedCamera=false;_LinearCaptureReady=false;return true;
+    delete _ColorTarget;_ColorTarget=next;_Statistics={};_RenderedCamera={};
+    _HasRenderedCamera=false;_PixelsReady=false;_LinearCaptureReady=false;return true;
 }
 bool Renderer::ReadPixels(std::vector<std::uint8_t>& pixels,std::string& error) {
     pixels.clear();error.clear();
     if(_Rendering||_Runtime.IsExecuting()||_Runtime.IsShuttingDown()||_Surface||!_ColorTarget){error="Readback requires an idle offscreen viewport with a nonzero extent";return false;}
+    if(!_PixelsReady){error="Readback requires a successfully submitted offscreen frame";return false;}
     if(!_Device.ReadTexture(_ColorTarget,pixels)){pixels.clear();error=_Device.GetLastError();return false;}
     return true;
 }

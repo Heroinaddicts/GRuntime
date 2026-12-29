@@ -1,8 +1,8 @@
 #include "RuntimePhysicsSystem.h"
 #include "Components/TransformComponent.h"
 #include "GameObject.h"
+#include <exception>
 #include <memory>
-#include <set>
 
 namespace GRuntime {
 namespace {
@@ -97,16 +97,19 @@ void RuntimePhysicsSystem::InvalidateTransform(uint64_t scene, uint64_t object) 
     if (found != _Worlds.end() && found->second && found->second->StaticBodiesByTransform.contains(object))
         found->second->DirtyStaticTransforms.insert(object);
 }
-void RuntimePhysicsSystem::ForgetMissingScenes() {
-    std::set<uint64_t> live;
-    for (std::size_t i = 0; i < _Runtime.GetSceneCount(); ++i)
-        live.insert(_Runtime.GetScene(i)->GetInstanceID());
-    for (auto it = _Worlds.begin(); it != _Worlds.end();)
-        if (!live.count(it->first)) {
-            delete it->second;
-            it = _Worlds.erase(it);
-        } else
-            ++it;
+void RuntimePhysicsSystem::ForgetScene(uint64_t scene) {
+    // Called at scene removal, after any active contact batch has returned.
+    // Include keys from failed syncs and colliders removed before the last sync.
+    if (const auto world = _Worlds.find(scene); world != _Worlds.end()) {
+        delete world->second;
+        _Worlds.erase(world);
+    }
+    auto it = _ColliderKeys.lower_bound({scene, 0, 0});
+    while (it != _ColliderKeys.end() && std::get<0>(it->first) == scene) {
+        _MeshShapes.erase(it->second);
+        _Identities.erase(it->second);
+        it = _ColliderKeys.erase(it);
+    }
 }
 RuntimePhysicsSystem::SceneWorld *RuntimePhysicsSystem::EnsureWorld(IScene *scene, std::string &error) {
     auto *&world = _Worlds[scene->GetInstanceID()];
@@ -118,9 +121,14 @@ RuntimePhysicsSystem::SceneWorld *RuntimePhysicsSystem::EnsureWorld(IScene *scen
     }
     return world;
 }
+bool RuntimePhysicsSystem::SessionReady(std::string &error) const {
+    if (!_Stopped.SceneID) return true;
+    error = _Stopped.Detail;
+    return false;
+}
 bool RuntimePhysicsSystem::Prepare(std::string &error) {
     error.clear();
-    ForgetMissingScenes();
+    if (!SessionReady(error)) return false;
     for (std::size_t i = 0; i < _Runtime.GetSceneCount(); ++i) {
         IScene *scene = _Runtime.GetScene(i);
         if (!scene->IsSimulationEnabled())
@@ -132,35 +140,86 @@ bool RuntimePhysicsSystem::Prepare(std::string &error) {
     }
     return true;
 }
-bool RuntimePhysicsSystem::Step(float delta, std::string &error) {
-    error.clear();
-    ForgetMissingScenes();
-    // Step all worlds before entering user code; a callback cannot invalidate
-    // a provider/world while another world is still being iterated.
-    std::vector<GPhysics::Contact> notifications;
+bool RuntimePhysicsSystem::Step(float delta, StepFailure &failure) {
+    if (_Stopped.SceneID) {
+        failure = _Stopped;
+        return false;
+    }
+    failure = {};
+    struct CompletedWorld {
+        uint64_t SceneID;
+        std::vector<GPhysics::Contact> Contacts;
+    };
+    enum class Stage { Initialize, Synchronize, Step, Publish };
+    std::vector<CompletedWorld> completed;
+    completed.reserve(_Runtime.GetSceneCount());
     for (std::size_t i = 0; i < _Runtime.GetSceneCount(); ++i) {
         IScene *scene = _Runtime.GetScene(i);
         if (!scene->IsSimulationEnabled())
             continue;
-        auto *world = EnsureWorld(scene, error);
-        if (!world) return false;
-        if (!Synchronize(scene, *world, delta, error))
-            return false;
-        // A newly changed world still drains backend removals/Exit events once.
-        // Stable static-only pairs cannot generate contacts or moving poses.
-        if(world->DynamicBodies.empty() && !world->BackendNeedsStep)continue;
-        std::vector<GPhysics::Contact> events;
-        if (!world->Backend.Step(delta, events, error) || !PublishTransforms(*world, true, error))
-            return false;
-        world->BackendNeedsStep = false;
-        if (notifications.empty())
-            notifications.swap(events);
-        else
-            notifications.insert(notifications.end(), std::make_move_iterator(events.begin()),
-                                 std::make_move_iterator(events.end()));
+        const auto id = scene->GetInstanceID();
+        std::string error;
+        auto stage = Stage::Initialize;
+        std::vector<GPhysics::Contact> contacts;
+        const auto advance = [&] {
+            auto *world = EnsureWorld(scene, error);
+            if (!world) return false;
+            stage = Stage::Synchronize;
+            if (!Synchronize(scene, *world, delta, error)) return false;
+            // Stable static-only pairs have neither moving poses nor pending exits.
+            if (world->DynamicBodies.empty() && !world->BackendNeedsStep) return true;
+            stage = Stage::Step;
+            if (!world->Backend.Step(delta, contacts, error)) return false;
+            stage = Stage::Publish;
+            if (!PublishTransforms(*world, true, error)) return false;
+            world->BackendNeedsStep = false;
+            completed.push_back({id, std::move(contacts)});
+            return true;
+        };
+        try {
+            if (advance()) continue;
+        } catch (const std::exception &exception) {
+            error = exception.what();
+        } catch (...) {
+            error = "unknown exception";
+        }
+        failure.SceneID = id;
+        auto &detail = failure.Detail;
+        detail = "Physics scene " + std::to_string(id) + " failed at ";
+        switch (stage) {
+        case Stage::Initialize:
+            detail += "initialize: " + error + ". This scene did not step";
+            break;
+        case Stage::Synchronize:
+            detail += "synchronize: " + error + ". This scene did not step";
+            break;
+        case Stage::Step:
+            detail += "backend step: " + error + ". Backend advancement unknown, no poses or contacts published";
+            break;
+        case Stage::Publish:
+            detail += "publish transforms: " + error + ". Backend advanced, contacts withheld=" +
+                      std::to_string(contacts.size());
+            break;
+        }
+        for (const auto &done : completed)
+            detail += ". Completed scene " + std::to_string(done.SceneID) +
+                      " poses published, contacts dispatched=" + std::to_string(done.Contacts.size());
+        detail += ". Remaining scenes not stepped. ";
+        if (stage == Stage::Step || stage == Stage::Publish || !completed.empty()) {
+            // A failed backend call cannot promise rollback. Never replay a
+            // prefix of worlds or continue from a partially published pose.
+            detail += "Physics stopped. Call EndExecution, correct the cause and BeginExecution to rebuild";
+            _Stopped = failure;
+        } else {
+            detail += "Correct the cause before the next fixed step";
+        }
+        break;
     }
-    Dispatch(notifications);
-    return true;
+    // Even on failure, publish the committed prefix exactly once, after
+    // traversal. StepPhysics holds the operation barrier across all callbacks.
+    for (const auto &done : completed)
+        if (!done.Contacts.empty()) Dispatch(done.Contacts);
+    return !failure.SceneID;
 }
 void RuntimePhysicsSystem::Reset() {
     // An inactive body's backend record may already have been removed. Clear
@@ -177,6 +236,7 @@ void RuntimePhysicsSystem::Reset() {
     }
     for (auto& [scene,world]:_Worlds) delete world;
     _Worlds.clear();
+    _Stopped = {};
     _ColliderKeys.clear();
     _Identities.clear();
     _NextColliderKey = 0;

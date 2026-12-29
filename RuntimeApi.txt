@@ -114,6 +114,7 @@ Update(delta) 等价于 AdvanceFrame(delta,0,0)；FixedUpdate(delta) 是独立�
 在所属线程通过 dynamic_cast<IFixedStepRuntime*>(runtime) 取得可选接口。RegisterFixedStepListener 借用监听器，拒绝空指针、重复注册和非所属线程调用。按注册顺序同步调用，回调中 IsExecuting() 为 true，不能重入推进帧。新增或重新注册的监听器从下一步开始，UnregisterFixedStepListener 立即生效，在前事件退订也会取消本步后事件。监听关系跨 BeginExecution/EndExecution 保留，销毁监听器或卸载代码前必须退订。
 两个事件都只在调用期间借用 FixedStepEvent。Step 是当前 Runtime 内从 1 递增的步号，跨执行会话连续，DeltaSeconds 是本步秒数。零步帧、非法参数、构建中、非所属线程或重入请求不派发、不消耗步号。显式 FixedUpdate 和两种 AdvanceFrame 使用同一序列。
 Success 仅在后事件中有意义。前事件、固定步脚本、模块、组件或物理通知报告错误，物理跳过或失败时均为 false。重复物理错误即使合并诊断也逐步返回失败。监听器抛异常或未配对构建范围会报告 OperationFailed，继续派发给其他监听器。前事件失败不取消模拟，后事件异常不改变该步已发布的结果。后事件读取 GetWorldMatrix 获取真实物理位姿，表现插值在本帧所有步骤结束后才发布。
+物理步中途失败时，GRuntime.Physics 的 OperationFailed 指明失败场景、阶段和已完成范围。已完成世界的位姿继续有效，接触在退出遍历后派发一次。已有世界步进或后端 Step 失败时，物理步进、查询与同步暂停。宿主应在回调外 EndExecution，修正原因后 BeginExecution 重建，详见 Physics/PhysicsBackends.md。
 通过 dynamic_cast<IRuntimeServiceRegistry*>(runtime) 查询可选的单世界服务注册表。RegisterRuntimeService 复制非空名称并借用 IRuntimeService 指针，拒绝空指针和同名覆盖。FindRuntimeService 只在所属线程返回当前注册的借用指针，未找到返回 nullptr。不同 Runtime 可以独立使用同名服务。
 服务在脚本回调中可查询，包括 OnRelease。服务拥有者在重置、析构或卸载代码前按原名和原指针调用 UnregisterRuntimeService，指针不匹配不删除。非所属线程不能注册或移除。Runtime 销毁时只清空记录，服务由其拥有者释放。
 
@@ -238,7 +239,7 @@ GetPresentationMode() 返回已确认模式。离屏、已失效、执行中或�
 未支持或非法请求保留原模式。后端重配失败可能使已确认模式失效，此时应重新设置或重建视口。
 RenderView::WaitForSurface 仅控制取帧策略。实际呈现节奏还受设备处理和系统调度影响。
 RenderView 指定 Scene、观察相机 View/Projection/Position、网格、调试绘制和本帧渲染选项，渲染目标绑定在 viewport 内部。
-离屏 viewport 通过 Resize 调整像素尺寸，任一维度为零时暂停绘制；ReadPixels 返回紧密 RGBA8 字节。
+离屏 viewport 通过 Resize 调整像素尺寸，任一维度为零时暂停绘制。ReadPixels 只在当前目标最近一次 Render 提交成功后返回紧密 RGBA8 字节，纯清屏帧也可读取。首次提交前、Render 失败或成功 Resize 后读取返回 false，清空输出并报告原因。失败的 Resize 保留原目标及其可读状态。
 Qt 宿主在原生窗口即将销毁时先删除 viewport，句柄重建后重新 CreateViewport；Runtime 不销毁宿主窗口。
 Renderer 从实际目标像素宽高计算投影，不采用 Scene::GetMainCamera 替换 Editor 临时观察相机。
 不推进 Update，不创建相机节点，不修改场景/Undo；回调/遍历/重入中拒绝 Render。

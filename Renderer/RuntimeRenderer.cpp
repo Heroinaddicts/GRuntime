@@ -74,7 +74,7 @@ unsigned Renderer::PrepareSceneSampling(AntiAliasingMode mode,std::uint32_t widt
 
 bool Renderer::Render(const RenderView& source) {
     GAMESPROUT_FRAME_SCOPE(Runtime, "render/view");
-    _HasRenderedCamera=false;_RenderedCamera={};_LinearCaptureReady=false;
+    _HasRenderedCamera=false;_RenderedCamera={};_PixelsReady=false;_LinearCaptureReady=false;
     if(_Rendering || _Runtime.IsExecuting() || _Runtime.IsShuttingDown() || _Runtime.IsConstructing()) return Fail("Runtime Renderer cannot run inside a Runtime callback, construction or another Render");
     _Error.clear();_Statistics={};_VegetationLODStats={};_ShadowRecorded=false;_SpotShadowRecorded=false;_PlanarParameters={};
     if(!_Surface&&!_ColorTarget){_Statistics={};return true;}
@@ -259,6 +259,7 @@ bool Renderer::Render(const RenderView& source) {
         GAMESPROUT_FRAME_COUNT(Runtime, "render/planar_draw_calls", _Statistics.PlanarReflectionDrawCalls);
         _InstanceFrameSubmitted=true;
         if(_PlanarCapture&&_PlanarParameters.X>0)_PlanarCapture->_InstanceFrameSubmitted=true;
+        _PixelsReady=_ColorTarget!=nullptr;
         _LinearCaptureReady=view.CaptureLinearColor;
         // A recorded atlas is reusable only after the whole command is submitted.
         // A later color-pass error/cancel must not cache an unexecuted depth pass.

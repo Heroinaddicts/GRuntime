@@ -322,6 +322,7 @@ private:
     void AdvanceFrameInternal(float deltaSeconds,std::uint32_t fixedStepCount,float fixedDeltaSeconds,
                               float alpha,bool collapseHistory);
     void PresentPhysicsTransforms(float alpha,bool collapseHistory);
+    void ReleasePhysicsScene(std::uint64_t scene);
     void NotifyPhysicsChange(const GameObjectState& object, SceneNodeEventType type, const char* component);
     void WriteLog(RuntimeLogLevel level, std::string_view message, const char* file,
                   std::uint_least32_t line) noexcept override;

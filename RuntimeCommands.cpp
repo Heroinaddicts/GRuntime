@@ -157,7 +157,10 @@ void Runtime::DestroyNow(GameObjectState& state) {
             if(!parent->Children.empty()&&parent->Children.back()==current)parent->Children.pop_back();
             else std::erase(parent->Children,current);
         }
-        if(current->IsSceneRoot()) std::erase(_Scenes,current->SceneOwner);
+        if(current->IsSceneRoot()) {
+            ReleasePhysicsScene(current->ID);
+            std::erase(_Scenes,current->SceneOwner);
+        }
         ForgetObjectTag(*current);
         _DetachedObjects.erase(current->ID);
         _Nodes.erase(current->ID);

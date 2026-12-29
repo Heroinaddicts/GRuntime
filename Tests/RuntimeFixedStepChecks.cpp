@@ -134,6 +134,116 @@ void CheckContactBoundary(IGRuntime& runtime,IFixedStepRuntime& steps) {
     steps.UnregisterFixedStepListener(&listener);
     Check(runtime.EndExecution(error)&&runtime.DestroyScene(scene),"Cannot release sensor");
 }
+struct PhysicsDiagnostics final : IRuntimeListener {
+    std::vector<SceneNodeEvent> Failures;
+    void OnSceneNodeEvent(const SceneNodeEvent& event) override {
+        if(event.Type==SceneNodeEventType::OperationFailed&&event.ComponentType=="GRuntime.Physics")
+            Failures.push_back(event);
+    }
+};
+void CheckPartialStep(IGRuntime& runtime,IFixedStepRuntime& steps) {
+    PhysicsDiagnostics diagnostics;
+    std::string error;
+    auto* first=runtime.CreateScene("Completed");
+    auto* second=runtime.CreateScene("Invalid material");
+    auto* last=runtime.CreateScene("Unvisited");
+    auto* sensor=first->CreateGameObject("Trigger")->AddComponent<IBoxColliderComponent>();
+    auto trigger=sensor->GetColliderSettings();
+    trigger.IsTrigger=true;
+    Check(sensor->SetShape({{4,4,4}})&&sensor->SetColliderSettings(trigger),"Cannot configure sensor");
+    const auto mover=[](IScene* scene) {
+        auto* node=scene->CreateGameObject("Mover");
+        auto* body=node->AddComponent<IRigidbodyComponent>();
+        Check(body&&body->SetGravityFactor(0)&&body->SetLinearDamping(0)&&
+              body->SetLinearVelocity({0,0,7.5f})&&node->AddComponent<ISphereColliderComponent>(),
+              "Cannot configure moving body");
+        return node->GetTransform();
+    };
+    auto* moved=mover(first);
+    auto* untouched=mover(last);
+    auto* invalid=second->CreateGameObject("Collider")->AddComponent<IBoxColliderComponent>();
+    const auto valid=invalid->GetColliderSettings();
+    Listener listener;
+    unsigned enters=0,stays=0;
+    bool afterPublication=false;
+    sensor->RegisterTriggerEnter([&](const auto&){
+        ++enters;
+        // Early dispatch would repair the next world before its synchronization.
+        afterPublication=Near(moved->GetWorldMatrix()(2,3),.125)&&listener.After.empty()&&
+                         invalid->SetColliderSettings(valid);
+    });
+    sensor->RegisterTriggerStay([&](const auto&){++stays;});
+    Check(runtime.RegisterListener(&diagnostics)&&steps.RegisterFixedStepListener(&listener)&&
+          runtime.BeginExecution(error),error);
+    auto settings=invalid->GetColliderSettings();
+    settings.Material={"0123456789abcdef0123456789abcdef",1};
+    Check(invalid->SetColliderSettings(settings),"Cannot inject second-world failure");
+    runtime.AdvanceFrame(2*Dt,2,Dt);
+    Check(listener.After.size()==2&&!listener.After[0].Success&&!listener.After[1].Success&&
+          enters==1&&!stays&&afterPublication&&Near(moved->GetWorldMatrix()(2,3),.125)&&
+          Near(untouched->GetWorldMatrix()(2,3),0),"Partial step lost contacts, retried or advanced a later world");
+    Check(diagnostics.Failures.size()==1&&diagnostics.Failures.front().SceneID==second->GetInstanceID(),
+          "Expected one diagnostic attributed to the failing world");
+    const auto& detail=diagnostics.Failures.front().Error;
+    Check(detail.find("synchronize")!=std::string::npos&&detail.find("material")!=std::string::npos&&
+          detail.find("scene "+std::to_string(first->GetInstanceID())+" poses published, contacts dispatched=1")!=std::string::npos&&
+          detail.find("EndExecution")!=std::string::npos,"Incomplete partial-step report: "+detail);
+    Check(!runtime.SynchronizePhysics(error)&&error==detail,"Synchronization bypassed the failed session");
+    PhysicsRaycastHit hit;
+    Check(!runtime.Raycast(first,{{0,4,0},{0,-1,0}},10,hit,{},error)&&error==detail,
+          "A query resynchronized a partially advanced session");
+    runtime.FixedUpdate(Dt);
+    Check(!listener.After.back().Success&&Near(moved->GetWorldMatrix()(2,3),.125)&&enters==1&&!stays,
+          "A repaired input silently resumed an incomplete step");
+    Check(runtime.EndExecution(error),error);
+    Check(moved->GetGameObject()->GetComponent<IRigidbodyComponent>()->SetLinearVelocity({0,0,7.5f}),
+          "Cannot wake the restored mover");
+    Check(runtime.BeginExecution(error),error);
+    runtime.FixedUpdate(Dt);
+    Check(listener.After.back().Success&&enters==2&&!stays,"Restart lost or replayed a contact transition");
+    steps.UnregisterFixedStepListener(&listener);
+    runtime.UnregisterListener(&diagnostics);
+    Check(runtime.EndExecution(error)&&runtime.DestroyScene(first)&&runtime.DestroyScene(second)&&
+          runtime.DestroyScene(last),"Cannot release partial-step fixture");
+}
+void CheckPublicationFailure(IGRuntime& runtime,IFixedStepRuntime& steps) {
+    Listener listener;
+    PhysicsDiagnostics diagnostics;
+    std::string error;
+    auto* scene=runtime.CreateScene("Pose publication");
+    auto* good=scene->CreateGameObject("Published first");
+    auto* moving=good->AddComponent<IRigidbodyComponent>();
+    Check(moving&&moving->SetInterpolate(true)&&moving->SetGravityFactor(0)&&moving->SetLinearDamping(0)&&
+          moving->SetLinearVelocity({0,0,7.5f})&&good->AddComponent<IBoxColliderComponent>(),
+          "Cannot create the first rigid body");
+    auto* parent=scene->CreateGameObject("Scaled parent");
+    parent->GetTransform()->SetLocalScale({2,1,1});
+    auto* child=scene->CreateGameObject("Rotated child",parent);
+    child->GetTransform()->SetLocalPosition({5,0,0});
+    auto* kinematic=child->AddComponent<IRigidbodyComponent>();
+    Check(kinematic&&kinematic->SetMotionType(PhysicsMotionType::Kinematic)&&
+          child->AddComponent<IBoxColliderComponent>(),"Cannot create the child rigid body");
+    Check(steps.RegisterFixedStepListener(&listener)&&runtime.RegisterListener(&diagnostics)&&
+          runtime.BeginExecution(error),error);
+    // A 45-degree world rotation through nonuniform parent scale produces local shear.
+    Check(kinematic->Teleport({10,0,0},{0,0,.38268343f,.92387953f}),"Cannot queue the rotated pose");
+    runtime.AdvanceFrame(2*Dt,2,Dt,0.f);
+    Check(listener.After.size()==2&&!listener.After[0].Success&&!listener.After[1].Success&&
+          Near(good->GetTransform()->GetWorldMatrix()(2,3),.125)&&
+          Near(good->GetTransform()->GetPresentationWorldMatrix()(2,3),.125),
+          "A partial pose publication was silently replayed or hidden");
+    Check(diagnostics.Failures.size()==1&&diagnostics.Failures.front().SceneID==scene->GetInstanceID(),
+          "A publication failure must name the affected scene");
+    const auto& detail=diagnostics.Failures.front().Error;
+    Check(detail.find("publish transforms")!=std::string::npos&&
+          detail.find("object "+std::to_string(child->GetInstanceID()))!=std::string::npos&&
+          detail.find("published objects=["+std::to_string(good->GetInstanceID())+"]")!=std::string::npos&&
+          detail.find("contacts withheld=")!=std::string::npos&&detail.find("EndExecution")!=std::string::npos,
+          "Incomplete publication diagnostic: "+detail);
+    steps.UnregisterFixedStepListener(&listener);
+    runtime.UnregisterListener(&diagnostics);
+    Check(runtime.EndExecution(error)&&runtime.DestroyScene(scene),"Cannot release publication fixture");
+}
 void CheckOrderAndPhysics(IGRuntime& runtime,IFixedStepRuntime& steps) {
     Internal::RegisterScriptClass<Probe>("fixed-step-probe","Probe",__FILE__,{"fixed-source",1});
     const auto registration=Internal::ScriptModuleTypes().back();
@@ -211,6 +321,8 @@ int main(int argc,char** argv) {
         Check(steps,"Missing fixed-step Runtime extension");
         CheckOrderAndPhysics(*runtime,*steps);
         CheckContactBoundary(*runtime,*steps);
+        CheckPartialStep(*runtime,*steps);
+        CheckPublicationFailure(*runtime,*steps);
         CheckSubscriptions(*runtime,*steps);
         std::cout<<"PASS fixed-step events, script and physics order, failure and lifetime\n";
         return 0;

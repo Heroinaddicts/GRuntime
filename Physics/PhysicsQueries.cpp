@@ -44,6 +44,7 @@ bool RigidbodyComponent::Sweep(Vector3d displacement, double &safeFraction, std:
 
 bool RuntimePhysicsSystem::Sweep(const IScene &scene, const RigidbodyComponent &body, Vector3d displacement,
                                  double &safeFraction, std::string &error) const {
+    if (!SessionReady(error)) return false;
     // Never synchronize here. The script is still choosing this step's targets;
     // consuming a pending command would make results depend on script order.
     const auto found = _Worlds.find(scene.GetInstanceID());
@@ -100,6 +101,7 @@ bool RuntimePhysicsSystem::Raycast(IScene *scene, const WorldRay &ray, double ma
 }
 
 RuntimePhysicsSystem::SceneWorld *RuntimePhysicsSystem::QueryWorld(IScene *scene, bool snapshotOnly, std::string &error) {
+    if (!SessionReady(error)) return nullptr;
     if (snapshotOnly) {
         const auto found = _Worlds.find(scene->GetInstanceID());
         if (!scene->IsSimulationEnabled() || found == _Worlds.end() || !found->second || !found->second->SnapshotKnown) {
