@@ -11,6 +11,24 @@
 static void Check(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
 }
+static void CheckSimulationHz() {
+    const GRuntime::RuntimeProjectSettings defaults;
+    Check(defaults.SimulationHz==60,"New settings must default to 60 simulation steps per second");
+    auto settings=defaults;
+    std::string error;
+    for(std::uint32_t hz=15;hz<=120;++hz) {
+        settings.SimulationHz=hz;
+        error="stale";
+        Check(GRuntime::ValidateProjectSettings(settings,error)&&error.empty(),"Valid SimulationHz rejected");
+        Check((settings==defaults)==(hz==60),"SimulationHz missing from settings equality");
+    }
+    for(auto hz:{0u,14u,121u,0xffffffffu}) {
+        settings.SimulationHz=hz;
+        error.clear();
+        Check(!GRuntime::ValidateProjectSettings(settings,error)&&error.find("SimulationHz")!=std::string::npos&&
+              settings.SimulationHz==hz,"Invalid SimulationHz was accepted or rewritten");
+    }
+}
 static bool Near(float a, float b) { return std::fabs(a-b) < 0.0002f; }
 static void CheckCameraDepth() {
     using namespace GRuntime;
@@ -177,6 +195,7 @@ private:
 
 int main() {
     try {
+        CheckSimulationHz();
         static_assert(!HasPublicComponentLifecycle<GRuntime::IComponent>);
         static_assert(sizeof(GRuntime::Vector2)==8);
         static_assert(sizeof(GRuntime::Vector3)==12);

@@ -12,10 +12,10 @@ $sdk = New-Item -ItemType Directory -Path "$root/sdk"
 $build = "$root/build"
 $tests = "GameSprout/GRuntime/Tests"
 foreach ($dll in "GRuntime.dll","GRHI.dll","SDL3.dll") {
-    Copy-Item -LiteralPath "Bin/PlayerTemplate/Windows/$dll" -Destination $sdk.FullName
+    Copy-Item -LiteralPath "Bin/Windows_arm64/PlayerTemplate/Windows/$dll" -Destination $sdk.FullName
 }
 cmake -S $tests -B $build -G "Visual Studio 18 2026" -A ARM64 `
-    "-DGRUNTIME_BINARY_DIRECTORY=$sdk" "-DGAMESPROUT_GRHI_BINARY_DIRECTORY=$sdk"
+    "-DGAMESPROUT_SDK_DIRECTORY=$sdk"
 cmake --build $build --config Release --target RuntimeVegetationGPUChecks --parallel 3
 ctest --test-dir $build -C Release -R '^Runtime\.Vegetation10000GPU$' -V --no-tests=error
 ```

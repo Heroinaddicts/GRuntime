@@ -37,6 +37,10 @@ struct RuntimeProjectSettings {
     std::array<std::uint32_t,32> CollisionMatrix;
     AntiAliasingMode AntiAliasing = AntiAliasingMode::Off;
     GRuntime::PhysicsBackend PhysicsBackend = DefaultPhysicsBackend;
+    // Host-scheduled fixed simulation steps per second (15..120). The host
+    // supplies the time step independently of display refresh. Change only
+    // while execution is stopped and outside Runtime callbacks.
+    std::uint32_t SimulationHz = 60;
     RuntimeProjectSettings() {
         LayerNames[DefaultLayer]="Default";
         LayerNames[IgnoreRaycastLayer]="Ignore Raycast";
@@ -60,6 +64,8 @@ inline bool ValidateProjectSettings(const RuntimeProjectSettings& value,std::str
     case AntiAliasingMode::SSAA4x:break;
     default:return fail("AntiAliasing must be Off, SSAA2x or SSAA4x");
     }
+    if(value.SimulationHz<15 || value.SimulationHz>120)
+        return fail("SimulationHz must be an integer from 15 to 120");
     if(value.LayerNames[0]!="Default" || value.LayerNames[1]!="Ignore Raycast" || value.LayerNames[2]!="UI")
         return fail("Built-in Layer names and indices cannot be changed");
     const auto validName=[](const std::string& name) {

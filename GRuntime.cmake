@@ -17,11 +17,10 @@ if(NOT TARGET GRuntime::GRuntimeApi)
 endif()
 
 if(NOT TARGET GRuntime::GRuntime)
+    # Standalone consumers need the same target SDK selection as the producer.
+    # Keep derived paths out of the cache so a new SDK root takes effect.
+    include("${CMAKE_CURRENT_LIST_DIR}/../Tools/GameSproutSDKDirectories.cmake")
     add_library(GRuntime::GRuntime SHARED IMPORTED GLOBAL)
-    get_filename_component(gruntime_binary_directory
-        "${CMAKE_CURRENT_LIST_DIR}/../../Bin" ABSOLUTE)
-    set(GRUNTIME_BINARY_DIRECTORY "${gruntime_binary_directory}" CACHE PATH "Directory containing the Runtime SDK library")
-    set(gruntime_binary_directory "${GRUNTIME_BINARY_DIRECTORY}")
     if(WIN32)
         set(gruntime_binary_name "GRuntime${CMAKE_SHARED_LIBRARY_SUFFIX}")
     else()
@@ -29,13 +28,13 @@ if(NOT TARGET GRuntime::GRuntime)
             "${CMAKE_SHARED_LIBRARY_PREFIX}GRuntime${CMAKE_SHARED_LIBRARY_SUFFIX}")
     endif()
     set_target_properties(GRuntime::GRuntime PROPERTIES
-        IMPORTED_LOCATION "${gruntime_binary_directory}/${gruntime_binary_name}"
+        IMPORTED_LOCATION "${GRUNTIME_BINARY_DIRECTORY}/${gruntime_binary_name}"
         INTERFACE_LINK_LIBRARIES GRuntime::GRuntimeApi
     )
     if(WIN32)
         set_target_properties(GRuntime::GRuntime PROPERTIES
             IMPORTED_IMPLIB
-                "${gruntime_binary_directory}/${CMAKE_IMPORT_LIBRARY_PREFIX}GRuntime${CMAKE_IMPORT_LIBRARY_SUFFIX}"
+                "${GRUNTIME_BINARY_DIRECTORY}/${CMAKE_IMPORT_LIBRARY_PREFIX}GRuntime${CMAKE_IMPORT_LIBRARY_SUFFIX}"
         )
     endif()
 endif()

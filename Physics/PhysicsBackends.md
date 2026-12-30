@@ -63,6 +63,12 @@ bool PrepareCooking(GRuntime::IGRuntime& runtime, GRuntime::PhysicsBackend backe
 
 ### 固定步与表现位姿
 
+`RuntimeProjectSettings::SimulationHz` 是每秒固定模拟步数，整数范围为 15 至 120，新建设置默认 60。宿主在所属线程调用 `SetProjectSettings`，成功后从 `GetProjectSettings()` 读取生效值，以 `1.0 / SimulationHz` 秒为一步累计时间，向 `AdvanceFrame` 传入本帧步数和步长。显示帧率可独立选择，Runtime 不另行调度固定步或改写调用方传入的步长。
+
+修改频率须先停止执行并退出回调。执行期间即使在帧间，变更频率的预检和提交也都会失败，保留整份原设置。保持频率不变时，碰撞矩阵等设置仍沿用各自的更新规则。宿主切换频率后应重新建立固定步时钟基准，避免沿用旧步长计算出的插值比例。
+
+此字段从 Runtime ABI 12 和脚本模块 ABI 22 开始生效。即使目标平台上的结构体大小没有变化，旧调用方也未初始化该字段。宿主、Runtime 和原生脚本模块须使用同一版 SDK 重新编译。
+
 1. 每批同步在栈上保留最近一次成功求得的基本形状坐标系。减去刚体原点后的碰撞体矩阵、刚体旋转、形状旋转和中心偏移逐位相同时才能复用。胶囊朝向另行匹配轴向。每个形状仍独立读取尺寸、材质、层、掩码及触发设置，网格沿用独立的资源和精度校验。
 2. [位姿回写](PhysicsTransformSync.cpp)按层级深度和实例 ID 排序。建立完整物理快照时确定顺序，父刚体先于子刚体写回。同一次回写中连续的同父节点可共用父级逆矩阵。姿态变化仍通知渲染和已登记的属性观察者。
 3. 世界遍历结束后才开始[接触派发](PhysicsContactDispatch.cpp)。中途失败时停止遍历，仍按原顺序派发前面已完成步进及位姿回写的世界的接触。每个接触分别检查双方的有效性和当前阶段订阅。仅在该侧有订阅时构造回调数据。先执行的回调仍可修改后续订阅或移除组件。
@@ -81,7 +87,7 @@ bool PrepareCooking(GRuntime::IGRuntime& runtime, GRuntime::PhysicsBackend backe
 
 ## 独立验证
 
-当前 Runtime ABI 为 11，脚本模块 ABI 为 21。使用同一套头文件重建 SDK、宿主和脚本。以下命令在引擎仓库根目录执行，将 `<build>` 换成独立构建目录的绝对路径，`<grhi>` 换成包含同架构、同配置 GRHI 与 SDL 动态库的 SDK 目录。离线构建可用 `FETCHCONTENT_SOURCE_DIR_GAMESPROUT_JOLT` 和 `FETCHCONTENT_SOURCE_DIR_GAMESPROUT_PHYSX` 指向固定版本源码根目录，分别包含 `Build/CMakeLists.txt` 和 `physx/include`。
+当前 Runtime ABI 为 12，脚本模块 ABI 为 22。使用同一套头文件重建 SDK、宿主和脚本。以下命令在引擎仓库根目录执行，将 `<build>` 换成独立构建目录的绝对路径，`<grhi>` 换成包含同架构、同配置 GRHI 与 SDL 动态库的 SDK 目录。离线构建可用 `FETCHCONTENT_SOURCE_DIR_GAMESPROUT_JOLT` 和 `FETCHCONTENT_SOURCE_DIR_GAMESPROUT_PHYSX` 指向固定版本源码根目录，分别包含 `Build/CMakeLists.txt` 和 `physx/include`。
 
 ```text
 cmake -S GameSprout/GRuntime -B <build> -DCMAKE_BUILD_TYPE=Release -DGRUNTIME_BUILD_TESTS=ON -DGAMESPROUT_SDK_DIRECTORY=<build>/sdk -DGRUNTIME_OUTPUT_DIRECTORY=<build>/sdk -DGAMESPROUT_GRHI_BINARY_DIRECTORY=<grhi> -DGPHYSICS_ENABLE_JOLT=ON -DGPHYSICS_ENABLE_PHYSX=ON

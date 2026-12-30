@@ -12,6 +12,7 @@ endif()
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 option(GAMESPROUT_SERVER_ONLY "Build the shared Runtime without a graphics backend" OFF)
+option(GRUNTIME_STATIC "Link Runtime into the target Player" OFF)
 set(GRUNTIME_SKIN_WORKERS "AUTO" CACHE STRING "Skin bounds worker threads: AUTO, 0, 2 or 4")
 set_property(CACHE GRUNTIME_SKIN_WORKERS PROPERTY STRINGS AUTO 0 2 4)
 if(NOT GRUNTIME_SKIN_WORKERS MATCHES "^(AUTO|0|2|4)$")
@@ -21,7 +22,10 @@ if(GAMESPROUT_SERVER_ONLY AND NOT GAMESPROUT_SDK_DIRECTORY)
     # A standalone server build must not replace the desktop SDK.
     set(GAMESPROUT_SDK_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/sdk")
 endif()
-include("${CMAKE_CURRENT_LIST_DIR}/../Tools/GameSproutSDKDirectories.cmake")
+# Mobile static builds supply their own engine output and in-tree GRHI.
+if(NOT (GRUNTIME_STATIC AND GRUNTIME_OUTPUT_DIRECTORY AND GAMESPROUT_GRHI_STATIC))
+    include("${CMAKE_CURRENT_LIST_DIR}/../Tools/GameSproutSDKDirectories.cmake")
+endif()
 include("${CMAKE_CURRENT_LIST_DIR}/../GRHI/GRHI.cmake")
 
 # Automatically include new runtime sources and preserve their on-disk layout.
@@ -49,7 +53,6 @@ set(runtime_shader_sources ${gruntime_files})
 list(FILTER runtime_shader_sources INCLUDE REGEX "[.]hlsl$")
 set_source_files_properties(${runtime_shader_sources} PROPERTIES HEADER_FILE_ONLY TRUE)
 
-option(GRUNTIME_STATIC "Link Runtime into the target Player" OFF)
 if(GAMESPROUT_SERVER_ONLY AND GRUNTIME_STATIC)
     message(FATAL_ERROR "GAMESPROUT_SERVER_ONLY requires a shared GRuntime")
 endif()
@@ -99,7 +102,7 @@ if(NOT MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "^(AppleClang|Clang|GNU)$")
 endif()
 
 # The generator expression prevents Xcode and other multi-config generators
-# from adding Debug/Release directories below Bin.
+# from adding Debug/Release directories below the selected SDK directory.
 set(gruntime_output "$<1:${GRUNTIME_OUTPUT_DIRECTORY}>")
 set_target_properties(GRuntime PROPERTIES
     CXX_EXTENSIONS OFF
@@ -133,11 +136,27 @@ source_group(TREE "${CMAKE_CURRENT_SOURCE_DIR}" FILES ${gruntime_files})
 # Normal builds consume the checked-in cross-platform shader bytes. Regeneration is explicit/offline.
 find_package(Python3 QUIET COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
-    add_custom_target(RuntimeGenerateShaders
-        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/Renderer/Shaders/GenerateShaders.py"
-            --shadercross "${CMAKE_CURRENT_SOURCE_DIR}/../../Bin/ShaderTools/bin/shadercross${CMAKE_EXECUTABLE_SUFFIX}"
-        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-        VERBATIM)
+    # ShaderTools belongs to the target platform's distribution. The explicit
+    # regeneration command itself must run on the build host.
+    set(GRUNTIME_HOST_SHADERCROSS "" CACHE FILEPATH "Host shadercross executable for offline Runtime shader generation")
+    set(gruntime_shadercross "${GRUNTIME_HOST_SHADERCROSS}")
+    if(NOT gruntime_shadercross)
+        if(GAMESPROUT_SHADER_TOOLS_ROOT)
+            set(gruntime_shader_tools "${GAMESPROUT_SHADER_TOOLS_ROOT}")
+        elseif(GAMESPROUT_PLATFORM_DIRECTORY)
+            set(gruntime_shader_tools "${GAMESPROUT_PLATFORM_DIRECTORY}/ShaderTools")
+        endif()
+        if(gruntime_shader_tools)
+            set(gruntime_shadercross "${gruntime_shader_tools}/bin/shadercross${CMAKE_EXECUTABLE_SUFFIX}")
+        endif()
+    endif()
+    if(gruntime_shadercross)
+        add_custom_target(RuntimeGenerateShaders
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/Renderer/Shaders/GenerateShaders.py"
+                --shadercross "${gruntime_shadercross}"
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+            VERBATIM)
+    endif()
 endif()
 
 option(GRUNTIME_BUILD_TESTS "Build Runtime API and coordinate checks" OFF)

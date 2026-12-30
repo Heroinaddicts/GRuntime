@@ -18,10 +18,12 @@ bool Runtime::CanApplyProjectSettings(const RuntimeProjectSettings& input,std::s
     if(!IsOwnerThread()) {error="Apply project settings on the Runtime owner thread";return false;}
     if(IsExecuting() || IsConstructing() || _ShuttingDown) {error="Cannot replace project settings inside a Runtime operation";return false;}
     if(!ValidateProjectSettings(input,error))return false;
-    if(input.PhysicsBackend!=_ProjectSettings.PhysicsBackend &&
+    const bool changeBackend=input.PhysicsBackend!=_ProjectSettings.PhysicsBackend;
+    if((changeBackend || input.SimulationHz!=_ProjectSettings.SimulationHz) &&
        (_ScriptExecutionEnabled || !_ActiveGameModules.empty() || _StartingScripts || _InvokingScript ||
         _DispatchingLog || _NotifyingInputViewport || _DiscardingScriptPosts)) {
-        error="Change PhysicsBackend only when execution is stopped and Runtime is outside callbacks";
+        error=changeBackend?"Change PhysicsBackend only when execution is stopped and Runtime is outside callbacks":
+                            "Change SimulationHz only when execution is stopped and Runtime is outside callbacks";
         return false;
     }
     if(input.NextTagID<_ProjectSettings.NextTagID){error="Tag identity high-water mark cannot move backwards";return false;}

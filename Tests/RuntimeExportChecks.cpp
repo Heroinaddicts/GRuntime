@@ -6,6 +6,8 @@
 
 static_assert(GRuntime::RuntimeABIVersion >= 11, "Animator operation observation requires Runtime ABI 11");
 static_assert(GRuntime::ScriptModuleABIVersion >= 21, "Animator state layout requires module ABI 21");
+static_assert(GRuntime::RuntimeABIVersion >= 12 && GRuntime::ScriptModuleABIVersion >= 22,
+    "RuntimeProjectSettings::SimulationHz must be initialized by both hosts and script modules");
 static_assert(std::is_same_v<decltype(&GRuntime::IGRuntime::RegisterAnimatorOperationObserver),
     bool (GRuntime::IGRuntime::*)(GRuntime::IRuntimeAnimatorOperationObserver*)>);
 
@@ -48,6 +50,15 @@ static int RunChecks(int argc, const std::string* argv) {
         first = Export(argv[1], &loadError);
         Check(loadError == RuntimeLoadError::Loaded, "Successful load did not clear the previous failure");
         Check(first != nullptr && first->GetSceneCount() == 0, "Cannot load/call Runtime interface");
+        auto settings=first->GetProjectSettings();
+        Check(settings.SimulationHz==60,"Runtime library did not initialize SimulationHz");
+        std::string settingsError;
+        settings.SimulationHz=30;
+        Check(first->SetProjectSettings(settings,settingsError)&&first->GetProjectSettings()==settings,
+              "SimulationHz did not cross the Runtime library boundary");
+        settings.SimulationHz=0;
+        Check(!first->SetProjectSettings(settings,settingsError)&&!settingsError.empty()&&
+              first->GetProjectSettings().SimulationHz==30,"Invalid SimulationHz replaced the published settings");
         first->Update(0.016f);
         const std::filesystem::path relative = std::filesystem::relative(std::filesystem::path(std::u8string(
             reinterpret_cast<const char8_t*>(argv[1].data()), argv[1].size())));
@@ -55,6 +66,7 @@ static int RunChecks(int argc, const std::string* argv) {
         const std::string relativePath(reinterpret_cast<const char*>(utf8.data()), utf8.size());
         second = LoadFromOtherTranslationUnit(relativePath + "/");
         Check(second && second != first, "Loader cached instance or failed in other translation unit");
+        Check(second->GetProjectSettings().SimulationHz==60,"Separate Runtime instances shared SimulationHz");
         // 退出加载函数后仍可调用虚函数、delete，证明代码没有提前卸载。
         delete first; first = nullptr;
         Check(second->GetSceneCount() == 0 && !second->GetScene(0), "Other Runtime invalidated");

@@ -14,6 +14,47 @@ public:
         Layers+=event.Type==GRuntime::SceneNodeEventType::LayerChanged;
     }
 };
+void CheckSimulationRate(GRuntime::IGRuntime& runtime) {
+    const auto original=runtime.GetProjectSettings();
+    Check(original.SimulationHz==60,"Unexpected initial simulation rate");
+    std::string error;
+    const auto rejected=[&](const GRuntime::RuntimeProjectSettings& candidate) {
+        const auto before=runtime.GetProjectSettings();
+        error.clear();
+        Check(!runtime.CanApplyProjectSettings(candidate,error)&&error.find("SimulationHz")!=std::string::npos&&
+              runtime.GetProjectSettings()==before,"Simulation rate preflight accepted a change or published settings");
+        error.clear();
+        Check(!runtime.SetProjectSettings(candidate,error)&&error.find("SimulationHz")!=std::string::npos&&
+              runtime.GetProjectSettings()==before,"Rejected simulation rate change was not atomic");
+    };
+    auto settings=original;
+    for(auto hz:{15u,120u,30u}) {
+        const auto before=runtime.GetProjectSettings();
+        settings.SimulationHz=hz;
+        Check(runtime.CanApplyProjectSettings(settings,error)&&error.empty()&&runtime.GetProjectSettings()==before,
+              "Preflight changed the active simulation rate");
+        Check(runtime.SetProjectSettings(settings,error)&&error.empty()&&runtime.GetProjectSettings()==settings,
+              "Stopped Runtime failed to apply the simulation rate");
+    }
+    auto changed=settings;
+    changed.LayerNames[7]="Rate test";
+    for(auto hz:{0u,14u,121u,0xffffffffu}) {
+        changed.SimulationHz=hz;
+        rejected(changed);
+    }
+    changed.SimulationHz=60;
+    Check(runtime.BeginExecution(error),error);
+    rejected(changed);
+    settings.LayerNames[7]="Editable";
+    Check(runtime.CanApplyProjectSettings(settings,error)&&runtime.SetProjectSettings(settings,error)&&
+          runtime.GetProjectSettings()==settings,"Execution locked unrelated settings at the same rate");
+    runtime.AdvanceFrame(1.f/60.f,1,1.f/settings.SimulationHz,0.f);
+    runtime.AdvanceFrame(1.f/60.f,0,1.f/settings.SimulationHz,.5f);
+    rejected(changed);
+    Check(runtime.EndExecution(error),error);
+    Check(runtime.SetProjectSettings(original,error)&&error.empty()&&runtime.GetProjectSettings()==original,
+          "Stopped Runtime failed to restore the initial simulation rate");
+}
 void CheckDefinitions(GRuntime::IGRuntime& runtime) {
     std::string error;
     auto settings=runtime.GetProjectSettings();
@@ -128,7 +169,7 @@ int main(int argc,char** argv) {
     GRuntime::IGRuntime* runtime=nullptr;
     try {
         Check(argc==2,"Pass Runtime library directory");runtime=Export(argv[1]);Check(runtime,"Cannot load Runtime");
-        CheckDefinitions(*runtime);CheckObjects(*runtime);CheckPhysics(*runtime);
+        CheckSimulationRate(*runtime);CheckDefinitions(*runtime);CheckObjects(*runtime);CheckPhysics(*runtime);
         delete runtime;std::cout<<"Runtime Tag, Layer, collision matrix and query checks passed\n";return 0;
     }catch(const std::exception& error){delete runtime;std::cerr<<error.what()<<'\n';return 1;}
 }
