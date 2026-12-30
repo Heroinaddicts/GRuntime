@@ -4,6 +4,7 @@
 #include "RuntimePhysicsSystem.h"
 #include "Scene.h"
 #include <algorithm>
+#include <cstring>
 
 namespace GRuntime {
 namespace {
@@ -31,9 +32,10 @@ bool RuntimePhysicsSystem::PublishTransforms(SceneWorld &world,bool completedSte
     const auto fail = [&](uint64_t failed, const char* reason) {
         error = std::string(reason) + " (object " + std::to_string(failed) + ", published objects=[";
         bool first = true;
-        for (const auto& [depth, id] : world.DynamicBodies) {
+        for (const auto& entry : world.DynamicBodies) {
+            const auto id = entry.ID;
             if (id == failed) break;
-            if (!dynamic_cast<RigidbodyComponent*>(ResolveComponent(id, world.Bodies.at(id).ComponentID))) continue;
+            if (!dynamic_cast<RigidbodyComponent*>(ResolveComponent(id, entry.Record->ComponentID))) continue;
             if (!first) error += ", ";
             error += std::to_string(id);
             first = false;
@@ -43,36 +45,67 @@ bool RuntimePhysicsSystem::PublishTransforms(SceneWorld &world,bool completedSte
     };
     IGameObject *lastParent = nullptr;
     Mat4d inverse;
-    for (const auto &[depth, id] : world.DynamicBodies) {
-        auto &record = world.Bodies.at(id);
-        auto *rigid = dynamic_cast<RigidbodyComponent *>(ResolveComponent(id, record.ComponentID));
+    for (auto &entry : world.DynamicBodies) {
+        const auto id = entry.ID;
+        auto &record = *entry.Record;
+        record.VelocityPublished = false;
+        // A body record is bound to this exact, non-reusable component ID.
+        // ResolveComponent still checks pending removal and initialization.
+        auto *rigid = static_cast<RigidbodyComponent *>(ResolveComponent(id, record.ComponentID));
         if (!rigid)
             continue;
         GPhysics::BodyState body;
         if (!world.Backend.GetBodyState(id, body))
             return fail(id, "Cannot read the physics body state for publication");
         auto *object = rigid->GetGameObject();
-        auto *transform = dynamic_cast<TransformComponent *>(object->GetTransform());
-        const auto position = body.Transform.Position;
-        Mat4d local = RuntimeMath::ComposeTRSd({position.X,position.Y,position.Z},
-                                             RuntimeRotation(body.Transform.Rotation), record.WorldScale);
-        if (auto *parent = object->Parent()) {
-            if (parent != lastParent && !RuntimeMath::TryInverseAffine(parent->GetTransform()->GetWorldMatrix(), inverse)) {
-                return fail(id, "Cannot publish physics pose through a singular parent transform");
+        auto *transform = static_cast<TransformComponent *>(object->GetTransform());
+        // Direct children of the immutable scene root have no moving parent.
+        // All local pose changes (including clears and animation) invalidate
+        // this result via InvalidateTransform. Still read state, velocities,
+        // sleep and interpolation samples on every publication.
+        const bool root = entry.Depth == 1 && world.SnapshotRevision == world.Revision &&
+                          !transform->IsAnimationDriven();
+        const bool sameBasis = root && record.RootPoseValid &&
+            std::memcmp(&entry.LastRootPose.Rotation, &body.Transform.Rotation, sizeof(body.Transform.Rotation)) == 0;
+        if (!sameBasis || std::memcmp(&entry.LastRootPose.Position, &body.Transform.Position,
+                                      sizeof(body.Transform.Position)) != 0) {
+            const auto position = body.Transform.Position;
+            Mat4d local;
+            if (sameBasis && RuntimeMath::IsFinite(RuntimePoint(position))) {
+                // Scale lives on the record. The previously published linear
+                // columns are exact, even with reflection or signed zeroes.
+                local = record.LastWorld;
+                local(0, 3) = position.X;
+                local(1, 3) = position.Y;
+                local(2, 3) = position.Z;
+            } else {
+                local = RuntimeMath::ComposeTRSd({position.X,position.Y,position.Z},
+                                               RuntimeRotation(body.Transform.Rotation), record.WorldScale);
             }
-            lastParent = parent;
-            local = inverse * local;
-        }
-        if (!transform->SetPhysicsPose(local, rigid->Settings.MotionType == PhysicsMotionType::Dynamic)) {
-            return fail(id, "Physics result cannot be represented by this node's local TRS");
+            if (!root) {
+                if (auto *parent = object->Parent(); parent && parent->Parent()) {
+                    if (parent != lastParent && !RuntimeMath::TryInverseAffine(parent->GetTransform()->GetWorldMatrix(), inverse))
+                        return fail(id, "Cannot publish physics pose through a singular parent transform");
+                    lastParent = parent;
+                    local = inverse * local;
+                }
+            }
+            if (!transform->SetPhysicsPose(local, rigid->Settings.MotionType == PhysicsMotionType::Dynamic))
+                return fail(id, "Physics result cannot be represented by this node's local TRS");
+            const auto worldMatrix = root ? local : transform->GetWorldMatrix();
+            if (!sameBasis && record.LocalPrimitives && !PhysicsSameBasis(record.LastWorld, worldMatrix))
+                record.LocalPrimitives = false;
+            record.LastWorld = worldMatrix;
+            record.TransformRevision = transform->GetAuthoringRevision();
+            record.RootPoseValid = root;
+            if (root) entry.LastRootPose = body.Transform;
         }
         rigid->LinearVelocity = RuntimeVector(body.LinearVelocity);
         rigid->AngularVelocity = RuntimeVector(body.AngularVelocity);
         rigid->Sleeping = !body.Active;
-        record.LastWorld = transform->GetWorldMatrix();
-        record.TransformRevision = transform->GetAuthoringRevision();
+        record.VelocityPublished = true;
         if(rigid->Settings.Interpolate) {
-            auto& samples=world.Presentation.at(id);
+            auto& samples=record.Samples ? *record.Samples : world.Presentation.at(id);
             if(completedStep||!samples.Initialized) {
                 samples.Previous=samples.Initialized?samples.Current:body.Transform;
                 samples.Current=body.Transform;

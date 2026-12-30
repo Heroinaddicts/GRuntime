@@ -6,6 +6,7 @@
 
 namespace GRuntime {
 class Runtime;
+class GameObjectState;
 // Runtime-private storage shared by the concrete collider interfaces.
 class PhysicsColliderState {
   public:
@@ -22,9 +23,13 @@ class PhysicsColliderState {
     bool UnregisterCollision(unsigned, uint64_t);
     bool UnregisterTrigger(unsigned, uint64_t);
     void DropSubscriptions(uint64_t objectID, uint64_t componentID);
+    uint8_t SubscriptionPhases() const { return _Phases; }
+    void RefreshSubscriptionPhases();
     void Dispatch(unsigned, const CollisionEvent &);
     void Dispatch(unsigned, const TriggerEvent &);
     void ConfigurationChanged();
+  private:
+    uint8_t _Phases = 0;
 };
 template <typename Interface>
 class ColliderComponentBase : public BuiltinComponent<Interface>, public PhysicsColliderState {
@@ -80,6 +85,7 @@ class ColliderComponentBase : public BuiltinComponent<Interface>, public Physics
         for (auto &callbacks : TriggerCallbacks)
             callbacks.clear();
         SubscriptionOwners.clear();
+        RefreshSubscriptionPhases();
     }
 
   protected:
@@ -125,8 +131,7 @@ class MeshColliderComponent final : public ColliderComponentBase<IMeshColliderCo
 };
 class RigidbodyComponent final : public BuiltinComponent<IRigidbodyComponent>, public IRigidbodySweep {
   public:
-    explicit RigidbodyComponent(IGameObject *owner)
-        : BuiltinComponent(owner, "GRuntime.Rigidbody") {}
+    explicit RigidbodyComponent(IGameObject *owner);
     const RigidbodySettings &GetSettings() const override {
         return Settings;
     }
@@ -159,6 +164,10 @@ class RigidbodyComponent final : public BuiltinComponent<IRigidbodyComponent>, p
          Sleeping = false;
     WorldPoint TargetPosition;
     Quaternion TargetRotation;
+  private:
+    // Intrinsic owner, with the same lifetime as IComponent::_GameObject.
+    // Attachment, scene and activity are resolved anew for every query.
+    const GameObjectState *_OwnerState = nullptr;
 };
 IComponent *CreatePhysicsComponent(const std::type_info &, IGameObject *,std::uint8_t* tickMask=nullptr);
 bool CalculateColliderFit(const IColliderComponent &,ColliderFitResult &,std::string &error);

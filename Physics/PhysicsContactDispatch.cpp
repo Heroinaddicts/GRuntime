@@ -3,6 +3,17 @@
 #include "RuntimePhysicsSystem.h"
 
 namespace GRuntime {
+void RuntimePhysicsSystem::UpdateSubscriptionPhases(const IColliderComponent &collider, uint8_t phases) const {
+    // Registration does not invalidate geometry. Update an existing binding
+    // immediately, even during delivery. Attachment seeds a fresh copy on sync.
+    const auto *object = collider.GetGameObject();
+    const auto *scene = object->GetScene();
+    if (!scene) return;
+    const auto key = _ColliderKeys.find({scene->GetInstanceID(), object->GetInstanceID(), collider.GetComponentInstanceID()});
+    if (key == _ColliderKeys.end()) return;
+    const auto binding = _Identities.find(key->second);
+    if (binding != _Identities.end()) binding->second.Phases = phases;
+}
 PhysicsColliderState *RuntimePhysicsSystem::ResolveCollider(const ColliderIdentity &identity) const {
     auto *component = ResolveComponent(identity.ObjectID, identity.ComponentID);
     auto *collider = dynamic_cast<PhysicsColliderState *>(component);
@@ -21,12 +32,17 @@ void RuntimePhysicsSystem::Dispatch(const std::vector<GPhysics::Contact> &events
                    second = _Identities.find(contact.SecondCollider);
         if (first == _Identities.end() || second == _Identities.end())
             continue;
-        const ColliderIdentity identities[2] = {first->second, second->second};
+        const auto phase = static_cast<unsigned>(contact.State);
+        const unsigned mask = 1u << (phase + (contact.Trigger ? 3 : 0));
+        // Only skip a whole pair. A callback on the first side can add
+        // a subscriber on the second side before its turn in this event.
+        if (((first->second.Phases | second->second.Phases) & mask) == 0)
+            continue;
+        const ColliderIdentity identities[2] = {first->second.Identity, second->second.Identity};
         for (unsigned side = 0; side < 2; ++side) {
             auto *collider = ResolveCollider(identities[side]);
             if (!collider)
                 continue;
-            const auto phase = static_cast<unsigned>(contact.State);
             // Check each side at delivery time. Earlier callbacks can change
             // subscriptions or remove the other collider in the same batch.
             if (contact.Trigger) {

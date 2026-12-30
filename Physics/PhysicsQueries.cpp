@@ -3,18 +3,18 @@
 #include "RuntimePhysicsSystem.h"
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <tuple>
 
 namespace GRuntime {
 bool RigidbodyComponent::Sweep(Vector3d displacement, double &safeFraction, std::string &error) const {
     safeFraction = 0;
     error.clear();
-    const auto *access = dynamic_cast<ObjectAccess *>(GetGameObject());
-    if (!access) {
+    if (!_OwnerState) {
         error = "Sweep requires an attached Rigidbody";
         return false;
     }
-    const auto &node = access->State();
+    const auto &node = *_OwnerState;
     const auto &runtime = node.Owner;
     if (!runtime.IsOwnerThread() || runtime.IsShuttingDown() || runtime.IsConstructing()) {
         error = "Sweep requires the Runtime owner thread outside construction and shutdown";
@@ -54,9 +54,14 @@ bool RuntimePhysicsSystem::Sweep(const IScene &scene, const RigidbodyComponent &
     }
     const auto &world = *found->second;
     const auto key = body.GetGameObject()->GetInstanceID();
-    const auto record = world.Bodies.find(key);
+    const auto dependency = world.ByTransform.find(key);
+    const auto *record = dependency == world.ByTransform.end() ? nullptr : dependency->second.RootBody;
+    if (!record) {
+        const auto nested = world.Bodies.find(key);
+        if (nested != world.Bodies.end()) record = &nested->second;
+    }
     // The same object key can refer to a static body or a previous component.
-    if (record == world.Bodies.end() || record->second.ComponentID != body.GetComponentInstanceID()) {
+    if (!record || record->ComponentID != body.GetComponentInstanceID()) {
         error = "Rigidbody has not been synchronized for Sweep";
         return false;
     }
@@ -93,7 +98,7 @@ bool RuntimePhysicsSystem::Raycast(IScene *scene, const WorldRay &ray, double ma
     const auto identity = _Identities.find(hit.Collider);
     if (identity == _Identities.end())
         return false;
-    output.Collider = identity->second;
+    output.Collider = identity->second.Identity;
     output.Position = RuntimePoint(hit.Position);
     output.Normal = RuntimeVector(hit.Normal);
     output.Distance = hit.Distance;
@@ -117,8 +122,15 @@ RuntimePhysicsSystem::SceneWorld *RuntimePhysicsSystem::QueryWorld(IScene *scene
     return Synchronize(scene, *world, 0, error) ? world : nullptr;
 }
 
-std::vector<uint64_t> RuntimePhysicsSystem::IgnoredColliders(const SceneWorld &world, const PhysicsQuerySettings &settings) {
-    std::vector<std::uint64_t> ignoredColliders;
+const std::vector<uint64_t> &RuntimePhysicsSystem::IgnoredColliders(SceneWorld &world, const PhysicsQuerySettings &settings) {
+    auto &ignoredColliders = world.IgnoredKeys;
+    ignoredColliders.clear();
+    // Borrow the synchronized object's complete set, including compound
+    // leaves. Multiple objects still concatenate in caller order.
+    if (settings.IgnoredObjectIDs.size() == 1) {
+        const auto found = world.CollidersByObject.find(settings.IgnoredObjectIDs.front());
+        return found == world.CollidersByObject.end() ? ignoredColliders : found->second;
+    }
     for (const auto object : settings.IgnoredObjectIDs) {
         const auto found = world.CollidersByObject.find(object);
         if (found != world.CollidersByObject.end())
@@ -150,23 +162,33 @@ bool RuntimePhysicsSystem::CastShape(IScene *scene, const PhysicsQueryShape &inp
         query.Type = GPhysics::ShapeType::Capsule;
         query.Radius = capsule.Radius;
         query.HalfHeight = capsule.Height * 0.5f - capsule.Radius;
-        if (!PhysicsCapsuleRotation(rotation, capsule.Axis, query.Transform.Rotation)) {
-            error = "CastShape requires a valid capsule axis";
-            return false;
+        // Only reuse the conversion, never any part of the query result.
+        auto &orientation = _QueryOrientation;
+        if (orientation.Valid && orientation.Axis == capsule.Axis &&
+            std::memcmp(&orientation.Input, &rotation, sizeof(rotation)) == 0) {
+            query.Transform.Rotation = orientation.Output;
+        } else {
+            if (!PhysicsCapsuleRotation(rotation, capsule.Axis, query.Transform.Rotation)) {
+                error = "CastShape requires a valid capsule axis";
+                return false;
+            }
+            orientation = {rotation, query.Transform.Rotation, capsule.Axis, true};
         }
     }
     const bool snapshotOnly = _Runtime.IsScriptExecutionEnabled();
     auto *world = QueryWorld(scene, snapshotOnly, error);
     if (!world)
         return false;
-    std::vector<GPhysics::ShapeHit> hits;
+    auto &hits = world->ShapeHits;
+    hits.clear();
     if (!world->Backend.CastShape(query, {displacement.X, displacement.Y, displacement.Z}, settings.CollisionMask,
                                   settings.IncludeTriggers, hits, error, IgnoredColliders(*world, settings)))
         return false;
     output.reserve(hits.size());
+    const auto sceneID = scene->GetInstanceID();
     for (const auto &hit : hits) {
         const auto identity = _Identities.find(hit.Collider);
-        if (identity == _Identities.end() || identity->second.SceneID != scene->GetInstanceID()) {
+        if (identity == _Identities.end() || identity->second.Identity.SceneID != sceneID) {
             output.clear();
             error = "CastShape could not map a synchronized collider";
             return false;
@@ -175,23 +197,26 @@ bool RuntimePhysicsSystem::CastShape(IScene *scene, const PhysicsQueryShape &inp
         // data, but never expose a dead component or retarget it to a replacement.
         // Explicit synchronization can precede initialization callbacks.
         if (snapshotOnly) {
-            const auto &id = identity->second;
-            auto *component = ResolveComponent(id.ObjectID, id.ComponentID, false);
-            auto *collider = dynamic_cast<PhysicsColliderState *>(component);
-            if (!collider || !collider->Settings.Enabled || component->GetGameObject()->GetScene() != scene)
+            const auto &id = identity->second.Identity;
+            // Only AppendCollider registers identities. Object and component
+            // serials are never reused, even when replacing a component.
+            auto *collider = static_cast<IColliderComponent *>(ResolveComponent(id.ObjectID, id.ComponentID, false));
+            if (!collider || !collider->GetColliderSettings().Enabled || collider->GetGameObject()->GetScene() != scene)
                 continue;
         }
-        output.push_back({identity->second, RuntimePoint(hit.Position), RuntimeVector(hit.Normal), hit.Fraction,
+        output.push_back({identity->second.Identity, RuntimePoint(hit.Position), RuntimeVector(hit.Normal), hit.Fraction,
                           hit.Distance, hit.PenetrationDepth, hit.InitialOverlap});
     }
     // Tie-break on public identities, independent of backend key assignment.
-    std::sort(output.begin(), output.end(), [](const PhysicsShapeHit &a, const PhysicsShapeHit &b) {
+    const auto earlier = [](const PhysicsShapeHit &a, const PhysicsShapeHit &b) {
         if (a.Fraction != b.Fraction)
             return a.Fraction < b.Fraction;
         if (a.PenetrationDepth != b.PenetrationDepth)
             return a.PenetrationDepth > b.PenetrationDepth;
         return std::tie(a.Collider.ObjectID, a.Collider.ComponentID) < std::tie(b.Collider.ObjectID, b.Collider.ComponentID);
-    });
+    };
+    if (!std::is_sorted(output.begin(), output.end(), earlier))
+        std::sort(output.begin(), output.end(), earlier);
     return !output.empty();
 }
 } // namespace GRuntime

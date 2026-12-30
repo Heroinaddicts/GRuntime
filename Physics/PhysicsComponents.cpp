@@ -4,6 +4,7 @@
 #include "Components/ScriptComponent.h"
 #include "Components/TransformComponent.h"
 #include "GameObject.h"
+#include "RuntimePhysicsSystem.h"
 #include <cmath>
 #include <limits>
 
@@ -84,12 +85,26 @@ void Invoke(PhysicsColliderState &state, uint64_t token, const std::function<voi
     }
 }
 } // namespace
+void PhysicsColliderState::RefreshSubscriptionPhases() {
+    if (!NextSubscription) return;
+    uint8_t phases = 0;
+    for (unsigned i = 0; i < CollisionCallbacks.size(); ++i) {
+        if (!CollisionCallbacks[i].empty()) phases |= 1u << i;
+        if (!TriggerCallbacks[i].empty()) phases |= 1u << (i + 3);
+    }
+    if (_Phases == phases) return;
+    _Phases = phases;
+    auto *collider = ColliderInterface();
+    if (const auto *physics = RuntimeOwner(collider).GetPreparedPhysics())
+        physics->UpdateSubscriptionPhases(*collider, phases);
+}
 uint64_t PhysicsColliderState::RegisterCollision(unsigned phase,
                                                  const IColliderComponent::fCollisionCallback &callback) {
     if (!callback || NextSubscription == std::numeric_limits<uint64_t>::max())
         return 0;
     const auto id = ++NextSubscription;
     CollisionCallbacks[phase].emplace(id, callback);
+    RefreshSubscriptionPhases();
     SubscriptionOwners[id] = SubscriptionOwner(ColliderInterface());
     return id;
 }
@@ -99,22 +114,26 @@ uint64_t PhysicsColliderState::RegisterTrigger(unsigned phase,
         return 0;
     const auto id = ++NextSubscription;
     TriggerCallbacks[phase].emplace(id, callback);
+    RefreshSubscriptionPhases();
     SubscriptionOwners[id] = SubscriptionOwner(ColliderInterface());
     return id;
 }
 bool PhysicsColliderState::UnregisterCollision(unsigned phase, uint64_t token) {
     if (!CollisionCallbacks[phase].erase(token))
         return false;
+    RefreshSubscriptionPhases();
     SubscriptionOwners.erase(token);
     return true;
 }
 bool PhysicsColliderState::UnregisterTrigger(unsigned phase, uint64_t token) {
     if (!TriggerCallbacks[phase].erase(token))
         return false;
+    RefreshSubscriptionPhases();
     SubscriptionOwners.erase(token);
     return true;
 }
 void PhysicsColliderState::DropSubscriptions(uint64_t object, uint64_t component) {
+    const auto before = SubscriptionOwners.size();
     for (auto it = SubscriptionOwners.begin(); it != SubscriptionOwners.end();)
         if (it->second == std::make_pair(object, component)) {
             for (auto &callbacks : CollisionCallbacks)
@@ -124,6 +143,7 @@ void PhysicsColliderState::DropSubscriptions(uint64_t object, uint64_t component
             it = SubscriptionOwners.erase(it);
         } else
             ++it;
+    if (SubscriptionOwners.size() != before) RefreshSubscriptionPhases();
 }
 void PhysicsColliderState::Dispatch(unsigned phase, const CollisionEvent &event) {
     const auto last = NextSubscription;
@@ -217,6 +237,11 @@ bool MeshColliderComponent::SetShape(const MeshColliderShape &shape) {
         ConfigurationChanged();
     }
     return true;
+}
+RigidbodyComponent::RigidbodyComponent(IGameObject *owner)
+    : BuiltinComponent(owner, "GRuntime.Rigidbody") {
+    if (auto *access = dynamic_cast<ObjectAccess *>(owner))
+        _OwnerState = &access->State();
 }
 bool RigidbodyComponent::SetSettings(const RigidbodySettings &value) {
     if (value.MotionType > PhysicsMotionType::Kinematic || !std::isfinite(value.Mass) || value.Mass <= 0 ||

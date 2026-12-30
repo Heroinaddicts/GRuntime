@@ -4,6 +4,7 @@
 #include "Api/RuntimeColliderMath.h"
 #include "GPhysics.h"
 #include <cmath>
+#include <cstring>
 
 namespace GRuntime {
 // Unity-style world values stay numerically identical at the physics boundary.
@@ -32,6 +33,11 @@ inline Quaternion RuntimeRotation(GPhysics::Quaternion value) {
 inline bool PhysicsCapsuleRotation(Quaternion rotation, PhysicsAxis axis, GPhysics::Quaternion &result) {
     if (axis != PhysicsAxis::X && axis != PhysicsAxis::Y && axis != PhysicsAxis::Z)
         return false;
+    const Quaternion identity{};
+    if (axis == PhysicsAxis::Y && std::memcmp(&rotation, &identity, sizeof(rotation)) == 0) {
+        result = PhysicsRotation(identity);
+        return true;
+    }
     const float half = std::sqrt(0.5f);
     const Quaternion offset = axis == PhysicsAxis::X ? Quaternion{0, 0, -half, half}
                             : axis == PhysicsAxis::Z ? Quaternion{half, 0, 0, half}
@@ -72,6 +78,10 @@ inline bool PhysicsNear(const Mat4 &a, const Mat4 &b) {
         if (std::abs(a.Data[i] - b.Data[i]) > 1.e-6f)
             return false;
     return true;
+}
+inline bool PhysicsSameBasis(const Mat4d &a, const Mat4d &b) {
+    // The first three columns include signed scale, shear and reflection.
+    return std::memcmp(a.Data, b.Data, 12 * sizeof(double)) == 0;
 }
 inline bool PhysicsWorldNear(const Mat4d &a, const Mat4d &b) {
     for (unsigned column = 0; column < 4; ++column)

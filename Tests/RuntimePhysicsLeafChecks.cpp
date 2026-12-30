@@ -1,6 +1,8 @@
 #include "GRuntimeExport.h"
+#include "RuntimeBuiltinResources.h"
 #include "RuntimePropertyObserver.h"
 #include "RuntimeResourceApi.h"
+#include "../Physics/PhysicsBodyIndex.h"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -133,6 +135,285 @@ void CheckTopology(IGRuntime& runtime) {
     Check(runtime.EndExecution(error) && runtime.DestroyScene(scene), error);
 }
 
+void CheckIndependentChanges(IGRuntime& runtime) {
+    std::string error;
+    auto* scene = runtime.CreateScene("Independent bodies");
+    Check(scene && runtime.BeginExecution(error), error);
+    auto* parent = scene->CreateGameObject("Transform group");
+    auto* leaf = scene->CreateGameObject("Leaf", parent);
+    auto* other = scene->CreateGameObject("Unrelated");
+    auto* moving = other->AddComponent<IRigidbodyComponent>();
+    Check(moving && moving->SetGravityFactor(0) && moving->SetLinearDamping(0) &&
+          moving->SetLinearVelocity({0, 0, 2}), "Cannot configure unrelated body");
+    Check(runtime.SynchronizePhysics(error), error);
+    auto* box = leaf->AddComponent<IBoxColliderComponent>();
+    Check(box, "Cannot create standalone collider");
+    const auto id = leaf->GetInstanceID();
+    PhysicsQuerySettings query;
+    const auto hit = [&](double x, bool expected) {
+        PhysicsRaycastHit result;
+        const bool found = runtime.Raycast(scene, {{x, 5, 0}, {0, -1, 0}}, 10, result, query, error);
+        Check(error.empty(), error);
+        Check(found == expected && (!found || result.Collider.ObjectID == id), "Wrong independent body");
+    };
+    hit(0, true);
+    auto* body = leaf->AddComponent<IRigidbodyComponent>();
+    Check(body && body->SetGravityFactor(0), "Cannot make leaf dynamic");
+    hit(0, true);
+    leaf->SetActive(false);
+    hit(0, false);
+    leaf->SetActive(true);
+    Check(body->SetEnabled(false), "Cannot convert leaf back to static");
+    leaf->GetTransform()->SetLocalScale({0, 1, 1});
+    Check(!runtime.SynchronizePhysics(error) && !error.empty(), "Invalid changed leaf was accepted");
+    leaf->GetTransform()->SetLocalScale({1, 1, 1});
+    hit(0, true);
+    parent->GetTransform()->SetLocalPosition({4, 0, 0});
+    hit(4, true);
+    query.IgnoredObjectIDs = {id};
+    hit(4, false);
+    query.IgnoredObjectIDs.clear();
+    Check(leaf->RemoveComponent<IRigidbodyComponent>(), "Cannot remove motion boundary");
+    hit(4, true);
+    Check(parent->AddComponent<IRigidbodyComponent>(), "Cannot adopt existing leaf");
+    query.IgnoredObjectIDs = {parent->GetInstanceID()};
+    hit(4, false);
+    query.IgnoredObjectIDs.clear();
+    hit(4, true);
+    Check(scene->DestroyGameObject(parent), "Cannot retire branch");
+    hit(4, false);
+    runtime.FixedUpdate(.02f);
+    Check(std::abs(other->GetTransform()->GetLocalPosition().Z - .04) < .001,
+          "Leaf edits changed unrelated body motion");
+    Check(runtime.EndExecution(error) && runtime.DestroyScene(scene), error);
+}
+
+void CheckPrimitiveMotion(IGRuntime& runtime) {
+    std::string error;
+    auto* scene = runtime.CreateScene("Local shapes");
+    Check(scene && runtime.BeginConstruction(error), error);
+    auto* parent = scene->CreateGameObject("Parent");
+    auto* object = scene->CreateGameObject("Mover", parent);
+    auto* body = object->AddComponent<IRigidbodyComponent>();
+    auto* box = object->AddComponent<IBoxColliderComponent>();
+    Check(body && box && body->SetGravityFactor(0) && body->SetLinearDamping(0) &&
+          box->SetShape({{2, 1, 1}}), "Cannot configure local shape");
+    Check(runtime.EndConstruction(error) && runtime.BeginExecution(error), error);
+    auto* transform = parent->GetTransform();
+    const auto hit = [&](double x, IGameObject* expected) {
+        PhysicsRaycastHit result;
+        const bool found = runtime.Raycast(scene, {{x, 5, 0}, {0, -1, 0}}, 10, result, {}, error);
+        Check(error.empty(), error);
+        Check(expected ? found && result.Collider.ObjectID == expected->GetInstanceID() : !found,
+              "Stale local geometry at x=" + std::to_string(x));
+    };
+    hit(.8, object);
+    transform->SetLocalPosition({4, 0, 0});
+    hit(.8, nullptr);
+    hit(4.8, object);
+    Check(transform->SetLocalRotation({0, 1, 0, 1}), "Cannot rotate parent");
+    hit(4.8, nullptr);
+    transform->SetLocalScale({1, 1, 2});
+    hit(4.8, object);
+    transform->SetLocalScale({1, 1, 0});
+    Check(!runtime.SynchronizePhysics(error) && !error.empty(), "Singular parent was accepted");
+    transform->SetLocalScale({1, 1, 1});
+    Check(transform->SetLocalRotation({}), "Cannot restore parent");
+    Check(box->SetShape({{.5f, 1, 1}}), "Cannot resize local shape");
+    hit(4.8, nullptr);
+    hit(4, object);
+    auto* child = scene->CreateGameObject("Second shape", object);
+    child->GetTransform()->SetLocalPosition({2, 0, 0});
+    Check(child->AddComponent<ISphereColliderComponent>(), "Cannot extend local body");
+    hit(6, child);
+    child->GetTransform()->SetLocalPosition({3, 0, 0});
+    hit(6, nullptr);
+    hit(7, child);
+    Check(scene->DestroyGameObject(child), "Cannot remove compound child");
+    hit(7, nullptr);
+    Check(body->AddImpulse({1, 0, 0}) && body->AddForce({1, 0, 0}), "Cannot queue motion");
+    hit(4, object);
+    runtime.FixedUpdate(.02f);
+    const float speed = body->GetLinearVelocity().X;
+    Check(std::abs(speed - 1.02f) < .001f, "Query consumed or lost a motion command");
+    runtime.FixedUpdate(.02f);
+    Check(std::abs(body->GetLinearVelocity().X - speed) < .001f, "Motion command was replayed");
+    Check(runtime.EndExecution(error) && runtime.DestroyScene(scene), error);
+}
+
+void CheckMotionCommands(IGRuntime& runtime) {
+    std::string error;
+    auto* scene = runtime.CreateScene("Queued motion");
+    Check(scene, "Cannot create motion scene");
+    auto* mover = scene->CreateGameObject("Mover");
+    auto* rigid = mover->AddComponent<IRigidbodyComponent>();
+    Check(rigid && rigid->SetGravityFactor(0) && rigid->SetInterpolate(true) &&
+          mover->AddComponent<IBoxColliderComponent>(), "Cannot configure motion fixture");
+    auto* obstacle = scene->CreateGameObject("Second body");
+    obstacle->GetTransform()->SetLocalPosition({8, 0, 0});
+    auto* other = obstacle->AddComponent<IRigidbodyComponent>();
+    Check(other && other->SetGravityFactor(0) && obstacle->AddComponent<IBoxColliderComponent>(),
+          "Cannot create second body");
+    Check(runtime.BeginExecution(error), error);
+    // A later, invalid full request must prevent the earlier command from
+    // touching the backend. The same command must work on retry.
+    Check(rigid->SetAngularVelocity({0, 1, 0}) && rigid->SetLinearVelocity({2, 0, 0}) &&
+          rigid->Teleport({4, 0, 0}, {}, false), "Cannot queue motion");
+    obstacle->GetTransform()->SetLocalScale({0, 1, 1});
+    Check(!runtime.SynchronizePhysics(error) && !error.empty(), "Invalid second body was accepted");
+    Check(mover->GetTransform()->GetLocalPosition().X == 0, "Failed sync published an earlier body");
+    obstacle->GetTransform()->SetLocalScale({1, 1, 1});
+    Check(runtime.SynchronizePhysics(error), error);
+    Check(std::abs(mover->GetTransform()->GetLocalPosition().X - 4) < .001 &&
+          std::abs(rigid->GetAngularVelocity().Y - 1) < .001f && std::abs(rigid->GetLinearVelocity().X - 2) < .001f,
+          "Retry lost pending velocity or teleport");
+    Check(rigid->SetLinearVelocity({3, 0, 0}) && runtime.SynchronizePhysics(error), error);
+    Check(std::abs(rigid->GetLinearVelocity().X - 3) < .001f && std::abs(rigid->GetAngularVelocity().Y - 1) < .001f,
+          "Unchanged pose suppressed velocity publication");
+    // Raycast synchronizes input without publishing. An explicit velocity
+    // written afterwards must inherit the backend's other channel.
+    PhysicsRaycastHit ray;
+    Check(rigid->Teleport({4, 0, 0}, {}, true) &&
+          runtime.Raycast(scene, {{4, 4, 0}, {0, -1, 0}}, 8, ray, {}, error), error);
+    Check(rigid->SetLinearVelocity({5, 0, 0}) && runtime.SynchronizePhysics(error), error);
+    Check(rigid->GetAngularVelocity().Y == 0 && std::abs(rigid->GetLinearVelocity().X - 5) < .001f,
+          "A geometry query restored angular velocity cleared by teleport");
+    Check(rigid->SetLinearVelocity({2, 0, 0}) &&
+          runtime.Raycast(scene, {{4, 4, 0}, {0, -1, 0}}, 8, ray, {}, error) &&
+          rigid->SetAngularVelocity({0, 1, 0}) && runtime.SynchronizePhysics(error), error);
+    Check(std::abs(rigid->GetAngularVelocity().Y - 1) < .001f && std::abs(rigid->GetLinearVelocity().X - 2) < .001f,
+          "A geometry query lost a pending linear velocity");
+
+    auto* queries = dynamic_cast<IPhysicsShapeQueries*>(&runtime);
+    auto* sweep = dynamic_cast<IRigidbodySweep*>(rigid);
+    Check(queries && sweep, "Missing physical query interfaces");
+    PhysicsQueryShape probe{{4, 4, 0}, {}, CapsuleColliderShape{.25f, 2, PhysicsAxis::Y}};
+    PhysicsQuerySettings filter;
+    std::vector<PhysicsShapeHit> hits;
+    const auto cast = [&] { return queries->CastShape(scene, probe, {0, -8, 0}, hits, filter, error); };
+    Check(cast() && hits.size() == 1 && hits.front().Collider.ObjectID == mover->GetInstanceID(), error);
+    const double upright = hits.front().Distance;
+    filter.IgnoredObjectIDs = {mover->GetInstanceID()};
+    Check(!cast() && hits.empty() && error.empty(), "Single-object exclusion retained a result");
+    filter.IgnoredObjectIDs = {obstacle->GetInstanceID(), obstacle->GetInstanceID()};
+    Check(cast() && hits.size() == 1 && std::abs(hits.front().Distance - upright) < .001,
+          "Exclusion list leaked into a later cast");
+    filter.IgnoredObjectIDs.clear();
+    probe.Geometry = CapsuleColliderShape{.25f, 2, PhysicsAxis::X};
+    Check(cast() && hits.front().Distance > upright + .5, "Capsule axis was not refreshed");
+    probe.Rotation = {0, 0, 1, 1};
+    Check(cast() && std::abs(hits.front().Distance - upright) < .005, "Capsule rotation was not refreshed");
+    double fraction = 0;
+    Check(sweep->Sweep({8, 0, 0}, fraction, error) && fraction > 0 && fraction < 1, error);
+    mover->SetActive(false);
+    Check(!sweep->Sweep({8, 0, 0}, fraction, error) && fraction == 0 && !error.empty(),
+          "Sweep retained an inactive body");
+    Check(!cast() && hits.empty() && error.empty(), "Inactive collider survived a snapshot query");
+    mover->SetActive(true);
+    Check(runtime.SynchronizePhysics(error) && cast() && hits.size() == 1 &&
+          sweep->Sweep({8, 0, 0}, fraction, error) && fraction > 0 && fraction < 1,
+          "Same-frame reactivation lost a collider or its owner");
+    // Clearing the local physics pose and teleporting back to the previous
+    // backend result must restore physics ownership even at identical TRS.
+    mover->GetTransform()->SetLocalPosition({7, 0, 0});
+    Check(rigid->Teleport({4, 0, 0}, {}, true) && runtime.SynchronizePhysics(error), error);
+    Check(std::abs(mover->GetTransform()->GetLocalPosition().X - 4) < .001 &&
+          rigid->GetAngularVelocity().Y == 0 && rigid->GetLinearVelocity().X == 0,
+          "Repeated teleport did not restore ownership or clear both velocity channels");
+    Check(rigid->Teleport({4, 0, 0}, {0, 1, 0, 1}) && runtime.SynchronizePhysics(error), error);
+    Check(std::abs(mover->GetTransform()->GetWorldMatrix()(0, 0)) < .001, "Same-position rotation was lost");
+
+    auto* zone = obstacle->GetComponent<IBoxColliderComponent>();
+    auto sensor = zone->GetColliderSettings();
+    sensor.IsTrigger = true;
+    Check(obstacle->RemoveComponent<IRigidbodyComponent>() && zone->SetColliderSettings(sensor) &&
+          rigid->SetMotionType(PhysicsMotionType::Kinematic) &&
+          runtime.SynchronizePhysics(error), error);
+    Check(rigid->MoveKinematic({8, 0, 0}, {}) && runtime.SynchronizePhysics(error), error);
+    Check(std::abs(mover->GetTransform()->GetLocalPosition().X - 4) < .001, "Preview consumed kinematic target");
+    for (int i = 0; i < 3; ++i) runtime.FixedUpdate(1.f / 60);
+    Check(std::abs(mover->GetTransform()->GetLocalPosition().X - 8) < .001 &&
+          std::abs(rigid->GetLinearVelocity().X) < .001f, "Kinematic target or subsequent stop was lost");
+    unsigned stay = 0, exit = 0;
+    const auto token = zone->RegisterTriggerStay([&](const TriggerEvent&) { ++stay; });
+    const auto end = zone->RegisterTriggerExit([&](const TriggerEvent&) { ++exit; });
+    runtime.FixedUpdate(1.f / 60);
+    Check(stay == 1 && zone->UnregisterTriggerStay(token), "Late trigger listener missed an existing pair");
+    runtime.FixedUpdate(1.f / 60);
+    Check(rigid->MoveKinematic({4, 0, 0}, {}), "Cannot leave trigger");
+    for (int i = 0; i < 3; ++i) runtime.FixedUpdate(1.f / 60);
+    Check(stay == 1 && exit == 1 && zone->UnregisterTriggerExit(end), "Trigger phases were not independent");
+    Check(runtime.EndExecution(error) && runtime.DestroyScene(scene), error);
+}
+
+void CheckSubscriptionLifetime(IGRuntime& runtime) {
+    std::string error;
+    auto* scene = runtime.CreateScene("Contact subscription lifetime");
+    auto* zone = scene->CreateGameObject("Sensor");
+    auto* sensor = zone->AddComponent<IBoxColliderComponent>();
+    auto* node = scene->CreateGameObject("Visitor");
+    node->GetTransform()->SetLocalPosition({6, 0, 0});
+    auto* body = node->AddComponent<IRigidbodyComponent>();
+    auto* visitor = node->AddComponent<ISphereColliderComponent>();
+    Check(sensor && visitor && body && body->SetMotionType(PhysicsMotionType::Kinematic) &&
+          sensor->SetShape({{4, 4, 4}}), "Cannot configure contact pair");
+    auto settings = sensor->GetColliderSettings();
+    settings.IsTrigger = true;
+    Check(sensor->SetColliderSettings(settings) && runtime.BeginExecution(error) &&
+          runtime.SynchronizePhysics(error), error);
+    const auto steps = [&] {
+        for (int i = 0; i < 3; ++i) runtime.FixedUpdate(1.f / 60);
+    };
+    steps(); // Both colliders have already synchronized without subscribers.
+    const auto original = visitor->GetComponentInstanceID();
+    const auto zoneID = zone->GetInstanceID();
+    unsigned initial = 0, added = 0, stale = 0, exits = 0, fresh = 0, finalExit = 0;
+    bool wrong = false;
+    IColliderComponent* pair[]{sensor, visitor};
+    std::uint64_t tokens[2]{};
+    // Do not depend on backend pair ordering. The first callback replaces
+    // the subscription on the other side before that side receives Enter.
+    for (unsigned side = 0; side < 2; ++side) {
+        tokens[side] = pair[side]->RegisterTriggerEnter([&, side](const TriggerEvent& event) {
+            ++initial;
+            auto* other = pair[1 - side];
+            wrong |= !other->UnregisterTriggerEnter(tokens[1 - side]);
+            tokens[1 - side] = other->RegisterTriggerEnter([&, first = event.Self](const TriggerEvent& next) {
+                ++added;
+                wrong |= next.Other != first;
+            });
+            wrong |= !tokens[1 - side];
+        });
+        Check(tokens[side] != 0, "Cannot register a late listener");
+    }
+    Check(body->MoveKinematic({0, 0, 0}, {}), "Cannot enter sensor");
+    steps();
+    Check(!wrong && initial == 1 && added == 1, "A callback did not update the other side of the pair");
+    // Remove all Enter subscriptions before replacing their captured visitor.
+    for (unsigned side = 0; side < 2; ++side)
+        Check(pair[side]->UnregisterTriggerEnter(tokens[side]), "Cannot retire active subscription");
+    Check(visitor->RegisterTriggerExit([&](const TriggerEvent&) { ++stale; }) &&
+          sensor->RegisterTriggerExit([&](const TriggerEvent& event) {
+              ++exits;
+              wrong |= event.Other.ComponentID != original || event.Other.ObjectID != node->GetInstanceID();
+          }), "Cannot observe retirement");
+    Check(node->RemoveComponent<ISphereColliderComponent>(), "Cannot retire visitor");
+    auto* replacement = node->AddComponent<ISphereColliderComponent>();
+    Check(replacement && replacement->GetComponentInstanceID() != original &&
+          replacement->RegisterTriggerEnter([&](const TriggerEvent&) { ++fresh; }) &&
+          replacement->RegisterTriggerExit([&](const TriggerEvent& event) {
+              ++finalExit;
+              wrong |= event.Other.ObjectID != zoneID;
+          }), "Cannot register replacement before synchronization");
+    steps();
+    Check(!wrong && !stale && !finalExit && exits == 1 && fresh == 1,
+          "A retired contact was lost or delivered to a replacement");
+    Check(scene->DestroyGameObject(zone), "Cannot destroy sensor");
+    steps();
+    Check(!wrong && finalExit == 1 && exits == 1 && !stale, "Surviving collider lost the destroyed peer's exit");
+    Check(runtime.EndExecution(error) && runtime.DestroyScene(scene), error);
+}
+
 // Create children before the moving parent so ID order differs from the
 // order required to convert backend world poses to local transforms.
 void CheckPublicationOrder(IGRuntime& runtime) {
@@ -174,6 +455,110 @@ double TimeMs(auto&& run) {
     const auto start = Clock::now();
     run();
     return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+}
+
+void CheckMovingMeshIndex() {
+    // Same index and fast-path predicate as BuildRequests. Count owners,
+    // not shapes or replacement operations, independently of machine speed.
+    struct Record { std::uint64_t ComponentID; bool MovingMesh = false; };
+    PhysicsBodyIndex<Record> index;
+    auto first = index.Install(1, {10}, false);
+    auto second = index.Install(2, {0}, true);
+    Check(!index.HasMovingMesh(), "Primitive body or static mesh suppressed motion reuse");
+    auto* address = &first->second;
+    index.SetMesh(first, true);
+    Check(index.HasMovingMesh(), "Missing newly declared mesh with unchanged empty geometry");
+    index.SetMesh(first, true);
+    first = index.Install(1, {11}, true);
+    second = index.Install(2, {22}, true);
+    Check(&first->second == address && index.HasMovingMesh(), "Mesh rebuild invalidated the owner record");
+    index.erase(second);
+    Check(index.HasMovingMesh(), "Retiring one of two owners reenabled motion reuse");
+    first = index.Install(1, {0}, true);
+    Check(!index.HasMovingMesh(), "Converting the last mesh to static kept motion reuse disabled");
+    first = index.Install(1, {12}, true);
+    Check(index.HasMovingMesh(), "Reactivated mesh did not disable motion reuse");
+    first = index.Install(1, {12}, false);
+    Check(!index.HasMovingMesh(), "Primitive replacement kept a moving mesh registered");
+    index.SetMesh(first, true);
+    index.SetMesh(first, false);
+    Check(!index.HasMovingMesh(), "Removing an empty mesh retained its owner");
+    index.SetMesh(first, true);
+    index.erase(first);
+    Check(!index.HasMovingMesh(), "Removing the last mesh body kept motion reuse disabled");
+}
+
+void CheckMovingMeshRetirement(IGRuntime& runtime) {
+    std::string error;
+    auto* scene = runtime.CreateScene("Moving mesh retirement");
+    Check(scene && runtime.BeginConstruction(error), error);
+    for (unsigned i = 0; i < 128; ++i) {
+        auto* node = scene->CreateGameObject("Independent body");
+        node->GetTransform()->SetLocalPosition({4. + i * 2., 0, 0});
+        Check(node->AddComponent<IBoxColliderComponent>() && node->AddComponent<IRigidbodyComponent>(),
+              "Cannot create reference bodies");
+    }
+    auto* owner = scene->CreateGameObject("Changing body");
+    auto* body = owner->AddComponent<IRigidbodyComponent>();
+    Check(body && runtime.EndConstruction(error) && runtime.BeginExecution(error), error);
+    const auto cube = GetBuiltinMeshReference(PrimitiveType::Cube);
+    const auto addMesh = [&](IGameObject* node) {
+        auto* mesh = node->AddComponent<IMeshColliderComponent>();
+        Check(mesh && mesh->SetShape({cube, true}), "Cannot add convex mesh");
+    };
+    const auto sync = [&] { Check(runtime.SynchronizePhysics(error), error); };
+    // A ray synchronizes geometry without stepping or publishing. Use a
+    // constant target so the backend query is the same in every sample.
+    const auto measure = [&] {
+        sync();
+        Samples samples;
+        for (auto& sample : samples) sample = TimeMs([&] {
+            PhysicsRaycastHit hit;
+            for (unsigned i = 0; i < 24; ++i)
+                Check(runtime.Raycast(scene, {{4, 3, 0}, {0, -1, 0}}, 6, hit, {}, error), error);
+        });
+        return Median(samples);
+    };
+    const auto expect = [&](IGameObject* target, double z = 0.) {
+        PhysicsRaycastHit hit;
+        const bool found = runtime.Raycast(scene, {{0, 3, z}, {0, -1, 0}}, 6, hit, {}, error);
+        Check(error.empty() && (target ? found && hit.Collider.ObjectID == target->GetInstanceID() : !found),
+              "Stale moving mesh geometry");
+    };
+    const double baseline = measure();
+    addMesh(owner);
+    const double moving = measure();
+    expect(owner);
+    auto* leaf = scene->CreateGameObject("Compound mesh", owner);
+    leaf->GetTransform()->SetLocalPosition({0, 0, 2});
+    addMesh(leaf);
+    sync();
+    Check(owner->RemoveComponent<IMeshColliderComponent>(), "Cannot remove first shape");
+    sync();
+    expect(nullptr);
+    expect(leaf, 2);
+    Check(scene->DestroyGameObject(leaf), "Cannot retire final compound mesh");
+    const double detached = measure();
+    expect(nullptr, 2);
+    addMesh(owner);
+    sync();
+    Check(body->SetEnabled(false), "Cannot switch mesh to static");
+    const double converted = measure();
+    expect(owner);
+    Check(body->SetEnabled(true), "Cannot restore moving mesh");
+    sync();
+    Check(owner->RemoveComponent<IMeshColliderComponent>() && owner->AddComponent<ISphereColliderComponent>(),
+          "Cannot replace moving mesh with primitive");
+    const double replaced = measure();
+    expect(owner);
+    addMesh(owner);
+    sync();
+    Check(scene->DestroyGameObject(owner), "Cannot remove mesh body");
+    const double removed = measure();
+    expect(nullptr);
+    std::cout << "mesh_sync_ms baseline=" << baseline << " moving=" << moving << " detached=" << detached
+              << " converted=" << converted << " replaced=" << replaced << " removed=" << removed << '\n';
+    Check(runtime.EndExecution(error) && runtime.DestroyScene(scene), error);
 }
 
 IGameObject* AttachDisplay(IGRuntime& runtime, IGameObject* parent) {
@@ -433,7 +818,7 @@ void CheckLeafCost(IGRuntime& runtime) {
         nodes.back()->GetTransform()->SetLocalPosition({1, 2, 3});
     };
     frame();
-    Samples create{}, destroy{}, replacement{}, visual{}, visualDestroy{}, step{}, topology{};
+    Samples create{}, destroy{}, replacement{}, visual{}, visualDestroy{}, step{}, independent{}, compound{}, topology{};
     for (std::size_t i = 0; i < step.size(); ++i) {
         auto* extra = scene->CreateGameObject("Extra", parent);
         Check(extra, "Cannot add Transform leaf");
@@ -453,7 +838,15 @@ void CheckLeafCost(IGRuntime& runtime) {
         replace();
         step[i] = TimeMs(frame);
         auto* collider = scene->CreateGameObject("Physical", parent);
-        Check(collider && collider->AddComponent<IBoxColliderComponent>(), "Cannot add control collider");
+        Check(collider && collider->AddComponent<IBoxColliderComponent>() &&
+              collider->AddComponent<IRigidbodyComponent>(), "Cannot add standalone collider");
+        independent[i] = TimeMs(sync);
+        // Adding a child shape changes the attachment and compound shape order.
+        auto* child = scene->CreateGameObject("Compound shape", collider);
+        Check(child && child->AddComponent<ISphereColliderComponent>(), "Cannot extend compound");
+        compound[i] = TimeMs(sync);
+        // Moving the whole physical hierarchy changes its ancestry and depth.
+        Check(collider->SetParent(scene, false), "Cannot move control branch");
         topology[i] = TimeMs(sync);
         Check(scene->DestroyGameObject(collider), "Cannot destroy control collider");
         frame();
@@ -463,13 +856,17 @@ void CheckLeafCost(IGRuntime& runtime) {
               << " destroy_sync=" << Median(destroy) << " replace_sync=" << Median(replacement)
               << " visual_sync=" << Median(visual) << " visual_destroy=" << Median(visualDestroy)
               << " replace_frame=" << Median(step)
-              << " add_collider_sync=" << Median(topology) << '\n';
+              << " add_collider_sync=" << Median(independent)
+              << " compound_sync=" << Median(compound)
+              << " reparent_sync=" << Median(topology) << '\n';
     // Compare against a real topology change on the same tree and backend.
     // No absolute frame budget or assumption about processor speed.
     Check(4 * std::max({Median(create), Median(destroy), Median(replacement)}) < Median(topology),
           "Transform leaf edit costs as much as a physical topology change");
     Check(4 * std::max(Median(visual), Median(visualDestroy)) < Median(topology),
           "Display subtree edit costs as much as a physical topology change");
+    Check(4 * std::max(Median(independent), Median(compound)) < Median(topology),
+          "Local body or compound edit revisited the entire hierarchy");
 }
 }
 
@@ -485,6 +882,12 @@ int main(int argc, char** argv) {
         std::string error;
         Check(runtime->SetProjectSettings(settings, error), error);
         CheckTopology(*runtime);
+        CheckIndependentChanges(*runtime);
+        CheckPrimitiveMotion(*runtime);
+        CheckMotionCommands(*runtime);
+        CheckSubscriptionLifetime(*runtime);
+        CheckMovingMeshIndex();
+        CheckMovingMeshRetirement(*runtime);
         CheckPublicationOrder(*runtime);
         CheckMovingContacts(*runtime);
         CheckMixedTree(*runtime);

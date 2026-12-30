@@ -1,6 +1,7 @@
 #include "RuntimePhysicsSystem.h"
 #include "Components/TransformComponent.h"
 #include "GameObject.h"
+#include "../../Tools/FrameTiming.h"
 #include <exception>
 #include <memory>
 
@@ -55,6 +56,44 @@ bool RuntimePhysicsSystem::HasPhysicsComponents(const GameObjectState &object) {
             return true;
     return false;
 }
+bool RuntimePhysicsSystem::TrackBranchChange(SceneWorld &world, const GameObjectState &object, SceneNodeEventType type) {
+    if (!world.SnapshotKnown || !world.PhysicsIndexValid || world.Revision != world.SnapshotRevision ||
+        world.BuildingRequests || type == SceneNodeEventType::Reparent)
+        return false;
+    if (type == SceneNodeEventType::Create || type == SceneNodeEventType::ComponentAdded) {
+        // A subsequent ancestor edit must see this pending leaf immediately.
+        for (const auto *node = &object; node; node = node->Parent)
+            world.PhysicsBranches.insert(node->ID);
+    }
+    if (type == SceneNodeEventType::Create || type == SceneNodeEventType::Destroy ||
+        type == SceneNodeEventType::ComponentAdded || type == SceneNodeEventType::ComponentRemoved)
+        world.PhysicsOrderDirty = true;
+    // Include potential compound owners on both sides of an enabled/disabled
+    // or pending removal boundary. A transform-only group can also activate
+    // several independent bodies at once.
+    const auto *root = &object;
+    for (auto *parent = object.Parent; parent; parent = parent->Parent)
+        if (parent->Object->GetComponent<IRigidbodyComponent>())
+            root = parent;
+    if (world.ChangedBranches.contains(root->ID) && world.ChangedBranches.contains(object.ID))
+        return true;
+    std::vector<const GameObjectState *> pending{root};
+    while (!pending.empty()) {
+        const auto *node = pending.back();
+        pending.pop_back();
+        auto [change, inserted] = world.ChangedBranches.try_emplace(node->ID);
+        if (inserted && world.ByTransform.contains(node->ID)) {
+            const auto previous = world.Bodies.find(node->ID);
+            if (previous != world.Bodies.end() && !previous->second.ComponentID)
+                for (const auto *ancestor = node; ancestor; ancestor = ancestor->Parent)
+                    change->second.push_back(ancestor->ID);
+        }
+        for (const auto *child : node->Children)
+            if (world.PhysicsBranches.contains(child->ID))
+                pending.push_back(child);
+    }
+    return true;
+}
 void RuntimePhysicsSystem::InvalidateScene(uint64_t scene, const GameObjectState &object, SceneNodeEventType type) {
     const auto found = _Worlds.find(scene);
     if (found == _Worlds.end() || !found->second)
@@ -68,7 +107,6 @@ void RuntimePhysicsSystem::InvalidateScene(uint64_t scene, const GameObjectState
         [[fallthrough]];
     case SceneNodeEventType::ComponentAdded:
     case SceneNodeEventType::ComponentRemoved:
-        world.PhysicsIndexValid = false;
         break;
     case SceneNodeEventType::Destroy:
     case SceneNodeEventType::Reparent:
@@ -76,11 +114,11 @@ void RuntimePhysicsSystem::InvalidateScene(uint64_t scene, const GameObjectState
     case SceneNodeEventType::SiblingOrderChanged:
         if (world.PhysicsIndexValid && !world.PhysicsBranches.contains(object.ID))
             return;
-        if (type != SceneNodeEventType::ActiveChanged)
-            world.PhysicsIndexValid = false;
         // Preserve the original shape order until the next full synchronization.
-        if (type == SceneNodeEventType::SiblingOrderChanged)
+        if (type == SceneNodeEventType::SiblingOrderChanged) {
+            world.PhysicsOrderDirty = true;
             return;
+        }
         break;
     case SceneNodeEventType::LayerChanged:
         // Collision layers belong to the shape's owner and are not inherited.
@@ -90,12 +128,25 @@ void RuntimePhysicsSystem::InvalidateScene(uint64_t scene, const GameObjectState
     default:
         break;
     }
+    if (TrackBranchChange(world, object, type))
+        return;
+    if (type != SceneNodeEventType::ActiveChanged && type != SceneNodeEventType::LayerChanged &&
+        type != SceneNodeEventType::ComponentChanged)
+        world.PhysicsIndexValid = false;
+    if (world.SnapshotKnown && world.SnapshotRevision == world.Revision)
+        GAMESPROUT_CSV_FRAME_COUNT(Runtime, "physics/invalidate_scene", static_cast<unsigned>(type));
     ++world.Revision;
 }
 void RuntimePhysicsSystem::InvalidateTransform(uint64_t scene, uint64_t object) {
     const auto found = _Worlds.find(scene);
-    if (found != _Worlds.end() && found->second && found->second->StaticBodiesByTransform.contains(object))
-        found->second->DirtyStaticTransforms.insert(object);
+    if (found == _Worlds.end() || !found->second) return;
+    auto &world = *found->second;
+    const auto dependency = world.ByTransform.find(object);
+    if (dependency == world.ByTransform.end()) return;
+    if (auto *body = dependency->second.RootBody)
+        body->RootPoseValid = false;
+    if (!dependency->second.Statics.empty())
+        world.DirtyStaticTransforms.insert(object);
 }
 void RuntimePhysicsSystem::ForgetScene(uint64_t scene) {
     // Called at scene removal, after any active contact batch has returned.
@@ -165,13 +216,23 @@ bool RuntimePhysicsSystem::Step(float delta, StepFailure &failure) {
             auto *world = EnsureWorld(scene, error);
             if (!world) return false;
             stage = Stage::Synchronize;
-            if (!Synchronize(scene, *world, delta, error)) return false;
+            {
+                GAMESPROUT_CSV_FRAME_SCOPE(Runtime, "physics/sync");
+                if (!Synchronize(scene, *world, delta, error)) return false;
+            }
             // Stable static-only pairs have neither moving poses nor pending exits.
             if (world->DynamicBodies.empty() && !world->BackendNeedsStep) return true;
             stage = Stage::Step;
-            if (!world->Backend.Step(delta, contacts, error)) return false;
+            {
+                GAMESPROUT_CSV_FRAME_SCOPE(Runtime, "physics/backend");
+                if (!world->Backend.Step(delta, contacts, error)) return false;
+            }
+            GAMESPROUT_CSV_FRAME_COUNT(Runtime, "physics/contacts", contacts.size());
             stage = Stage::Publish;
-            if (!PublishTransforms(*world, true, error)) return false;
+            {
+                GAMESPROUT_CSV_FRAME_SCOPE(Runtime, "physics/publish");
+                if (!PublishTransforms(*world, true, error)) return false;
+            }
             world->BackendNeedsStep = false;
             completed.push_back({id, std::move(contacts)});
             return true;
@@ -217,8 +278,11 @@ bool RuntimePhysicsSystem::Step(float delta, StepFailure &failure) {
     }
     // Even on failure, publish the committed prefix exactly once, after
     // traversal. StepPhysics holds the operation barrier across all callbacks.
-    for (const auto &done : completed)
-        if (!done.Contacts.empty()) Dispatch(done.Contacts);
+    {
+        GAMESPROUT_CSV_FRAME_SCOPE(Runtime, "physics/dispatch");
+        for (const auto &done : completed)
+            if (!done.Contacts.empty()) Dispatch(done.Contacts);
+    }
     return !failure.SceneID;
 }
 void RuntimePhysicsSystem::Reset() {
