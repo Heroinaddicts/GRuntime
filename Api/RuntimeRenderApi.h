@@ -206,7 +206,7 @@ struct RenderStatistics {
     std::uint32_t VisibleVegetationInstances = 0;
 };
 
-class IRuntimeRenderer {
+class GRUNTIME_PUBLIC_TYPE IRuntimeRenderer {
 public:
     virtual ~IRuntimeRenderer() = default;
     // 不推进游戏逻辑，不改变 Scene/MainCamera 或节点；不可在 Runtime 回调中调用。
@@ -241,7 +241,7 @@ public:
 // Created by Runtime, deleted by the caller before its Runtime/resource provider.
 // Window-backed instances release their presentation binding before the native
 // window is destroyed. Recreate the viewport after a native handle replacement.
-class IRuntimeViewport : public IRuntimeRenderer {
+class GRUNTIME_PUBLIC_TYPE IRuntimeViewport : public IRuntimeRenderer {
 public:
     // Tightly packed RGBA8 after a successful offscreen submission, including
     // clear-only frames. A new Render attempt or successful Resize invalidates

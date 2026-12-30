@@ -6,7 +6,9 @@
 #include "RuntimeShaderData.h"
 #include "Memory/ByteBuffer.h"
 #include <array>
+#include <memory>
 #include <span>
+#include <vector>
 
 namespace GRuntime {
 
@@ -110,6 +112,24 @@ struct TexturePrefetchSource {
     TextureDimension Dimension = TextureDimension::Texture2D;
     std::uint32_t MipLevels = 1;
     std::vector<TextureSubresource> Subresources;
+};
+
+// Exactly one source: an absolute UTF-8 path or immutable bytes for the entire
+// prepared artifact. ArtifactSize includes all declared mip levels and layers.
+struct TextureUploadSource : TexturePrefetchSource {
+    // The provider must not mutate these bytes while a lease is outstanding.
+    // Runtime uploads from the lease directly, without opening any file.
+    std::shared_ptr<const std::vector<std::uint8_t>> ArtifactBytes{};
+};
+
+// Optional extension discovered by dynamic_cast from IRuntimeResourceProvider.
+// On the provider's owning thread, Runtime queries this extension instead of
+// ResolveTexturePrefetch when available. Return false to use LoadTexture.
+// Synchronous fallback must use the same authoritative source for this revision.
+class GRUNTIME_PUBLIC_TYPE ITextureUploadSourceProvider {
+public:
+    virtual ~ITextureUploadSourceProvider()=default;
+    virtual bool ResolveTextureUploadSource(const ResourceReference& reference,TextureUploadSource& source)=0;
 };
 
 struct EnvironmentRenderData {

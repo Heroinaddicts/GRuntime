@@ -33,7 +33,7 @@ void RenderResourceCache::ClearPreparedResources() {
     Meshes.clear();Textures.clear();Materials.clear();
 }
 RenderResourceCache::~RenderResourceCache() {
-    delete TextureUploadTarget;
+    TextureUploading.reset();
     ClearPreparedResources();
     for(auto& entry:Pipelines)delete entry.second;
     for(auto& entry:FullscreenPipelines)delete entry.second;
@@ -44,6 +44,7 @@ RenderResourceCache::~RenderResourceCache() {
 void RenderResourceCache::Synchronize() {
     const auto revision=Provider.GetRevision();
     if(_RevisionKnown&&revision==_Revision)return;
+    if(TextureUploading||!TextureRequests.empty())PruneTextureRequests(false);
     std::set<Renderer::ResourceKey> meshes,textures,materials,shaders;
     const auto changed=[&](const auto& values,auto& output) {
         for(const auto& [key,value]:values) {
@@ -85,7 +86,7 @@ void RenderResourceCache::Synchronize() {
         for(const auto& binding:material.Data.Textures)
             reset|=textures.count(Renderer::ResourceKey(binding.Texture))!=0;
         if(reset) {
-            material.ShaderAttempted=false;material.ShaderReady=false;
+            material.ShaderAttempted=false;material.BoundShader=nullptr;
             material.TexturePrefetchConsidered=false;
             material.VertexUniforms.clear();material.FragmentUniforms.clear();material.ShaderTextures.clear();
             if(material.Loaded)material.Error.clear();

@@ -1,8 +1,11 @@
 #include "../Renderer/RuntimeShadowsMath.h"
 #include "../Renderer/RuntimeFrustum.h"
+#include "../Renderer/RuntimeShadowVisibility.h"
+#include "../Renderer/RuntimeShadowOrder.h"
 #include <iostream>
 #include <limits>
 #include <stdexcept>
+#include <vector>
 
 using namespace GRuntime;
 
@@ -96,6 +99,198 @@ bool CheckReceiverFootprints(const FrameCamera& camera,float aspect,const Runtim
     return clipsUnusedTexels;
 }
 
+void CheckCasterVisibility(const RuntimeShadowMath::CascadeSet& cascades,
+    const std::array<RuntimeShadowMath::ReceiverFootprint,4>& footprints) {
+    using namespace RuntimeShadowMath;
+    struct CellBounds {
+        bool HasBounds;
+        RenderFrustum::Box WorldBox;
+    };
+    struct Part { const CellBounds* Cell; };
+    struct Item { const Part* Vegetation; bool CullBoxKnown,Skinned; RenderFrustum::Box CullBox; };
+    struct Section { const Item* Object; Bounds World; std::uint8_t VisibleCascades=0xff; };
+    constexpr Vector3 extent{.5f,.75f,1.f};
+    const CellBounds cell{true,{{-12,-1,-32},{12,1,-8},Mat4d{}}};
+    const Part part{&cell};
+    std::array<Item,90> items{};
+    std::vector<Section> sections;
+    for(unsigned i=0;i<items.size();++i) {
+        const Vector3 center{i%3==0?0.f:float(i%17)-8,0.f,i%5==0?-300.f:-10.f-float(i%20)};
+        items[i]={i%4==0&&i%5?&part:nullptr,i%3!=0,i%2!=0,{center-extent,center+extent,Mat4d{}}};
+        for(unsigned section=0;section<1+i%6;++section)sections.push_back({&items[i],{center,extent}});
+    }
+    for(auto layer:{CasterVisibility::Layer::Primary,CasterVisibility::Layer::Dynamic})
+    for(bool clipped:{false,true}) {
+        const CasterVisibility visibility(cascades,clipped?footprints.data():nullptr,layer);
+        // A worker block may split any section group or plant cell.
+        for(std::size_t begin=0;begin<sections.size();begin+=7)
+            visibility.Mark(std::span(sections).subspan(begin,std::min<std::size_t>(7,sections.size()-begin)));
+        Check(!visibility.Mark(std::span(sections)),"Unchanged per-section cascade masks were discarded");
+        sections.back().VisibleCascades^=1u;
+        Check(visibility.Mark(std::span(sections)),"A single changed cascade mask failed to invalidate retained batches");
+        unsigned kept=0;
+        for(const auto& section:sections) {
+            const auto& item=*section.Object;
+            unsigned expected=0;
+            for(unsigned i=0;i<cascades.Count;++i) {
+                const auto& p=cascades.Entries[i].ViewProjection;
+                const auto& r=footprints[i];
+                const bool crop=clipped&&layer==CasterVisibility::Layer::Primary;
+                const auto volume=crop?RenderFrustum::Frustum(p,std::max(-1.,r.Minimum[0]),std::min(1.,r.Maximum[0]),
+                    std::max(-1.,r.Minimum[1]),std::min(1.,r.Maximum[1])):RenderFrustum::Frustum(p);
+                if(item.Vegetation&&!volume.Intersects(cell.WorldBox))continue;
+                const bool hit=item.CullBoxKnown&&!item.Skinned&&(!clipped||crop)?
+                    volume.Intersects(item.CullBox)&&(!clipped||r.Rays.MayReach(section.World)):
+                    IntersectsShadowClip(section.World,p,clipped?&r:nullptr);
+                if(hit)expected|=1u<<i;
+            }
+            Check(section.VisibleCascades==expected,"Grouped caster visibility differs from per-section atlas testing");
+            kept+=expected!=0;
+        }
+        Check(kept&&kept<sections.size(),"Caster visibility fixture must retain and reject sections");
+        // A rejected packet keeps its old masks. Re-entering the view must
+        // force selection even when those masks happen to be correct.
+        CellBounds outside{true,{{10000,10000,10000},{10001,10001,10001},Mat4d{}}};
+        const CellBounds inside{false,{}};
+        const Part farPart{&outside},nearPart{&inside};
+        const Item farItem{&farPart,false,false,{}},nearItem{&nearPart,false,false,{}};
+        struct Packet { std::vector<Section> Sections; bool Hidden=false; };
+        std::vector<Packet> packets(3);
+        packets[0].Sections.assign(16,{&farItem,{{0,0,-10},extent}});
+        packets[2].Sections.assign(4,{&nearItem,{{0,0,-10},extent}});
+        Check(visibility.MarkCells(std::span(packets).first(2))&&packets[0].Hidden&&
+              packets[0].Sections[0].VisibleCascades==0xff&&packets[2].Sections[0].VisibleCascades==0xff,
+              "Cell rejection touched cold sections or a neighbouring worker");
+        Check(visibility.MarkCells(std::span(packets).last(1))&&!visibility.MarkCells(std::span(packets)),
+              "Unchanged cell masks invalidated cached shadow batches");
+        const auto expected=packets[2].Sections.front().VisibleCascades;
+        Check(expected!=0,"Visible cell was rejected");
+        for(auto& part:packets[0].Sections)part.VisibleCascades=expected;
+        outside.HasBounds=false;
+        Check(visibility.MarkCells(std::span(packets))&&!packets[0].Hidden&&
+              !visibility.Mark(std::span(packets[0].Sections))&&!visibility.MarkCells(std::span(packets)),
+              "Cell re-entry with identical masks kept stale shadow batches");
+        outside.HasBounds=true;
+        Check(visibility.MarkCells(std::span(packets))&&packets[0].Hidden&&
+              !visibility.MarkCells(std::span(packets)),"A hidden cell continued to contribute");
+    }
+}
+
+void CheckCasterOrder() {
+    std::vector<std::size_t> order;
+    for(const auto size:{0u,15u,255u,256u,257u,4096u,8192u})for(const auto states:{1u,17u,33u,4096u}) {
+        const auto state=[&](std::size_t i){return (i*71+(i/7)*13)%states;};
+        const auto before=[&](std::size_t a,std::size_t b){return state(a)<state(b);};
+        std::vector<std::size_t> expected(size);
+        std::iota(expected.begin(),expected.end(),std::size_t{0});
+        std::stable_sort(expected.begin(),expected.end(),before);
+        // Different sections may have the same leading keys. Reuse the
+        // output across changes of count and much less repetitive layouts.
+        RuntimeShadowMath::BuildCasterOrder(order,size,before,[&](auto i){return state(i)%5;});
+        Check(order==expected,"Caster grouping changed section order or stable ties");
+        // All groups share the last slot. Exercise wraparound, fallback to
+        // stable sort and reuse of an output previously containing indices.
+        RuntimeShadowMath::BuildCasterOrder(order,size,before,[](auto){return ~std::size_t{0};});
+        Check(order==expected,"Colliding caster groups changed stable section order");
+    }
+}
+void CheckRetainedCasterDepth() {
+    using namespace RuntimeShadowMath;
+    FrameCamera camera;
+    camera.Projection.NearPlane=.1f;
+    camera.Projection.FarPlane=500;
+    camera.Projection.VerticalFovRadians=Pi/3;
+    CasterDepthCache cache;
+    for(int row=-12;row<=12;++row)for(int col=-18;col<=18;++col)
+        cache.World.push_back({{float(col*3),float(row*3),float((row-6)*5)},{.25f,4,.3f}});
+    Bounds moving{{0,2,-9},{1,1,1}};
+    Vector3 light{.3f,.8f,.6f};
+    const auto verify=[&](unsigned count,float distance) {
+        auto all=cache.World;
+        all.push_back(moving);
+        CascadeSet full,cached;
+        Check(Build(camera,16.f/9,light,distance,count,1024,all.data(),all.size(),full)&&
+              Build(camera,16.f/9,light,distance,count,1024,&moving,1,cached,1,nullptr,0xf,{},1,0,{},&cache),
+              "Failed to fit mixed resident and moving casters");
+        for(unsigned i=0;i<count;++i) {
+            const auto& a=full.Entries[i];
+            const auto& b=cached.Entries[i];
+            Check(a.DepthRange==b.DepthRange&&a.WorldUnitsPerTexel==b.WorldUnitsPerTexel&&
+                  std::equal(std::begin(a.ViewProjection.Data),std::end(a.ViewProjection.Data),std::begin(b.ViewProjection.Data)),
+                  "Retained casters changed the fitted shadow projection");
+        }
+    };
+    for(auto count:{1u,2u,4u}) {
+        verify(count,100);
+        moving.Center={light.X*200,light.Y*200,light.Z*200-9};
+        verify(count,100);
+        moving.Center={0,2,-9};
+        verify(count,100);
+        camera.View(0,3)+=35;
+        verify(count,100);
+        light.X=-light.X;
+        verify(count,100);
+        verify(count,50);
+    }
+    cache.Clear();
+    cache.World.push_back({{-105,70,-20},{1,2,3}});
+    verify(4,50);
+    // Change the first range's length while retaining subsequent ranges.
+    // Include empty, small, overlapping, off-axis and very tall casters.
+    for(int frame=0;frame<48;++frame) {
+        cache.Clear(frame!=0);
+        for(int cell=0;cell<39;++cell) {
+            const auto first=cache.World.size();
+            const int parts=cell==0?frame%25:cell%4==3?0:cell%4==1?5:32;
+            for(int part=0;part<parts;++part) {
+                const float x=(cell-21)*7.f+part*.35f;
+                const float y=cell==0?float(frame*3):float(part%9);
+                const float z=(cell%7-4)*15.f;
+                cache.World.push_back({{x,y,z},{part==7?66.f:.25f,part==2?25.f:1.f,1.f}});
+            }
+            cache.AppendRange(first,frame&&cell!=0);
+        }
+        camera.View(0,3)=float(frame-24)*3.125f;
+        camera.View(1,3)=float(frame%5)-2;
+        if(frame%9==0)light.X=-light.X;
+        verify(1,30);
+        verify(4,80);
+        verify(4,80);
+        camera.View(2,3)+=.5f;
+        verify(2,50);
+    }
+    cache.Clear();
+    cache.World.push_back({{},{1,-1,1}});
+    cache.AppendRange(0,false);
+    CascadeSet rejected;
+    Check(!Build(camera,1,light,50,4,1024,nullptr,0,rejected,1,nullptr,0xf,{},1,0,{},&cache),
+          "Retained invalid bounds bypassed shadow fitting validation");
+    cache.Clear();
+    cache.World.assign(9,moving);
+    cache.AppendRange(0,false);
+    cache.World.push_back(moving);
+    cache.AppendRange(9,false);
+    verify(4,60);
+    cache.Clear(true);
+    cache.World.assign(9,moving);
+    cache.AppendRange(0,true);
+    cache.World.push_back(moving);
+    cache.World.back().Center.X=std::numeric_limits<float>::quiet_NaN();
+    cache.AppendRange(9,false);
+    Check(!Build(camera,1,light,50,4,1024,nullptr,0,rejected,1,nullptr,0xf,{},1,0,{},&cache),
+          "An equal-size edit bypassed validation after a retained range");
+    cache.World.back()=moving;
+    verify(4,60);
+    cache.Clear(true);
+    cache.World.assign(9,moving);
+    cache.AppendRange(0,true);
+    cache.World.push_back(moving);
+    cache.World.push_back({{},{-1,1,1}});
+    cache.AppendRange(9,true);
+    Check(!Build(camera,1,light,50,4,1024,nullptr,0,rejected,1,nullptr,0xf,{},1,0,{},&cache),
+          "Extending a cached range reused outdated validation");
+}
+
 void CheckRadialReceiverBounds(){
     FrameCamera camera;
     camera.Projection.NearPlane=.1f;
@@ -109,6 +304,7 @@ void CheckRadialReceiverBounds(){
     std::array<RuntimeShadowMath::ReceiverFootprint,4> footprints;
     Check(RuntimeShadowMath::BuildReceiverFootprints(camera,aspect,cascades,1024,bias,2.5f,footprints),
         "Cannot clip the radial receiver cone");
+    CheckCasterVisibility(cascades,footprints);
     // At the right edge, x = a * (-z). The outer sphere is reached at y = 0.
     // A frustum truncated at z = -R would include receivers beyond this shell.
     const auto& far=cascades.Entries[3];
@@ -191,6 +387,8 @@ void CheckAutumnFieldRadialFit(){
 int main(){
     try{
         CheckRadialReceiverBounds();
+        CheckCasterOrder();
+        CheckRetainedCasterDepth();
         CheckAutumnFieldRadialFit();
         FrameCamera camera;camera.Projection.NearPlane=.1f;camera.Projection.FarPlane=1000;
         RuntimeShadowMath::CascadeSet cascades;

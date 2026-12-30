@@ -1,12 +1,19 @@
 #include "RuntimeRenderer.h"
+#include "RuntimeCellVisibility.h"
 #include "Components/LightComponent.h"
 #include "RuntimeShadowsMath.h"
+#include "RuntimeShadowVisibility.h"
+#include "RuntimeShadowOrder.h"
+#include "RuntimeRenderWorkers.h"
 #include "GRuntime.h"
 #include "Scene.h"
+#include "../../Tools/FrameTiming.h"
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cstring>
 #include <limits>
+#include <numeric>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -33,34 +40,9 @@ Bounds CasterBounds(const Bounds& local,const Mat4& model) {
         std::fabs(model(1,0))*e.X+std::fabs(model(1,1))*e.Y+std::fabs(model(1,2))*e.Z,
         std::fabs(model(2,0))*e.X+std::fabs(model(2,1))*e.Y+std::fabs(model(2,2))*e.Z}};
 }
-struct ShadowClipBounds {
-    double Minimum[3]{},Maximum[3]{};
-};
-ShadowClipBounds ProjectShadowBounds(const Bounds& bounds,const Mat4& projection) {
-    const double center[]{bounds.Center.X,bounds.Center.Y,bounds.Center.Z};
-    const double extent[]{bounds.Extents.X,bounds.Extents.Y,bounds.Extents.Z};
-    ShadowClipBounds result;
-    for(std::size_t row=0;row<3;++row) {
-        double midpoint=projection(row,3),radius=0,magnitude=std::fabs(midpoint);
-        for(std::size_t column=0;column<3;++column) {
-            const double term=projection(row,column)*center[column];
-            midpoint+=term;
-            magnitude+=std::fabs(term);
-            radius+=std::fabs(projection(row,column))*extent[column];
-        }
-        const double guard=32.0*std::numeric_limits<float>::epsilon()*(magnitude+radius+1);
-        result.Minimum[row]=midpoint-radius-guard;
-        result.Maximum[row]=midpoint+radius+guard;
-    }
-    return result;
-}
-bool IntersectsShadowClip(const Bounds& world,const Mat4& projection,const RuntimeShadowMath::ReceiverFootprint* receivers) {
-    const auto bounds=ProjectShadowBounds(world,projection);
-    if(receivers&&(bounds.Maximum[0]<receivers->Minimum[0]||bounds.Minimum[0]>receivers->Maximum[0]||
-        bounds.Maximum[1]<receivers->Minimum[1]||bounds.Minimum[1]>receivers->Maximum[1]))return false;
-    return bounds.Maximum[0]>=-1&&bounds.Minimum[0]<=1&&bounds.Maximum[1]>=-1&&bounds.Minimum[1]<=1&&
-        bounds.Maximum[2]>=0&&bounds.Minimum[2]<=1&&(!receivers||receivers->Rays.MayReach(world));
-}
+using RuntimeShadowMath::CasterVisibility;
+using RuntimeShadowMath::IntersectsShadowClip;
+using RuntimeShadowMath::ProjectShadowBounds;
 }
 
 bool Renderer::PrepareShadowMask(const DrawObject& object,const MeshSection& section,
@@ -87,7 +69,7 @@ bool Renderer::PrepareShadowMask(const DrawObject& object,const MeshSection& sec
 bool Renderer::DrawShadow(GRHI::IRenderPass& pass,const ShadowBatch& batch,const Mat4& lightViewProjection,
     const InstanceStream& instances,const FrameCamera& camera) {
     const auto& draw=*batch.Caster;
-    const bool instanced=batch.Count>1||draw.Object->Vegetation||RequiresSkinStorage(*draw.Object);
+    const bool instanced=batch.IndexOffset!=NoInstanceStream||RequiresSkinStorage(*draw.Object);
     const auto wind=draw.Object->Vegetation?_VegetationWind:Vector4{};
     const auto& data=draw.Mesh->Data;
     PipelineKey key;key.Shadow=true;key.Stride=data.VertexStride;key.Position=data.PositionOffset;
@@ -100,7 +82,7 @@ bool Renderer::DrawShadow(GRHI::IRenderPass& pass,const ShadowBatch& batch,const
     auto* vertices=draw.Object->Skinned?SkinVertexInput(key,*draw.Mesh):draw.Mesh->Buffer;
     auto* pipeline=Pipeline(key);if(!pipeline)return false;
     pass.SetPipeline(pipeline);pass.SetVertexBuffer(0,vertices,0);
-    if(instanced)BindResidentInstances(pass,*draw.Object,instances,batch.IndexOffset,batch.Count);
+    const auto instanceBase=instanced?BindResidentInstances(pass,*draw.Object,instances,batch.IndexOffset):0u;
     // The position-only index buffer merges coincident vertices even at UV
     // seams. Masked casters must retain the color pass's full vertex identity.
     auto* skinIndices=draw.Object->Skinned?
@@ -143,7 +125,7 @@ bool Renderer::DrawShadow(GRHI::IRenderPass& pass,const ShadowBatch& batch,const
         SkinUniform skin;std::copy(draw.Object->SkinMatrices.begin(),draw.Object->SkinMatrices.end(),skin.Bones);
         pass.SetVertexUniform(1,&skin,sizeof(skin));
     }
-    pass.DrawIndexed(draw.IndexCount,batch.Count,draw.FirstIndex,0,0);
+    pass.DrawIndexed(draw.IndexCount,batch.Count,draw.FirstIndex,0,instanceBase);
     ++_Statistics.ShadowDrawCalls;return true;
 }
 
@@ -154,96 +136,172 @@ bool Renderer::StaticShadowCasterKey::operator==(const StaticShadowCasterKey& ot
         SameVector(World.Center,other.World.Center)&&SameVector(World.Extents,other.World.Extents);
 }
 
-// Called after fitting with all caster bounds, before sorting breaks the
-// adjacency of cells, mesh sections and the two sides of a LOD transition.
-void Renderer::FilterShadowCandidates(std::vector<ShadowCandidate>& candidates,
-    const RuntimeShadowMath::CascadeSet& cascades,const RuntimeShadowMath::ReceiverFootprint* receivers) {
-    std::array<std::optional<RenderFrustum::Frustum>,4> volumes;
-    for(std::uint32_t i=0;i<cascades.Count;++i) {
-        const auto& r=receivers[i];
-        volumes[i].emplace(cascades.Entries[i].ViewProjection,
-            std::max(-1.,r.Minimum[0]),std::min(1.,r.Maximum[0]),
-            std::max(-1.,r.Minimum[1]),std::min(1.,r.Maximum[1]));
-    }
-    const auto intersect=[&](const RenderFrustum::Box& box,std::uint8_t mask) {
-        for(std::uint32_t i=0;i<cascades.Count;++i)
-            if((mask&(1u<<i))&&!volumes[i]->Intersects(box))mask&=~(1u<<i);
-        return mask;
-    };
-    const auto all=static_cast<std::uint8_t>((1u<<cascades.Count)-1);
-    const VegetationCell* previousCell=nullptr;
-    const DrawObject* previousObject=nullptr;
-    std::uint8_t cellMask=all,objectMask=all;
-    std::size_t kept=0;
-    for(auto& candidate:candidates) {
-        const auto* object=candidate.Object;
-        if(previousObject!=object) {
-            previousObject=object;
-            const auto* cell=object->Vegetation?object->Vegetation->Cell:nullptr;
-            if(previousCell!=cell) {
-                previousCell=cell;
-                cellMask=cell&&cell->HasBounds?intersect(cell->WorldBox,all):all;
-            }
-            objectMask=cellMask;
-            if(objectMask&&object->CullBoxKnown&&!object->Skinned) {
-                objectMask=intersect(object->CullBox,objectMask);
-                for(std::uint32_t i=0;i<cascades.Count&&objectMask;++i)
-                    if((objectMask&(1u<<i))&&!receivers[i].Rays.MayReach(candidate.World))
-                        objectMask&=~(1u<<i);
-            } else if(objectMask)
-                for(std::uint32_t i=0;i<cascades.Count;++i)
-                    if((objectMask&(1u<<i))&&!IntersectsShadowClip(candidate.World,cascades.Entries[i].ViewProjection,&receivers[i]))
-                        objectMask&=~(1u<<i);
+namespace {
+constexpr std::size_t ParallelShadowSections=2048;
+
+template<bool plantPacket,class Candidate>
+bool MarkCascades(RuntimeRenderWorkers& workers,std::vector<Candidate>& candidates,
+                  const CasterVisibility& visibility,std::size_t sectionCount) {
+    struct Work {
+        const CasterVisibility& Visibility;
+        std::span<Candidate> Candidates;
+        std::atomic_bool Changed=false;
+        bool Test(std::span<Candidate> part) const noexcept {
+            if constexpr(plantPacket)return Visibility.MarkCells(part);
+            else return Visibility.Mark(part);
         }
-        if(!objectMask)continue;
-        candidate.VisibleCascades=objectMask;
-        candidates[kept++]=candidate;
-    }
-    candidates.resize(kept);
+    } work{visibility,candidates};
+    if(sectionCount<ParallelShadowSections||candidates.size()<2)return work.Test(candidates);
+    const auto mark=[](void* context,std::size_t first,std::size_t end) noexcept {
+        auto& batch=*static_cast<Work*>(context);
+        const bool changed=batch.Test(batch.Candidates.subspan(first,end-first));
+        if constexpr(plantPacket)if(changed)batch.Changed.store(true,std::memory_order_relaxed);
+    };
+    // Workers read the frozen render snapshot and only write disjoint mask
+    // bytes. Compact on the caller after the join to keep equal-key order.
+    if constexpr(plantPacket)RunCellVisibility(workers,candidates.size(),&work,mark);
+    else workers.RunBlocks(candidates.size(),&work,mark);
+    return plantPacket&&work.Changed.load(std::memory_order_relaxed);
+}
+
+// Put the ordinary RunBlocks partitions ahead of the cells in the same
+// queue. The first participant to finish its partition can immediately
+// help with cells. Only cell changes invalidate retained plant batches.
+constexpr std::size_t ShadowBlockWeight=16; // One current RunCellVisibility run.
+template<class Candidate,class Cell>
+bool MarkMixedCascades(RuntimeRenderWorkers& workers,std::vector<Candidate>& ordinary,
+                       std::vector<Cell>& cells,const CasterVisibility& visibility) {
+    const std::size_t blocks=workers.WorkerCount()+1;
+    struct Work {
+        const CasterVisibility& Visibility;
+        std::span<Candidate> Ordinary;
+        std::span<Cell> Cells;
+        std::size_t CellBase,Width,Extra;
+        std::atomic_bool Changed=false;
+    } work{visibility,ordinary,cells,blocks*ShadowBlockWeight,ordinary.size()/blocks,ordinary.size()%blocks};
+    RunCellVisibility(workers,work.CellBase+cells.size(),&work,[](void* context,std::size_t first,std::size_t end) noexcept {
+        auto& w=*static_cast<Work*>(context);
+        if(first<w.CellBase) {
+            // Assign each block to the run containing its start, including
+            // when serial execution covers the entire queue in one call.
+            for(auto block=(first+ShadowBlockWeight-1)/ShadowBlockWeight;
+                block*ShadowBlockWeight<std::min(end,w.CellBase);++block) {
+                const auto begin=block*w.Width+std::min(block,w.Extra);
+                w.Visibility.Mark(w.Ordinary.subspan(begin,w.Width+(block<w.Extra)));
+            }
+        }
+        if(end>w.CellBase) {
+            const auto begin=std::max(first,w.CellBase);
+            if(w.Visibility.MarkCells(w.Cells.subspan(begin-w.CellBase,end-begin)))
+                w.Changed.store(true,std::memory_order_relaxed);
+        }
+    });
+    return work.Changed.load(std::memory_order_relaxed);
+}
+}
+
+void Renderer::MarkShadowCandidates(std::vector<ShadowCandidate>& candidates,
+    const RuntimeShadowMath::CasterVisibility& visibility) {
+    MarkCascades<false>(_Runtime.GetRenderWorkers(),candidates,visibility,candidates.size());
+}
+
+void Renderer::FilterShadowCandidates(std::vector<ShadowCandidate>& candidates,
+    const RuntimeShadowMath::CasterVisibility& visibility) {
+    MarkShadowCandidates(candidates,visibility);
+    std::erase_if(candidates,[](const ShadowCandidate& caster){return !caster.VisibleCascades;});
+}
+
+bool Renderer::ShadowBefore(const ShadowCandidate& a,const ShadowCandidate& b) {
+    if(a.Mesh->SortRank!=b.Mesh->SortRank)return a.Mesh->SortRank<b.Mesh->SortRank;
+    if(a.FirstIndex!=b.FirstIndex)return a.FirstIndex<b.FirstIndex;
+    if(a.IndexCount!=b.IndexCount)return a.IndexCount<b.IndexCount;
+    if(a.Mask!=b.Mask)return !a.Mask||(b.Mask&&a.Mask->SortRank<b.Mask->SortRank);
+    if(!a.Mask&&bool(a.VegetationFade)!=bool(b.VegetationFade))return !a.VegetationFade;
+    if(a.DoubleSided!=b.DoubleSided)return a.DoubleSided<b.DoubleSided;
+    if(a.Instancing!=b.Instancing)return a.Instancing<b.Instancing;
+    if(a.Plant!=b.Plant)return !a.Plant;
+    if(a.Plant)return a.MirroredPlant<b.MirroredPlant;
+    if(a.Object->Skinned!=b.Object->Skinned)return a.Object->Skinned<b.Object->Skinned;
+    return a.Object->Negative<b.Object->Negative;
 }
 
 void Renderer::SortShadowCandidates(std::vector<ShadowCandidate>& candidates) {
-    std::stable_sort(candidates.begin(),candidates.end(),[](const ShadowCandidate& a,const ShadowCandidate& b) {
-        if(a.Mesh->SortRank!=b.Mesh->SortRank)return a.Mesh->SortRank<b.Mesh->SortRank;
-        if(a.FirstIndex!=b.FirstIndex)return a.FirstIndex<b.FirstIndex;
-        if(a.IndexCount!=b.IndexCount)return a.IndexCount<b.IndexCount;
-        if(a.Mask!=b.Mask)return !a.Mask||(b.Mask&&a.Mask->SortRank<b.Mask->SortRank);
-        if(!a.Mask&&bool(a.VegetationFade)!=bool(b.VegetationFade))return !a.VegetationFade;
-        if(a.DoubleSided!=b.DoubleSided)return a.DoubleSided<b.DoubleSided;
-        if(a.Instancing!=b.Instancing)return a.Instancing<b.Instancing;
-        if(bool(a.Object->Vegetation)!=bool(b.Object->Vegetation))return !a.Object->Vegetation;
-        if(a.Object->Skinned!=b.Object->Skinned)return a.Object->Skinned<b.Object->Skinned;
-        return a.Object->Negative<b.Object->Negative;
-    });
+    std::stable_sort(candidates.begin(),candidates.end(),ShadowBefore);
 }
 
 void Renderer::AppendShadowBatch(const ShadowCandidate& caster,bool instancing,
     std::vector<ShadowBatch>& batches,std::vector<std::uint32_t>& indices) {
-    if((instancing||caster.Object->Vegetation)&&caster.Instancing&&!batches.empty()) {
+    if((instancing||caster.Plant)&&caster.Instancing&&!batches.empty()) {
         auto& batch=batches.back();
         const auto& first=*batch.Caster;
-        if((instancing||first.Object->Vegetation)&&first.Instancing&&first.Mesh==caster.Mesh&&first.FirstIndex==caster.FirstIndex&&
+        if(first.Plant==caster.Plant&&first.Instancing&&first.Mesh==caster.Mesh&&first.FirstIndex==caster.FirstIndex&&
             first.IndexCount==caster.IndexCount&&first.DoubleSided==caster.DoubleSided&&first.Mask==caster.Mask&&
             (first.Mask||bool(first.VegetationFade)==bool(caster.VegetationFade))&&
-            bool(first.Object->Vegetation)==bool(caster.Object->Vegetation)&&
-            first.Object->Skinned==caster.Object->Skinned&&
-            first.Object->Negative==caster.Object->Negative) {
-            if(batch.Count==1&&!first.Object->Vegetation)indices.push_back(InstanceSlot(*first.Object,first.VegetationFade));
-            indices.push_back(InstanceSlot(*caster.Object,caster.VegetationFade));
+            (first.Plant?first.MirroredPlant==caster.MirroredPlant:
+                (first.Object->Skinned==caster.Object->Skinned&&first.Object->Negative==caster.Object->Negative))) {
+            if(batch.IndexOffset==NoInstanceStream) {
+                batch.IndexOffset=indices.size();
+                indices.push_back(InstanceSlot(*first.Object,first.VegetationFade));
+            }
+            indices.push_back(caster.Plant?caster.PlantSlot:InstanceSlot(*caster.Object,caster.VegetationFade));
             ++batch.Count;
             return;
         }
     }
-    batches.push_back({&caster,indices.size()});
-    // A lone vegetation draw still reads its fade from the bound slot stream.
-    if(caster.Object->Vegetation)indices.push_back(InstanceSlot(*caster.Object,caster.VegetationFade));
+    // A lone plant reads its fade, and a lone skin can reuse the same bone
+    // palette across sections, cascades and the color pass.
+    const bool streamed=caster.Plant||(instancing&&caster.Instancing&&caster.Object->Skinned);
+    batches.push_back({&caster,streamed?indices.size():NoInstanceStream});
+    if(streamed)indices.push_back(caster.Plant?caster.PlantSlot:InstanceSlot(*caster.Object,caster.VegetationFade));
+}
+
+void Renderer::PrepareVegetationShadows(const RuntimeShadowMath::CasterVisibility&) {
+    auto& plants=_PlantPackets;
+    // Visibility has joined. Rebuild only the selected batches in cell order.
+    auto& order=plants.CasterOrder;
+    auto& selected=plants.VisibleCasters;
+    {
+        GAMESPROUT_FRAME_SCOPE(Runtime,"render/vegetation_shadow_order");
+        // A stable sort commutes with filtering. Skip sections rejected by
+        // every cascade, preserving traversal order even for equal sort keys.
+        selected.clear();
+        for(const auto& cell:plants.CasterCells) {
+            if(cell.Hidden)continue;
+            for(const auto& section:cell.Sections)
+                if(section.VisibleCascades)selected.push_back(&section);
+        }
+        GAMESPROUT_FRAME_COUNT(Runtime,"render/vegetation_shadow_sections",selected.size());
+        const auto before=[&](std::size_t a,std::size_t b) {
+            return ShadowBefore(*selected[a],*selected[b]);
+        };
+        // Hash only leading sort keys. ShadowBefore resolves all collisions,
+        // including fade coverage, sidedness and mirrored transforms.
+        const auto hash=[&](std::size_t index)->std::size_t {
+            const auto& caster=*selected[index];
+            return ((caster.Mesh->SortRank*31+caster.FirstIndex)*31+caster.IndexCount)*31+
+                (caster.Mask?caster.Mask->SortRank:0);
+        };
+        RuntimeShadowMath::BuildCasterOrder(order,selected.size(),before,hash);
+    }
+    GAMESPROUT_FRAME_SCOPE(Runtime,"render/vegetation_shadow_batches");
+    for(auto& cascade:plants.Cascades) {
+        cascade.Batches.clear();
+        cascade.Slots.clear();
+    }
+    for(const auto index:order) {
+        const auto& caster=*selected[index];
+        for(auto bits=caster.VisibleCascades;bits;bits&=bits-1) {
+            auto& cascade=plants.Cascades[std::countr_zero(bits)];
+            AppendShadowBatch(caster,true,cascade.Batches,cascade.Slots);
+        }
+    }
 }
 
 bool Renderer::DrawShadowAtlas(GRHI::ICommandBuffer& command,GRHI::ITexture& atlas,
     const FrameView& view,const RuntimeShadowMath::CascadeSet& cascades,
     std::uint32_t tile,std::uint32_t columns,const std::vector<ShadowCandidate>& candidates,
-    InstanceStream& stream,std::uint32_t cascadeMask,const std::vector<ShadowRegion>* repair,
-    const RuntimeShadowMath::ReceiverFootprint* receivers) {
+    InstanceStream& stream,std::uint32_t cascadeMask,const std::vector<ShadowRegion>* repair,bool plantBatches) {
+    GAMESPROUT_FRAME_SCOPE(Runtime,"render/shadow_atlas");
     struct TileDraws {
         GRHI::Viewport Viewport;
         Mat4 Projection;
@@ -263,7 +321,6 @@ bool Renderer::DrawShadowAtlas(GRHI::ICommandBuffer& command,GRHI::ITexture& atl
         if(!repair) {
             auto& work=tiles.emplace_back(TileDraws{{float(x),float(y),float(tile),float(tile),0,1},projection,{},{}});
             const RenderFrustum::Frustum frustum(projection);
-            const auto* footprint=receivers?&receivers[cascade]:nullptr;
             const VegetationCell* previousCell=nullptr;
             bool cellOutside=false;
             for(const auto& candidate:candidates) {
@@ -281,14 +338,28 @@ bool Renderer::DrawShadowAtlas(GRHI::ICommandBuffer& command,GRHI::ITexture& atl
                     }
                     if(cellOutside)continue;
                 }
-                if(!footprint&&object.CullBoxKnown&&!object.Skinned) {
+                if(object.CullBoxKnown&&!object.Skinned) {
                     // Reuse the transformed local mesh bounds. A world AABB
                     // expands again when projected onto the light's tilted axes.
                     if(frustum.Intersects(object.CullBox))AppendShadowBatch(candidate,instancing,work.Batches,stream.Indices);
                     continue;
                 }
-                if(IntersectsShadowClip(candidate.World,projection,footprint))
+                if(IntersectsShadowClip(candidate.World,projection,nullptr))
                     AppendShadowBatch(candidate,instancing,work.Batches,stream.Indices);
+            }
+            if(plantBatches) {
+                // Vegetation is an explicit state key. No batch spans both
+                // lists, and the vertex stream can be addressed in any order.
+                const auto& retained=_PlantPackets.Cascades[cascade];
+                const auto offset=stream.Indices.size(),middle=work.Batches.size();
+                stream.Indices.insert(stream.Indices.end(),retained.Slots.begin(),retained.Slots.end());
+                work.Batches.reserve(middle+retained.Batches.size());
+                for(auto batch:retained.Batches) {
+                    batch.IndexOffset+=offset;
+                    work.Batches.push_back(batch);
+                }
+                std::inplace_merge(work.Batches.begin(),work.Batches.begin()+middle,work.Batches.end(),
+                    [](const auto& a,const auto& b){return ShadowBefore(*a.Caster,*b.Caster);});
             }
             continue;
         }
@@ -462,7 +533,30 @@ bool Renderer::RenderShadows(GRHI::ICommandBuffer& command,const FrameView& view
     std::vector<Bounds> staticBounds,dynamicBounds;
     std::vector<StaticShadowCasterKey> staticKeys;
     std::vector<std::pair<std::uint64_t,Bounds>> primaryBounds;
-    if(filterPrimary&&_ShadowSceneID==sceneID) {
+    // Only the single-atlas path regenerates the entire candidate list each
+    // frame. Authored static layers and preview repairs keep their own caches.
+    auto& plants=_PlantPackets;
+    const bool splitPlants=!layered&&!_VegetationCells.empty();
+    const bool reusePlants=splitPlants&&plants.CastersKnown&&plants.LightMask==light.CullingMask;
+    const bool reuseCells=splitPlants&&!reusePlants&&plants.CasterCellsKnown&&plants.LightMask==light.CullingMask;
+    std::size_t reusedSections=0,cellIndex=0;
+    bool completePlants=true;
+    if(splitPlants&&!reusePlants) {
+        plants.CasterCellsKnown=plants.CastersKnown=plants.FilteredKnown=plants.Billboards=false;
+        if(reuseCells) {
+            plants.Depth.World.swap(plants.PreviousWorld);
+            plants.PrimaryIndices.swap(plants.PreviousPrimaryIndices);
+            plants.Depth.World.reserve(plants.PreviousWorld.size());
+            plants.PrimaryIndices.reserve(plants.PreviousPrimaryIndices.size());
+        }
+        plants.SectionCount=0;
+        plants.VisibleCasters.clear();
+        plants.CasterOrder.clear();
+        plants.PrimaryIndices.clear();
+        plants.Depth.Clear(reuseCells);
+        plants.LightMask=light.CullingMask;
+    }
+    if(!layered&&_ShadowSceneID==sceneID) {
         // Use the previous count only as an allocation hint. Both the
         // authored LOD and the set of enabled casters may change each frame.
         const auto estimate=std::min(_PrimaryShadowCasterBounds.size(),_SceneObjects.size());
@@ -503,7 +597,8 @@ bool Renderer::RenderShadows(GRHI::ICommandBuffer& command,const FrameView& view
         });
     const bool unchangedStatic=cachedStaticUntouched&&samePreview;
     const bool skipStatic=onlyPreviewMoved||unchangedStatic;
-    bool pendingMask=false,hasBillboards=skipStatic&&_ShadowHasBillboards;
+    bool pendingMask=false,hasBillboards=(skipStatic&&_ShadowHasBillboards)||(reusePlants&&plants.Billboards);
+    std::size_t mergedShadowSections=0;
     const auto collectCaster=[&](DrawObject& object,bool dynamic) {
         if(object.Inactive||object.VegetationRangeCulled||object.ShadowMode==ShadowCastingMode::Off||!(light.CullingMask&(std::uint32_t{1}<<object.Layer))||!object.Geometry||
             (object.Skinned&&!object.SkinPoseReady))return;
@@ -514,22 +609,47 @@ bool Renderer::RenderShadows(GRHI::ICommandBuffer& command,const FrameView& view
         auto world=CasterBounds(local,object.Model);
         world.Extents.X+=object.WindPadding;
         world.Extents.Z+=object.WindPadding;
-        auto& casters=dynamic?dynamicCasters:staticCasters;
-        auto& bounds=dynamic?dynamicBounds:staticBounds;
+        const bool plant=splitPlants&&object.Vegetation;
+        auto& casters=plant?plants.CasterCells[cellIndex].Sections:dynamic?dynamicCasters:staticCasters;
+        auto& bounds=plant?plants.Depth.World:dynamic?dynamicBounds:staticBounds;
         const auto previousCount=casters.size();
         const auto collectGeometry=[&](MeshGPU* geometry,std::uint8_t fade) {
+            // Only the single, opaque depth pass can ignore material boundaries.
+            // Retain per-section keys for static repairs and all plant packets.
+            const bool combine=!layered&&!object.Vegetation&&!fade&&geometry->Data.Sections.size()>1&&
+                geometry->Data.TerrainMaterials.empty();
+            ShadowCandidate* tail=nullptr;
             for(const auto& section:geometry->Data.Sections) {
+                auto* previous=tail;
+                tail=nullptr;
                 if(!section.IndexCount)continue;
                 const auto* material=ShadowSectionMaterial(object,section);
                 if(!material)continue;
                 const Material* mask=nullptr;
-                if(!PrepareShadowMask(object,section,*material,mask,pendingMask))continue;
+                if(!PrepareShadowMask(object,section,*material,mask,pendingMask)) {
+                    if(plant)completePlants=false;
+                    continue;
+                }
                 // Distance-filtered cutouts depend on the same camera as authored cards.
-                hasBillboards|=mask&&(material->Billboard||
+                const bool billboard=mask&&(material->Billboard||
                     (object.Vegetation&&material->AlphaClip&&_VegetationEffects.DistanceAAStrength>0));
+                hasBillboards|=billboard;
+                if(plant)object.Vegetation->Cell->CasterBillboards|=billboard;
                 const bool doubleSided=material->DoubleSided||object.ShadowMode==ShadowCastingMode::TwoSided;
-                casters.push_back({&object,geometry,world,section.FirstIndex,section.IndexCount,doubleSided,
-                    bool(object.Vegetation)||material->EnableGPUInstancing,mask,fade});
+                const bool instancing=object.Vegetation||material->EnableGPUInstancing;
+                // An instanced skin uses the resident stream even as a singleton.
+                // A rigid singleton can switch vertex paths when a batch splits.
+                const bool opaque=combine&&!mask&&(object.Skinned||!view.EnableGPUInstancing||!instancing);
+                if(opaque&&previous&&previous->DoubleSided==doubleSided&&previous->Instancing==instancing&&
+                   std::uint64_t(previous->FirstIndex)+previous->IndexCount==section.FirstIndex) {
+                    // Every section was range-checked against the same UInt32 index buffer.
+                    previous->IndexCount+=section.IndexCount;
+                    tail=previous;
+                    ++mergedShadowSections;
+                    continue;
+                }
+                casters.push_back({&object,geometry,world,section.FirstIndex,section.IndexCount,doubleSided,instancing,mask,fade});
+                if(opaque)tail=&casters.back();
                 if(layered&&!dynamic)staticKeys.push_back({object.ObjectID,geometry,object.Model,world,
                     section.FirstIndex,section.IndexCount,doubleSided,mask,fade});
             }
@@ -541,7 +661,8 @@ bool Renderer::RenderShadows(GRHI::ICommandBuffer& command,const FrameView& view
             if(!dynamic) {
                 // Repair is restricted to unchanged scene membership. Resident
                 // slots distinguish all parts/instances belonging to one node.
-                primaryBounds.emplace_back(object.InstanceIndex,world);
+                if(plant)plants.PrimaryIndices.push_back(object.InstanceIndex);
+                else primaryBounds.emplace_back(object.InstanceIndex,world);
                 if(settings.CacheStaticCasters&&!staticTransformObjects.contains(object.ObjectID))
                     for(auto* node=_Runtime.QueryGameObject(object.ObjectID);node;node=node->Parent())
                         if(!staticTransformObjects.insert(node->GetInstanceID()).second)break;
@@ -553,8 +674,45 @@ bool Renderer::RenderShadows(GRHI::ICommandBuffer& command,const FrameView& view
     if(unchangedStatic) {
         for(auto* object:_DynamicShadowObjects)collectCaster(*object,true);
     } else {
+        GAMESPROUT_FRAME_SCOPE(Runtime,"render/shadow_collect");
         for(std::size_t i=0;i<_SceneObjects.size();++i) {
             auto& object=_SceneObjects[i];
+            if(object.Vegetation&&splitPlants) {
+                auto& cell=*object.Vegetation->Cell;
+                const auto end=i+cell.LocalTransforms.size();
+                if(!reusePlants) {
+                    const auto previousBound=cell.CasterBoundStart;
+                    cell.CasterBoundStart=plants.Depth.World.size();
+                    const bool unchanged=reuseCells&&!cell.CasterSelectionDirty&&
+                        cell.CasterSlot==cellIndex&&cellIndex<plants.CasterCells.size();
+                    if(cellIndex==plants.CasterCells.size())plants.CasterCells.emplace_back();
+                    cell.CasterSlot=cellIndex;
+                    auto& packet=plants.CasterCells[cellIndex];
+                    if(unchanged) {
+                        // Only the depth fit and repair journal require dense
+                        // object ranges. Leave the larger section list in place.
+                        reusedSections+=packet.Sections.size();
+                        const auto bounds=plants.PreviousWorld.begin()+previousBound;
+                        const auto ids=plants.PreviousPrimaryIndices.begin()+previousBound;
+                        plants.Depth.World.insert(plants.Depth.World.end(),bounds,bounds+cell.CasterBoundCount);
+                        plants.PrimaryIndices.insert(plants.PrimaryIndices.end(),ids,ids+cell.CasterBoundCount);
+                    } else {
+                        packet.Sections.clear();
+                        packet.Hidden=false;
+                        cell.CasterBillboards=false;
+                        if(cell.HasSelectedCasters)
+                            for(auto part=i;part<end;++part)collectCaster(_SceneObjects[part],false);
+                        cell.CasterBoundCount=plants.Depth.World.size()-cell.CasterBoundStart;
+                        cell.CasterSelectionDirty=false;
+                    }
+                    plants.SectionCount+=packet.Sections.size();
+                    ++cellIndex;
+                    plants.Depth.AppendRange(cell.CasterBoundStart,unchanged);
+                    plants.Billboards|=cell.CasterBillboards;
+                }
+                i=end-1;
+                continue;
+            }
             if(object.Vegetation&&!object.Vegetation->Cell->HasSelectedCasters) {
                 i+=object.Vegetation->Cell->LocalTransforms.size()-1;
                 continue;
@@ -566,7 +724,17 @@ bool Renderer::RenderShadows(GRHI::ICommandBuffer& command,const FrameView& view
             if(settings.CacheStaticCasters&&dynamic)dynamicObjects.push_back(&object);
             if(!skipStatic||dynamic)collectCaster(object,dynamic);
         }
-        if(!filterPrimary)SortShadowCandidates(staticCasters);
+        if(mergedShadowSections)GAMESPROUT_FRAME_COUNT(Runtime,"render/merged_shadow_sections",mergedShadowSections);
+        if(layered)SortShadowCandidates(staticCasters);
+    }
+    if(splitPlants) {
+        if(!reusePlants)plants.CasterCells.resize(cellIndex);
+        plants.PreviousWorld.clear();
+        plants.PreviousPrimaryIndices.clear();
+        plants.CasterCellsKnown=plants.CastersKnown=completePlants;
+        hasBillboards|=plants.Billboards;
+        GAMESPROUT_FRAME_COUNT(Runtime,"render/reused_vegetation_sections",reusedSections);
+        GAMESPROUT_FRAME_COUNT(Runtime,"render/reused_vegetation_casters",reusePlants?plants.SectionCount:0);
     }
 
     const bool hadStaticLayer=_ShadowSettings.CacheStaticCasters||_ShadowPreviewObjectID!=0;
@@ -578,8 +746,13 @@ bool Renderer::RenderShadows(GRHI::ICommandBuffer& command,const FrameView& view
         // A change of the dragged subtree affects the primary atlas only where
         // a caster entered or left it. Retain the previous depth normalization.
         std::unordered_map<std::uint64_t,Bounds> previous;
-        previous.reserve(_PrimaryShadowCasterBounds.size());
+        // A preview starts a layered pass. The last single-atlas journal
+        // still owns the corresponding offscreen plant bounds, even if the
+        // current frame has invalidated them for future reuse.
+        previous.reserve(_PrimaryShadowCasterBounds.size()+(plants.InPrimaryJournal?plants.PrimaryIndices.size():0));
         for(const auto& [id,bounds]:_PrimaryShadowCasterBounds)previous.emplace(id,bounds);
+        if(plants.InPrimaryJournal)for(std::size_t i=0;i<plants.PrimaryIndices.size();++i)
+            previous.emplace(plants.PrimaryIndices[i],plants.Depth.World[i]);
         std::vector<Bounds> removed,added;
         for(const auto& [id,bounds]:primaryBounds) {
             const auto found=previous.find(id);
@@ -638,11 +811,15 @@ bool Renderer::RenderShadows(GRHI::ICommandBuffer& command,const FrameView& view
         // guard keeps the larger cached maps valid while nearby maps scroll.
         const double fitScale=movingPerspective?(radial?1.25:StaticReceiverFitScale):1;
         const auto& fittingBounds=unchangedStatic?_StaticShadowBounds:staticBounds;
-        const auto& fittingCasters=unchangedStatic?_StaticShadowCandidates:staticCasters;
-        if(!RuntimeShadowMath::Build(fitCamera,fitAspect,light.TowardsLight,settings.Distance,
-            settings.CascadeCount,tile,fittingBounds.data(),fittingBounds.size(),cascades,fitScale,nullptr,refitMask,
-            settings.CascadeSplits,filterRadius,settings.NormalBias,light.GridOrigin-_Space.Origin))
-            return Fail("Could not fit directional shadow cascades");
+        const auto* fittingCasters=unchangedStatic?&_StaticShadowCandidates:&staticCasters;
+        {
+            GAMESPROUT_FRAME_SCOPE(Runtime,"render/shadow_fit");
+            if(!RuntimeShadowMath::Build(fitCamera,fitAspect,light.TowardsLight,settings.Distance,
+                settings.CascadeCount,tile,fittingBounds.data(),fittingBounds.size(),cascades,fitScale,nullptr,refitMask,
+                settings.CascadeSplits,filterRadius,settings.NormalBias,light.GridOrigin-_Space.Origin,
+                splitPlants?&plants.Depth:nullptr))
+                return Fail("Could not fit directional shadow cascades");
+        }
 
         const float maxDistance=cascades.Entries[settings.CascadeCount-1].FarDepth;
         uniform.Info={float(settings.CascadeCount),settings.Strength,maxDistance,maxDistance*settings.FadeStart};
@@ -678,17 +855,63 @@ bool Renderer::RenderShadows(GRHI::ICommandBuffer& command,const FrameView& view
                 AppendShadowRegion(updates,cascades.Entries[index].ViewProjection,index,tile,columns,0,0,tile,tile,0,0);
         }
         _PrimaryShadowReceiverCulled=false;
-        if(filterPrimary) {
+        bool plantBatches=false;
+        if(!layered) {
             std::array<RuntimeShadowMath::ReceiverFootprint,4> receivers;
-            if(drawMask==allCascades&&!scrollMask&&!unchangedStatic&&
-               RuntimeShadowMath::BuildReceiverFootprints(fitCamera,fitAspect,cascades,tile,uniform.Bias,filterRadius,receivers)) {
-                FilterShadowCandidates(staticCasters,cascades,receivers.data());
-                _PrimaryShadowReceiverCulled=true;
+            if(drawMask==allCascades&&!scrollMask&&!unchangedStatic) {
+                _PrimaryShadowReceiverCulled=filterPrimary&&RuntimeShadowMath::BuildReceiverFootprints(
+                    fitCamera,fitAspect,cascades,tile,uniform.Bias,filterRadius,receivers);
+                const CasterVisibility visibility(cascades,_PrimaryShadowReceiverCulled?receivers.data():nullptr,
+                    CasterVisibility::Layer::Primary);
+                bool refreshPlants=false;
+                if(splitPlants) {
+                    plantBatches=true;
+                    // Moving casters can change depth even with a fixed camera.
+                    // Compare the complete fitted matrices before reusing masks.
+                    bool same=plants.FilteredKnown&&plants.Clipped==_PrimaryShadowReceiverCulled&&
+                        plants.Settings==settings&&(!plants.Clipped||(plants.Aspect==fitAspect&&
+                        SameShadowProjection(plants.Camera.Projection,fitCamera.Projection)&&
+                        !std::memcmp(plants.Camera.View.Data,fitCamera.View.Data,sizeof(fitCamera.View.Data))));
+                    for(std::uint32_t i=0;same&&i<cascades.Count;++i)
+                        same=!std::memcmp(plants.Projections[i].Data,cascades.Entries[i].ViewProjection.Data,sizeof(Mat4));
+                    GAMESPROUT_FRAME_COUNT(Runtime,"render/reused_vegetation_shadow_masks",same?plants.SectionCount:0);
+                    refreshPlants=!same;
+                }
+                if(refreshPlants) {
+                    auto& workers=_Runtime.GetRenderWorkers();
+                    const bool mixed=staticCasters.size()>=ParallelShadowSections&&plants.SectionCount>=ParallelShadowSections&&
+                        plants.CasterCells.size()>ShadowBlockWeight&&workers.WorkerCount();
+                    const bool hadBatches=plants.FilteredKnown;
+                    plants.FilteredKnown=false;
+                    if(!mixed)FilterShadowCandidates(staticCasters,visibility);
+                    bool changed;
+                    {
+                        GAMESPROUT_FRAME_SCOPE(Runtime,"render/vegetation_shadow_visibility");
+                        if(mixed) {
+                            GAMESPROUT_FRAME_COUNT(Runtime,"render/joint_shadow_sections",staticCasters.size());
+                            changed=MarkMixedCascades(workers,staticCasters,plants.CasterCells,visibility);
+                        } else changed=MarkCascades<true>(workers,plants.CasterCells,visibility,plants.SectionCount);
+                    }
+                    if(mixed)std::erase_if(staticCasters,[](const ShadowCandidate& caster){return !caster.VisibleCascades;});
+                    if(changed||!hadBatches)PrepareVegetationShadows(visibility);
+                    plants.Camera=fitCamera;
+                    plants.Aspect=fitAspect;
+                    plants.Settings=settings;
+                    plants.Clipped=_PrimaryShadowReceiverCulled;
+                    for(std::uint32_t i=0;i<cascades.Count;++i)plants.Projections[i]=cascades.Entries[i].ViewProjection;
+                    plants.FilteredKnown=completePlants;
+                } else FilterShadowCandidates(staticCasters,visibility);
+            } else if(splitPlants) {
+                const auto first=staticCasters.size();
+                staticCasters.reserve(first+plants.SectionCount);
+                for(const auto& cell:plants.CasterCells)
+                    staticCasters.insert(staticCasters.end(),cell.Sections.begin(),cell.Sections.end());
+                for(auto i=first;i<staticCasters.size();++i)staticCasters[i].VisibleCascades=0;
             }
             SortShadowCandidates(staticCasters);
         }
-        if(drawMask&&!DrawShadowAtlas(command,*_ShadowAtlas,view,cascades,tile,columns,fittingCasters,
-            _StaticShadowInstances,drawMask,scrollMask?&updates:nullptr))return false;
+        if(drawMask&&!DrawShadowAtlas(command,*_ShadowAtlas,view,cascades,tile,columns,*fittingCasters,
+            _StaticShadowInstances,drawMask,scrollMask?&updates:nullptr,plantBatches))return false;
         // Warm the small clear pipeline outside a drag. Partial repair remains
         // optional if this backend cannot allocate its resources.
         if(!preview) {
@@ -725,12 +948,13 @@ bool Renderer::RenderShadows(GRHI::ICommandBuffer& command,const FrameView& view
         }
         uniform.DynamicDepthBias={depthBias[0],depthBias[1],depthBias[2],depthBias[3]};
         uniform.Bias[0].W=1;
-        SortShadowCandidates(dynamicCasters);
         std::array<RuntimeShadowMath::ReceiverFootprint,4> receivers;
         const bool cullReceivers=useReceiverFootprints&&RuntimeShadowMath::BuildReceiverFootprints(
             fitCamera,fitAspect,cascades,tile,uniform.Bias,filterRadius,receivers);
+        FilterShadowCandidates(dynamicCasters,{cascades,cullReceivers?receivers.data():nullptr,CasterVisibility::Layer::Dynamic});
+        SortShadowCandidates(dynamicCasters);
         if(!DrawShadowAtlas(command,*_DynamicShadowAtlas,view,cascades,tile,columns,dynamicCasters,
-            _DynamicShadowInstances,allCascades,nullptr,cullReceivers?receivers.data():nullptr))return false;
+            _DynamicShadowInstances,allCascades))return false;
         _DynamicShadowReceiverCulled=cullReceivers;
         ++_Statistics.DynamicShadowMapUpdates;
         _Statistics.DynamicShadowDrawCalls=_Statistics.ShadowDrawCalls-_Statistics.StaticShadowDrawCalls;
@@ -756,6 +980,7 @@ bool Renderer::RenderShadows(GRHI::ICommandBuffer& command,const FrameView& view
     if(!skipStatic) {
         _StaticShadowCasters=std::move(staticKeys);
         _PrimaryShadowCasterBounds=std::move(primaryBounds);
+        plants.InPrimaryJournal=splitPlants;
         _StaticShadowTransformObjects=std::move(staticTransformObjects);
         if(settings.CacheStaticCasters) {
             _StaticShadowCandidates=std::move(staticCasters);

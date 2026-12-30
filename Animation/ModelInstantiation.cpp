@@ -13,6 +13,7 @@ void Runtime::SetResourceProvider(IRuntimeResourceProvider* provider){
         if(auto* builtin=dynamic_cast<AnimatorComponent*>(animator))builtin->StopInternal();
         else animator->Stop();
     }
+    CancelRenderPreloads();
     _AnimationResources.SetProvider(provider);
 }
 IGameObject* Runtime::InstantiateModel(IScene* scene,const ResourceReference& reference,IGameObject* parent,std::string& error){

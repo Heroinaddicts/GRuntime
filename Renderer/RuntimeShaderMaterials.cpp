@@ -68,8 +68,8 @@ bool AttributeValid(const MeshRenderData& data,std::int32_t offset,std::uint32_t
 namespace GRuntime {
 bool Renderer::PrepareShaderMaterial(Material& material,ShaderGPU& shader) {
     if(material.ShaderAttempted) {
-        if(!material.ShaderReady)Diagnostic(material.Error);
-        return material.ShaderReady;
+        if(!material.BoundShader)Diagnostic(material.Error);
+        return material.BoundShader!=nullptr;
     }
     material.ShaderAttempted=true;
     const auto fail=[&](const std::string& error){material.Error=error;Diagnostic(error);return false;};
@@ -112,7 +112,7 @@ bool Renderer::PrepareShaderMaterial(Material& material,ShaderGPU& shader) {
         }
         material.ShaderTextures.push_back(texture);
     }
-    material.ShaderReady=true;return true;
+    material.BoundShader=&shader;return true;
 }
 
 bool Renderer::EnsureShaderVertices(MeshGPU& mesh,const ResourceReference& reference,const MeshRenderData* preview) {

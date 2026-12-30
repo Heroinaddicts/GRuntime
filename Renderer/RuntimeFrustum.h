@@ -84,6 +84,9 @@ public:
         for(std::size_t index=0;index<6;++index) {
             const auto& plane=_Planes[index];
             const double distance=Dot(plane,box.Center);
+            // The radius is a sum of absolute values. A centre on the
+            // inside needs no projection of the three supporting axes.
+            if(distance>=0)continue;
             const double radius=std::fabs(Dot(plane,box.Axis[0]))+std::fabs(Dot(plane,box.Axis[1]))+
                 std::fabs(Dot(plane,box.Axis[2]));
             if(distance+radius>=0)continue;

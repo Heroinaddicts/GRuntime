@@ -1,17 +1,12 @@
 #pragma once
 #include "GameObject.h"
+#include "RenderObjectHistory.h"
 #include "Api/Math/WorldMath.h"
 #include <deque>
 #include <optional>
 #include <unordered_map>
 
 namespace GRuntime {
-enum class RenderObjectChangeKind { Transform, Mesh, Renderer, MeshAttached, Layer };
-struct RenderObjectChange {
-    std::uint64_t ObjectID;
-    std::uint64_t Revision;
-    RenderObjectChangeKind Kind;
-};
 struct RenderObjectTransform {
     Mat4d Model;
     Mat4 Normal;
@@ -120,9 +115,8 @@ private:
     std::uint64_t _RenderMeshRevision=1;
     std::uint64_t _RendererRevision=1;
     std::uint64_t _RenderLayerRevision=1;
-    std::uint64_t _DiscardedRenderObjectRevision=1;
     std::uint64_t _UIRevision=1;
-    std::deque<RenderObjectChange> _RenderObjectChanges;
+    RenderObjectHistory<> _RenderObjectChanges;
     // A pose burst must not evict the much sparser mesh, visibility and
     // attachment edits. Readers consume a copy, never pointers into the log.
     std::deque<RenderObjectChange> _RenderBindingChanges;

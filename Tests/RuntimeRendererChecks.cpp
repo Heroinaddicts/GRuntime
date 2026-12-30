@@ -321,6 +321,18 @@ static void CheckUI(GRuntime::IGRuntime& runtime,GRuntime::IRuntimeViewport& ren
     view.UIScreenDebugDraw=&overlay;
     Check(renderer.Render(view)&&renderer.ReadPixels(pixels,error),renderer.GetLastError()+error);
     Check(pixel(15,39,0)==255&&pixel(15,39,1)==0&&pixel(15,39,2)==255,"Host screen overlay did not draw over Scene UI");
+    const auto overlayStats=renderer.GetStatistics();
+    Check(renderer.Render(view)&&renderer.ReadPixels(pixels,error),renderer.GetLastError()+error);
+    Check(pixel(15,39,0)==255&&pixel(15,39,1)==0&&pixel(15,39,2)==255&&
+          renderer.GetStatistics().DrawCalls==overlayStats.DrawCalls&&renderer.GetStatistics().Triangles==overlayStats.Triangles,
+          "An unchanged overlay lost its color or draw statistics");
+    overlay.Triangles.front().Tint={0,0,1,1};
+    Check(renderer.Render(view)&&renderer.ReadPixels(pixels,error),renderer.GetLastError()+error);
+    Check(pixel(15,39,0)==0&&pixel(15,39,1)==0&&pixel(15,39,2)==255,"Overlay reused the previous in-place tint");
+    overlay.Triangles.clear();
+    Check(renderer.Render(view)&&renderer.ReadPixels(pixels,error),renderer.GetLastError()+error);
+    Check(pixel(15,39,1)==255&&renderer.GetStatistics().DrawCalls+1==overlayStats.DrawCalls&&
+          renderer.GetStatistics().Triangles+1==overlayStats.Triangles,"An empty overlay left stale geometry");
     view.UIScreenDebugDraw=nullptr;
     view.UIPreviewObjectID=0;
     view.DrawScene=true;

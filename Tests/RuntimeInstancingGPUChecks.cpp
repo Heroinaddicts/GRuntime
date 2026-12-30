@@ -237,6 +237,20 @@ int main(int argc,char** argv){
             "Moving one visible instance rewrote other transforms or visible slots");
         CompareSingleDraws(*viewport,view,moved,"Moved instance transform was stale");
         Pixels(*viewport,view);
+        for(std::size_t index=0;index<80;index+=2) {
+            auto* transform=nodes[index]->GetTransform();
+            auto position=transform->GetLocalPosition();
+            position.X+=.06f;
+            transform->SetLocalPosition(position);
+        }
+        const auto interleaved=Pixels(*viewport,view);
+        const auto partialBytes=viewport->GetStatistics().InstanceTransformUploadBytes;
+        Check(partialBytes>40*128&&partialBytes<=60*128,
+            "Interleaved updates did not coalesce within their bounded upload budget");
+        CompareSingleDraws(*viewport,view,interleaved,"Coalescing sparse uploads corrupted unchanged transforms");
+        Pixels(*viewport,view);
+        Check(viewport->GetStatistics().InstanceTransformUploadBytes==0,
+            "Replaying the coalesced instance buffer uploaded transforms twice");
         for(std::size_t index=1;index<=60;++index) {
             auto* transform=nodes[index]->GetTransform();
             auto position=transform->GetLocalPosition();
@@ -340,6 +354,37 @@ int main(int argc,char** argv){
         provider.Materials[100].SortingPriority=provider.Materials[101].SortingPriority=0;++provider.Revision;
         Check(runtime->DestroyScene(scene),"Cannot replace sorting scene");
 
+        // Cross both a camera tile and a resident instance tile far beyond
+        // single-precision metre resolution. The basis and high word must
+        // survive rebasing, while the moving object keeps its low word.
+        scene=runtime->CreateScene("Resident anchors");view=View(scene,4);
+        constexpr double edge=33554432.+32.;
+        auto* west=Object(*scene,1,100,{});
+        auto* east=Object(*scene,1,100,{});
+        west->GetTransform()->SetLocalPosition({edge-.875,0,0});
+        east->GetTransform()->SetLocalPosition({edge+.875,0,0});
+        east->GetTransform()->SetLocalRotation({0,0,.6f,.8f});
+        east->GetTransform()->SetLocalScale({1.25f,.75f,1.f});
+        const auto aimAt=[&](double x) {
+            view.Camera.Position.X=x;
+            Check(TryMakeLookAt(view.Camera.Position,{x,0,0},{0,1,0},view.Camera.View),"Cannot aim distant camera");
+        };
+        aimAt(edge-.125);
+        pixels=Pixels(*viewport,view);
+        Check(viewport->GetStatistics().InstancedInstances==2&&
+              Sample(pixels,viewport->GetStatistics(),-.75f,0,4)[0]>0&&
+              Sample(pixels,viewport->GetStatistics(),1.f,0,4)[0]>0,"Resident anchors lost fractional positions");
+        CompareSingleDraws(*viewport,view,pixels,"Distant transforms did not match individual draws");
+        aimAt(edge+.125);
+        pixels=Pixels(*viewport,view);
+        Check(viewport->GetStatistics().InstanceTransformUploadBytes==0,"Camera tile crossing rewrote resident instances");
+        CompareSingleDraws(*viewport,view,pixels,"Camera tile crossing changed resident bases");
+        east->GetTransform()->SetLocalPosition({edge-.125,.75,0});
+        pixels=Pixels(*viewport,view);
+        Check(viewport->GetStatistics().InstanceTransformUploadBytes==128,"Instance tile crossing rewrote both anchors");
+        CompareSingleDraws(*viewport,view,pixels,"Instance tile crossing lost fractional position or rotation");
+        Check(runtime->DestroyScene(scene),"Cannot replace resident anchor scene");
+
         // Grow both streams past the old per-draw limit without a large
         // framebuffer fill cost; all tiny triangles overlap in a wide view.
         scene=runtime->CreateScene("Instance capacity boundary");view=View(scene,20);
@@ -374,6 +419,15 @@ int main(int argc,char** argv){
         const auto left=Sample(pixels,viewport->GetStatistics(),-1.5f,-1,6),right=Sample(pixels,viewport->GetStatistics(),1.5f,-1,6);
         Check(left[0]>30&&left[2]==0&&right[2]>30&&right[0]==0,"Per-layer light radiance crossed batch boundaries");
         CompareSingleDraws(*viewport,view,pixels,"Layer-specific instanced Lit output differed from individual draws");
+        auto* extra=Object(*scene,1,102,{-1.5f,0,0});
+        Check(extra->SetLayer(0),"Cannot grow one lit instance batch");
+        pixels=Pixels(*viewport,view);
+        Check(viewport->GetStatistics().InstancedInstances==5&&viewport->GetStatistics().DrawCalls==2,
+            "Uneven instance ranges were not batched");
+        CompareSingleDraws(*viewport,view,pixels,"Nonzero first instance selected the wrong transform");
+        extra->SetActive(false);
+        pixels=Pixels(*viewport,view);
+        CompareSingleDraws(*viewport,view,pixels,"Instance range retained its previous base after removal");
         Check(runtime->DestroyScene(scene),"Cannot replace light scene");
 
         scene=runtime->CreateScene("Specular material option");view=View(scene,4);

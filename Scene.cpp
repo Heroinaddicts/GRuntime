@@ -7,7 +7,7 @@
 
 namespace GRuntime {
 namespace {
-constexpr std::size_t RenderHistoryWindow=4096;
+constexpr std::size_t RenderBindingWindow=4096;
 }
 RenderObjectTransform RenderObjectTransform::FromModel(const Mat4d& model) {
     RenderObjectTransform result;
@@ -122,7 +122,7 @@ void Scene::InvalidateRenderSnapshot(std::uint64_t objectID,RenderObjectChangeKi
     _VisualPending=true;
     if(!objectID) {
         _RenderStructureRevision=_RenderRevision;
-        _RenderObjectChanges.clear();
+        _RenderObjectChanges.Reset(_RenderRevision);
         _RenderBindingChanges.clear();
         _RenderObjectTransforms.clear();
         return;
@@ -133,7 +133,7 @@ void Scene::InvalidateRenderSnapshot(std::uint64_t objectID,RenderObjectChangeKi
             if(!log.empty()&&log.back().ObjectID==objectID&&log.back().Kind==kind)
                 log.back().Revision=_RenderRevision;
             else log.push_back({objectID,_RenderRevision,kind});
-            if(log.size()>RenderHistoryWindow) {
+            if(log.size()>RenderBindingWindow) {
                 // Existing draws can be refreshed when an edit is lost.
                 // Missing insertions alone require rediscovering membership.
                 if(log.front().Kind==RenderObjectChangeKind::MeshAttached)
@@ -149,23 +149,7 @@ void Scene::InvalidateRenderSnapshot(std::uint64_t objectID,RenderObjectChangeKi
     if(kind==RenderObjectChangeKind::Mesh)_RenderMeshRevision=_RenderRevision;
     if(kind==RenderObjectChangeKind::Renderer)_RendererRevision=_RenderRevision;
     if(kind==RenderObjectChangeKind::Layer)_RenderLayerRevision=_RenderRevision;
-    // Position and rotation setters often touch the same object consecutively.
-    // Readers see the final values and can catch up from any earlier revision.
-    if(!_RenderObjectChanges.empty()&&_RenderObjectChanges.back().ObjectID==objectID&&
-       _RenderObjectChanges.back().Kind==kind) {
-        _RenderObjectChanges.back().Revision=_RenderRevision;
-        return;
-    }
-    try {
-        _RenderObjectChanges.push_back({objectID,_RenderRevision,kind});
-        if(_RenderObjectChanges.size()>RenderHistoryWindow) {
-            _DiscardedRenderObjectRevision=_RenderObjectChanges.front().Revision;
-            _RenderObjectChanges.pop_front();
-        }
-    } catch(...) {
-        _DiscardedRenderObjectRevision=_RenderRevision;
-        _RenderObjectChanges.clear();
-    }
+    _RenderObjectChanges.Append({objectID,_RenderRevision,kind});
 }
 bool Scene::HasMeshAttachments(std::uint64_t after) const {
     for(auto it=_RenderBindingChanges.rbegin();it!=_RenderBindingChanges.rend()&&it->Revision>after;++it)
@@ -174,7 +158,7 @@ bool Scene::HasMeshAttachments(std::uint64_t after) const {
 }
 bool Scene::GetRenderBindingChanges(std::uint64_t after,std::vector<RenderObjectChange>& changes) const {
     const auto& log=_RenderBindingChanges;
-    if(log.size()==RenderHistoryWindow&&after<log.front().Revision)return false;
+    if(log.size()==RenderBindingWindow&&after<log.front().Revision)return false;
     const auto start=std::upper_bound(log.begin(),log.end(),after,
         [](auto revision,const auto& change){return revision<change.Revision;});
     for(auto it=start;it!=log.end();++it)
@@ -182,11 +166,7 @@ bool Scene::GetRenderBindingChanges(std::uint64_t after,std::vector<RenderObject
     return true;
 }
 bool Scene::GetRenderObjectChanges(std::uint64_t after,std::vector<RenderObjectChange>& changes) const {
-    if(after>_RenderRevision||after<_RenderStructureRevision||after<_DiscardedRenderObjectRevision)return false;
-    const auto start=std::upper_bound(_RenderObjectChanges.begin(),_RenderObjectChanges.end(),after,
-        [](auto revision,const auto& change){return revision<change.Revision;});
-    changes.assign(start,_RenderObjectChanges.end());
-    return true;
+    return after>=_RenderStructureRevision&&_RenderObjectChanges.Read(after,_RenderRevision,changes);
 }
 bool Scene::SetEnvironmentLighting(const EnvironmentLightingSettings& settings) {
     if(!IsValidEnvironmentLighting(settings))return false;

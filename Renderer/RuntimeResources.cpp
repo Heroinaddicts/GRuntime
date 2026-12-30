@@ -2,11 +2,14 @@
 #include "RuntimeRenderResourceCache.h"
 #include "GRuntime.h"
 #include "RuntimeTextureUpload.h"
+#include "RuntimeRenderWorkers.h"
+#include "RuntimeSkinIndexing.h"
 #include "RuntimeVegetationLOD.h"
 #include "RuntimeVegetationCoverage.h"
 #include "../Api/Internal/PreparedTextureLayout.h"
 #include "RuntimeMath.h"
 #include "Resources/BuiltinMeshes.h"
+#include "../../Tools/FrameTiming.h"
 #include <algorithm>
 #include <cmath>
 #include <bit>
@@ -14,8 +17,7 @@
 #include <limits>
 #include <numeric>
 #include <stdexcept>
-#include <string_view>
-#include <unordered_set>
+#include <exception>
 
 namespace {
 bool Attribute(std::uint32_t stride,std::int64_t offset,std::uint32_t size) {
@@ -205,55 +207,40 @@ std::unique_ptr<GRHI::IBuffer> UploadSkinIndices(GRHI::IDevice& device,
     return std::unique_ptr<GRHI::IBuffer>(device.CreateBuffer(description,&initial));
 }
 
-std::unique_ptr<GRHI::IBuffer> CreateSkinIndexBuffer(GRHI::IDevice& device,
-    const MeshRenderData& mesh,const std::vector<std::uint32_t>& indices,bool depthOnly,
-    std::unique_ptr<GRHI::IBuffer>* orderedColor=nullptr) {
-    // Imported skins can have separate vertices for triangles that read the
-    // same attributes. Keep their original CPU/custom-shader topology, but
-    // let the built-in vertex stages reuse an index when all inputs match.
-    struct Input {std::int64_t Offset; std::size_t Size;};
-    const std::array inputs{Input{mesh.PositionOffset,12},Input{mesh.BoneIndicesOffset,16},
-        Input{mesh.BoneWeightsOffset,16},Input{depthOnly?-1:std::int64_t(mesh.NormalOffset),12},
-        Input{depthOnly?-1:mesh.ColorOffset,16},Input{depthOnly?-1:mesh.UVOffset,8}};
-    const auto vertex=[&](std::uint32_t index) {return mesh.Bytes.data()+std::size_t(index)*mesh.VertexStride;};
-    const auto hash=[&](std::uint32_t index) {
-        std::size_t result=0;
-        const auto* bytes=reinterpret_cast<const char*>(vertex(index));
-        for(const auto& input:inputs) {
-            if(input.Offset<0)continue;
-            const auto field=std::hash<std::string_view>{}({bytes+input.Offset,input.Size});
-            result^=field+std::size_t{0x9e3779b9u}+(result<<6)+(result>>2);
+struct SkinIndexStream {
+    std::vector<std::uint32_t> Remapped,Ordered;
+    std::exception_ptr Failure;
+};
+
+struct SkinIndexBuild {
+    const MeshRenderData& Mesh;
+    const std::vector<std::uint32_t>& Input;
+    SkinIndexStream Streams[2]{};
+
+    static void Generate(void* context,std::size_t first,std::size_t end) noexcept {
+        auto& build=*static_cast<SkinIndexBuild*>(context);
+        for(auto index=first;index<end;++index) {
+            auto& stream=build.Streams[index];
+            try {
+                stream.Remapped=index==0?SkinIndexing::Remap<false>(build.Mesh,build.Input)
+                                        :SkinIndexing::Remap<true>(build.Mesh,build.Input);
+                stream.Ordered=OrderSkinIndices(build.Mesh,stream.Remapped.empty()?build.Input:stream.Remapped);
+            } catch(...) {
+                stream.Failure=std::current_exception();
+            }
         }
-        return result;
-    };
-    const auto equal=[&](std::uint32_t a,std::uint32_t b) {
-        const auto* first=vertex(a);
-        const auto* second=vertex(b);
-        return std::all_of(inputs.begin(),inputs.end(),[&](const Input& input) {
-            return input.Offset<0||std::memcmp(first+input.Offset,second+input.Offset,input.Size)==0;
-        });
-    };
-    constexpr auto unresolved=std::numeric_limits<std::uint32_t>::max();
-    std::vector<std::uint32_t> representatives(mesh.VertexCount,unresolved);
-    std::unordered_set<std::uint32_t,decltype(hash),decltype(equal)> unique(0,hash,equal);
-    bool changed=false;
-    for(const auto index:indices) {
-        auto& representative=representatives[index];
-        if(representative==unresolved)representative=*unique.insert(index).first;
-        changed|=representative!=index;
     }
-    std::vector<std::uint32_t> remapped;
-    if(changed) {
-        remapped.reserve(indices.size());
-        for(const auto index:indices)remapped.push_back(representatives[index]);
-    }
-    auto ordered=OrderSkinIndices(mesh,changed?remapped:indices);
-    if(!ordered.empty()) {
-        auto buffer=UploadSkinIndices(device,ordered);
-        if(depthOnly&&buffer)return buffer;
+};
+
+std::unique_ptr<GRHI::IBuffer> UploadSkinStream(GRHI::IDevice& device,const SkinIndexStream& stream,
+        std::unique_ptr<GRHI::IBuffer>* orderedColor=nullptr) {
+    if(stream.Failure)std::rethrow_exception(stream.Failure);
+    if(!stream.Ordered.empty()) {
+        auto buffer=UploadSkinIndices(device,stream.Ordered);
+        if(!orderedColor&&buffer)return buffer;
         if(orderedColor)*orderedColor=std::move(buffer);
     }
-    return changed?UploadSkinIndices(device,remapped):nullptr;
+    return stream.Remapped.empty()?nullptr:UploadSkinIndices(device,stream.Remapped);
 }
 
 GRHI::SamplerDesc ToGRHISampler(const SamplerSettings& settings) {
@@ -275,6 +262,7 @@ Renderer::Renderer(Runtime& runtime,GRHI::IDevice& device,IRuntimeResourceProvid
      _Shaders(_ResourceCache.Shaders),_White(_ResourceCache.White),_DefaultSampler(_ResourceCache.DefaultSampler),
      _Grid(_ResourceCache.Grid),_GridVertices(_ResourceCache.GridVertices) {}
 Renderer::~Renderer() {
+    if(_HasPrefetchLease)BeginTexturePrefetchFrame(false);
     ClearResources();
     for(auto& entry:_Depths) delete entry.second.Texture;
     delete _ShadowAtlas;delete _DynamicShadowAtlas;delete _SpotShadowAtlas;delete _ShadowSampler;
@@ -285,6 +273,7 @@ Renderer::~Renderer() {
     if(_Surface){_Surface->Release();delete _Surface;}
 }
 void Renderer::ClearResources() {
+    _PlantPackets={};
     ClearUIDraws();
     _ShadowValid=false;_ShadowUniform.Info={};_StaticShadowCasters.clear();_PrimaryShadowCasterBounds.clear();
     _SpotShadowValid=false;_SpotShadowCount=0;
@@ -484,9 +473,20 @@ void Renderer::PrepareMeshGeometry(MeshGPU& entry) {
     entry.Buffer=_Device.CreateBuffer(description,&initial);
     if(!entry.Buffer) entry.Error=DeviceError("Create prepared mesh buffer");
     else if(!entry.JointBounds.empty()) {
-        entry.SkinColorIndices=CreateSkinIndexBuffer(_Device,entry.Data,entry.Indices,false,
-            &entry.SkinOrderedColorIndices);
-        entry.SkinDepthIndices=CreateSkinIndexBuffer(_Device,entry.Data,entry.Indices,true);
+        // The two passes only borrow immutable CPU data. Keep uploads on
+        // the device owner and cap the extra concurrent scratch storage.
+        SkinIndexBuild build{entry.Data,entry.Indices};
+        if(entry.Indices.size()>=4096&&entry.Indices.size()<=262144&&entry.Data.VertexCount<=262144) {
+            _Runtime.GetRenderWorkers().RunBlocks(2,&build,&SkinIndexBuild::Generate);
+            entry.SkinColorIndices=UploadSkinStream(_Device,build.Streams[0],&entry.SkinOrderedColorIndices);
+            entry.SkinDepthIndices=UploadSkinStream(_Device,build.Streams[1]);
+        } else {
+            SkinIndexBuild::Generate(&build,0,1);
+            entry.SkinColorIndices=UploadSkinStream(_Device,build.Streams[0],&entry.SkinOrderedColorIndices);
+            build.Streams[0]={};
+            SkinIndexBuild::Generate(&build,1,2);
+            entry.SkinDepthIndices=UploadSkinStream(_Device,build.Streams[1]);
+        }
         PreparePackedSkinVertexStream(entry);
         // A component can outlive a resource cache or render through another provider.
         if(_Runtime._LastSkinBoundsMeshIdentity<std::numeric_limits<std::uint64_t>::max())
@@ -509,19 +509,19 @@ void Renderer::PrepareVegetationLODs(const ResourceReference& reference,MeshGPU&
         input=&reloaded;
     }
     std::array<std::unique_ptr<MeshGPU>,2> levels;
-    MeshRenderData middle,far;
-    if(!BuildVegetationLOD(*input,1,middle)||!BuildVegetationLOD(*input,2,far))return;
+    MeshRenderData middle,distant;
+    if(!BuildVegetationLOD(*input,1,middle)||!BuildVegetationLOD(*input,2,distant))return;
     // Both builds copy the same source layout and bounds. Compare every byte
     // and material range before sharing an upload, never just the face counts.
-    const bool identical=middle.VertexCount==far.VertexCount&&middle.IndexOffset==far.IndexOffset&&
-        middle.IndexCount==far.IndexCount&&middle.Bytes==far.Bytes&&
-        std::equal(middle.Sections.begin(),middle.Sections.end(),far.Sections.begin(),far.Sections.end(),
+    const bool identical=middle.VertexCount==distant.VertexCount&&middle.IndexOffset==distant.IndexOffset&&
+        middle.IndexCount==distant.IndexCount&&middle.Bytes==distant.Bytes&&
+        std::equal(middle.Sections.begin(),middle.Sections.end(),distant.Sections.begin(),distant.Sections.end(),
             [](const MeshSection& a,const MeshSection& b) {
                 return a.FirstIndex==b.FirstIndex&&a.IndexCount==b.IndexCount&&a.MaterialSlot==b.MaterialSlot;
             });
     for(unsigned level=1;level<=(identical?1u:2u);++level) {
         auto geometry=std::make_unique<MeshGPU>();
-        geometry->Data=std::move(level==1?middle:far);
+        geometry->Data=std::move(level==1?middle:distant);
         PrepareMeshGeometry(*geometry);
         if(!geometry->Buffer){Diagnostic("Upload vegetation LOD: "+geometry->Error);return;}
         // A generated LOD has no provider reference to reload on demand.
@@ -538,6 +538,7 @@ Renderer::MeshGPU* Renderer::Mesh(const ResourceReference& reference,bool vegeta
     if(reference.Guid.empty() || !reference.LocalID) {Diagnostic("Mesh reference is unbound or invalid");return nullptr;}
     auto [position,inserted]=_Meshes.try_emplace(ResourceKey(reference));auto& entry=position->second;
     if(inserted) {
+        GAMESPROUT_FRAME_SCOPE(Runtime,"render/resolve_mesh");
         try {
             entry.ResourceRevision=IsBuiltinResource(reference)?0:_Resources.GetResourceRevision(reference);
             const bool loaded=IsBuiltinResource(reference)?BuiltinMeshes::Load(reference,entry.Data,entry.Error):
@@ -624,13 +625,12 @@ GRHI::ITexture* Renderer::UploadPreparedTexture(const TextureRenderData& data,st
         error=DeviceError("Allocate prepared texture");
         return nullptr;
     }
-    for(const auto& sub:layout.Subresources) {
-        const GRHI::TextureInitialData initial{data.Pixels.data()+sub.Offset,
-            std::size_t(sub.RowPitch)*sub.Height,sub.RowPitch};
-        if(!_Device.UploadTextureSubresourceRows(texture.get(),sub.MipLevel,sub.ArrayLayer,0,sub.Height,initial)) {
-            error=DeviceError("Upload prepared texture");
-            return nullptr;
-        }
+    TextureUploadProgress progress;
+    const auto result=UploadPreparedRows(_Device,texture.get(),layout.Subresources,
+        {data.Pixels.data(),data.Pixels.size()},progress);
+    if(result!=TextureUploadResult::Complete) {
+        error=result==TextureUploadResult::Failed?DeviceError("Upload prepared texture"):"Invalid prepared texture row range";
+        return nullptr;
     }
     return texture.release();
 }
@@ -646,7 +646,14 @@ Renderer::TextureGPU* Renderer::Texture(const ResourceReference& reference,bool*
         try {
             entry.ResourceRevision=_Resources.GetResourceRevision(reference);
             TextureRenderData data;
-            if(_Resources.LoadTexture(reference,data,entry.Error)) {
+            bool loaded=false;
+            {
+                GAMESPROUT_FRAME_SCOPE(Runtime,"render/load_texture_source");
+                loaded=_Resources.LoadTexture(reference,data,entry.Error);
+            }
+            if(loaded) {
+                GAMESPROUT_FRAME_COUNT(Runtime,"render/texture_source_bytes",data.Pixels.size());
+                GAMESPROUT_FRAME_SCOPE(Runtime,"render/upload_texture_source");
                 entry.SRGB=data.SRGB;
                 entry.Texture=UploadPreparedTexture(data,entry.Error);
                 if(entry.Texture) {
@@ -664,6 +671,7 @@ Renderer::TextureGPU* Renderer::Texture(const ResourceReference& reference,bool*
 Renderer::Material* Renderer::MaterialData(const ResourceReference& reference) {
     auto [position,inserted]=_Materials.try_emplace(ResourceKey(reference));auto& entry=position->second;
     if(inserted) {
+        GAMESPROUT_FRAME_SCOPE(Runtime,"render/resolve_material");
         try {
             entry.ResourceRevision=_Resources.GetResourceRevision(reference);
             entry.Loaded=_Resources.LoadMaterial(reference,entry.Data,entry.Error);

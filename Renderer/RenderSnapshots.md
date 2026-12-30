@@ -2,6 +2,54 @@
 
 每个视口独立保存上次提取的场景版本、绘制顺序、变换分支和资源绑定。场景变更立即记录，先调用设置接口再直接渲染也能取得当前状态。一个视口读取变更不会消耗其他视口的记录。
 
+## 为单次窗口绘制指定最早提交时刻
+
+宿主包含 [RuntimeSubmissionTiming.h](../Api/RuntimeSubmissionTiming.h)，从存活的窗口视口借用 `IRuntimeSubmissionTiming`。由宿主用同一进程的 `std::chrono::steady_clock` 计算绝对时刻，在窗口和 Runtime 所属线程的空闲点调用。离屏视口不提供该扩展。旧版 Runtime 返回空指针时，可直接沿用普通绘制。
+
+```cpp
+#include "RuntimeRenderApi.h"
+#include "RuntimeSubmissionTiming.h"
+
+bool RenderOnce(GRuntime::IRuntimeViewport& viewport, const GRuntime::RenderView& view,
+                std::chrono::steady_clock::time_point earliestSubmit) {
+    if (auto* timing = dynamic_cast<GRuntime::IRuntimeSubmissionTiming*>(&viewport))
+        return timing->RenderScheduled(view, earliestSubmit);
+    return viewport.Render(view);
+}
+```
+
+在获取窗口帧前检查时刻。超过当前时刻 100 毫秒时返回 `false`，可从 `GetLastError()` 读取原因。绘制完成并结束最后一个渲染通道后，若时刻尚未到达，调用线程在持有窗口帧的情况下阻塞等待，到达后才向设备提交。过期时刻不额外等待。指定的时刻只约束本次提交，实际显示仍受交换链、系统调度和设备负载影响。`RenderView::WaitForSurface` 与 `IPresentationControl` 继续各自控制取帧和呈现模式。普通 `Render` 不读取提交时刻。
+
+表面暂时不可用且命令成功取消时，返回 `true`，统计宽高为零。录制失败时立即清理，已取得的窗口帧仍按设备契约提交释放。设备提交本身失败时可能已经等到指定时刻。失败返回 `false`，不要为同一帧再调用一次普通绘制。下一次调用不继承时刻。
+
+桌面构建运行 `ctest --test-dir <build> -C Release -R "^Runtime\.OffscreenSubmission$" --output-on-failure`。用例以模拟表面记录渲染通道结束和提交时刻，验证正常等待、过期、超限、表面不可用、取帧失败、录制与提交失败、恢复普通绘制及离屏隔离，无需真实窗口。仅服务器构建不编入窗口扩展及相关等待。
+
+## 显式预热渲染资源
+
+调用方包含 `RuntimeRenderPreload.h`，从存活的 `IGRuntime*` 用 `dynamic_cast<GRuntime::IRenderResourcePreloader*>` 查询可选能力。调用方选择清单、时机和失败处理。应在绑定资源提供器、创建使用它的视口后，在 Runtime 所属线程调用 `RequestRenderPreload`。脚本回调可以提交清单，无需重入渲染。没有图形视口时可继续使用常规按需路径。
+
+请求按值复制整批资源标识。空清单、未知类别、空 Guid、零 LocalID 和无效内置网格会导致整批拒绝，原队列保持不变。返回成功只表示入队。替换或解除提供器会取消待处理请求，关闭最后一个对应视口会释放队列和共享缓存。清屏、仅 UI、零尺寸和不可用的表面不消耗队列。
+
+下一个可绘制的三维场景帧会在资源修订同步后、提取绘制对象前同步准备清单。首次加载和上传可能较慢，宜由调用方在进入交互前安排这一帧。准备不会创建节点，也不会扫描场景。普通和植被网格共用原始几何，同批请求合并并按需生成植被 LOD。蒙皮网格复用已有顶点和索引流，动态姿态仍按帧更新。内置材质准备实际使用的贴图，自定义材质准备着色器程序和反射列出的纹理。依赖实际网格与绘制状态的自定义顶点布局和管线仍在绘制时确定。
+
+同一 Runtime、设备、提供器的视口复用同一份资源。已开始上传的纹理可从当前行继续。显式请求与逐帧限额的预测预取分开计量。加载失败会写入执行视口的 `GetLastError()`，本次预热产生的失败项不会阻止常规按需加载。网格和纹理使用独立的设备上传，场景命令提交失败仍按原规则返回失败，已经成功上传的资源保留。已完成的清单不会定期重放。后续修订按既有缓存规则失效，可按需加载或再次显式请求。缓存不保证操作系统将数据锁定在物理显存中。
+
+启用帧计时时查看 `render/preload_resources`。同批的 `render/preload_items` 和 `render/preload_failures` 统计去重后的请求与失败项。`render/preload_mesh_uploads`、`render/preload_lod_uploads`、`render/preload_texture_uploads` 统计新准备成功的原始网格、派生几何和纹理数量。`render/preload_material_loads` 和 `render/preload_shader_loads` 统计首次成功载入的材质与程序。相同修订下重复请求，新增加载和上传数应为零。可用 `Runtime.RenderPreloadQueue`、`Runtime.OffscreenSubmission` 和 `Runtime.SharedRenderResourcesGPU` 分别核对入队、设备失败及多视口像素。
+
+## 多级纹理上传
+
+资源提供器可直接实现 `IRuntimeResourceProvider::ResolveTexturePrefetch`，通过 `TexturePrefetchSource` 提供不可变文件的绝对路径与布局。需要直接使用内存产物时，独立实现 `ITextureUploadSourceProvider`，通过 `ResolveTextureUploadSource` 返回 `TextureUploadSource`。它复用相同布局，`ArtifactBytes` 与文件路径必须且只能提供一种。运行时只在提供器所属线程解析来源，有扩展时只调用扩展。解析失败、描述无效或抛出异常时，所需纹理走同步 `LoadTexture`，不重复调用另一个解析入口。
+
+内存来源须保持完整产物的字节不变，直到最后一份共享租约释放。预取和按需上传共用这份数据，无需再打开文件或复制整份像素。发布、修订失效或取消时释放渲染器持有的租约。同步回退仍由提供器保证与本次修订的数据一致。
+
+预热、同步加载和预测预取沿用相同的子资源布局校验。渲染器按 mip 和层的原始顺序提取整行范围，保留各级偏移与行距，直接借用提供器的像素。一次只有一个行段时沿用单段上传。多个行段交给同一次 `IDevice::UploadTextureBatch`，后端可根据传输空间分批提交。
+
+`RenderView::EnableTexturePrefetch` 默认关闭。开启后，视锥外符合条件的材质只在对象原点距当前视口相机不超过 80 米时参与近邻预测。文件与内存来源使用相同的距离判断，共用缓存的视口各自判断。使用方需要提前准备更远的资源时，可用 `IRenderResourcePreloader` 提交明确的资源清单。可见性、LOD 和阴影裁剪独立于该距离。
+
+预测预取每帧仍以 8 MiB 为限，包含行内填充。剩余预算不足一整行时保留当前层和行号。显式预热接手续传时只上传尚未完成的行。设备报告失败后，运行时丢弃可能写入部分数据的目标，保留诊断。所需纹理可通过原同步路径在新目标上重试。整张纹理及采样器准备成功后才能共享。
+
+`Runtime.TextureUpload` 对照串行结果检查多级、立方体、带填充的行、跨帧续传和越界拒绝。`Runtime.OffscreenSubmission` 检查预热与同步回退同时失败后丢弃目标和同修订重试。`Runtime.SharedRenderResourcesGPU` 通过来源查询次数、上传统计和读回像素核对混合来源下两个视口的 80 米预测边界、远处资源的显式预热和未完成上传的接续。
+
 ## 挂接和显隐
 
 - 变换、网格资源和渲染器的变更记录保留最近 4096 项。另用一份同容量的记录保存网格挂接、资源和渲染器变更，避免大量骨骼变换挤掉这些记录。

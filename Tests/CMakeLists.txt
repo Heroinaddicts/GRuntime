@@ -2,10 +2,29 @@ cmake_minimum_required(VERSION 3.21)
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     project(GRuntimeChecks LANGUAGES CXX)
     enable_testing()
+endif()
+# Resolve the Runtime SDK overrides before GRHI captures its import path.
+include("${CMAKE_CURRENT_LIST_DIR}/../GRuntime.cmake")
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     include("${CMAKE_CURRENT_LIST_DIR}/../../GRHI/GRHI.cmake")
 endif()
-include("${CMAKE_CURRENT_LIST_DIR}/../GRuntime.cmake")
 find_package(Threads REQUIRED)
+
+# Configure an independent consumer without compiling or loading any binaries.
+set(sdk_generator_args -G "${CMAKE_GENERATOR}")
+if(CMAKE_GENERATOR_PLATFORM)
+    list(APPEND sdk_generator_args -A "${CMAKE_GENERATOR_PLATFORM}")
+endif()
+if(CMAKE_MAKE_PROGRAM)
+    list(APPEND sdk_generator_args "-DCMAKE_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}")
+endif()
+foreach(mode IN ITEMS Platform BinOverride Override)
+    set(sdk_check_dir "${CMAKE_CURRENT_BINARY_DIR}/SDKDirectories/${mode}")
+    add_test(NAME Runtime.SDKDirectories.${mode} COMMAND "${CMAKE_COMMAND}"
+        -S "${CMAKE_CURRENT_LIST_DIR}/SDKDirectories" -B "${sdk_check_dir}"
+        ${sdk_generator_args} "-DCHECK_MODE=${mode}")
+endforeach()
+
 foreach(workers IN ITEMS AUTO 0 2 4)
     set(worker_check RuntimeRenderWorkersChecks${workers})
     add_executable(${worker_check} RuntimeRenderWorkersChecks.cpp ../Renderer/RuntimeRenderWorkers.cpp)
@@ -17,6 +36,19 @@ foreach(workers IN ITEMS AUTO 0 2 4)
     add_test(NAME Runtime.RenderWorkers.${workers} COMMAND ${worker_check})
     set_tests_properties(Runtime.RenderWorkers.${workers} PROPERTIES TIMEOUT 15)
 endforeach()
+
+add_executable(RuntimeRenderObjectHistoryChecks RuntimeRenderObjectHistoryChecks.cpp)
+target_compile_features(RuntimeRenderObjectHistoryChecks PRIVATE cxx_std_20)
+add_test(NAME Runtime.RenderObjectHistory COMMAND RuntimeRenderObjectHistoryChecks)
+
+add_executable(RuntimeRenderPreloadQueueChecks RuntimeRenderPreloadQueueChecks.cpp)
+target_compile_features(RuntimeRenderPreloadQueueChecks PRIVATE cxx_std_20)
+add_test(NAME Runtime.RenderPreloadQueue COMMAND RuntimeRenderPreloadQueueChecks)
+
+add_executable(RuntimeTextureUploadChecks RuntimeTextureUploadChecks.cpp)
+target_compile_features(RuntimeTextureUploadChecks PRIVATE cxx_std_20)
+target_link_libraries(RuntimeTextureUploadChecks PRIVATE GRHI::GRHIApi)
+add_test(NAME Runtime.TextureUpload COMMAND RuntimeTextureUploadChecks)
 
 add_executable(RuntimeApiChecks RuntimeApiChecks.cpp)
 target_link_libraries(RuntimeApiChecks PRIVATE GRuntime::GRuntimeApi)
@@ -323,6 +355,15 @@ add_executable(RuntimeSdkBoundaryChecks RuntimeSdkBoundaryChecks.cpp)
 target_link_libraries(RuntimeSdkBoundaryChecks PRIVATE GRuntime::GRuntimeApi)
 add_test(NAME Runtime.PublicSdkBoundary COMMAND RuntimeSdkBoundaryChecks)
 
+# Exercise the viewport cross-cast without linking the renderer or opening a window.
+add_library(RuntimeSubmissionTimingFixture SHARED RuntimeSubmissionTimingFixture.cpp)
+target_link_libraries(RuntimeSubmissionTimingFixture PRIVATE GRuntime::GRuntimeApi)
+add_executable(RuntimeSubmissionTimingChecks RuntimeSubmissionTimingChecks.cpp)
+target_link_libraries(RuntimeSubmissionTimingChecks PRIVATE GRuntime::GRuntimeApi RuntimeSubmissionTimingFixture)
+set_target_properties(RuntimeSubmissionTimingFixture RuntimeSubmissionTimingChecks PROPERTIES
+    CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN YES)
+add_test(NAME Runtime.SubmissionTimingRTTI COMMAND RuntimeSubmissionTimingChecks)
+
 add_library(NativeScriptFixture SHARED NativeScriptFixture.cpp)
 target_link_libraries(NativeScriptFixture PRIVATE GRuntime::GRuntimeApi)
 set_target_properties(NativeScriptFixture PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN YES)
@@ -621,6 +662,9 @@ foreach(check PhysicsSceneLifetime OffscreenSubmission)
     set_tests_properties(Runtime.${check} PROPERTIES TIMEOUT 60)
 endforeach()
 target_include_directories(RuntimePhysicsSceneLifetimeChecks PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../../GPhysics")
+if(NOT GAMESPROUT_SERVER_ONLY)
+    target_compile_definitions(RuntimeOffscreenSubmissionChecks PRIVATE GRUNTIME_TEST_SUBMISSION_TIMING)
+endif()
 
 if(WIN32 AND NOT GRUNTIME_STATIC)
     # These executables link the Runtime DLL directly. Other fixtures call Export

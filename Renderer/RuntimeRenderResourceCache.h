@@ -1,5 +1,6 @@
 #pragma once
 #include "RuntimeRenderer.h"
+#include "RuntimeRenderPreloadQueue.h"
 #include <deque>
 #include <future>
 #include <optional>
@@ -19,6 +20,7 @@ public:
     GRHI::IDevice& Device;
     IRuntimeResourceProvider& Provider;
     std::size_t Leases=0;
+    std::unique_ptr<RenderPreloadQueue> Preloads;
     std::uint64_t Generation=0;
     std::map<Renderer::ResourceKey,Renderer::MeshGPU> Meshes;
     std::map<Renderer::ResourceKey,Renderer::TextureGPU> Textures;
@@ -45,20 +47,24 @@ public:
     struct TextureRequest {
         ResourceReference Reference;
         std::uint64_t Revision;
-        TexturePrefetchSource Source;
+        TextureUploadSource Source;
         bool Visible=false;
     };
     struct TextureReadResult {
         TextureRequest Request;
         ByteBuffer Pixels;
+        std::unique_ptr<GRHI::ITexture> Target;
+        std::size_t Subresource=0;
+        std::uint32_t Row=0;
     };
     std::deque<TextureRequest> TextureRequests;
     std::optional<TextureRequest> TextureReading;
     std::future<TextureReadResult> TextureRead;
     std::optional<TextureReadResult> TextureUploading;
-    GRHI::ITexture* TextureUploadTarget=nullptr;
-    std::size_t TextureUploadSubresource=0;
-    std::uint32_t TextureUploadRow=0;
+    std::size_t PrefetchViews=0;
+    bool RetryMaterialPredictions=false;
+    void PruneTextureRequests(bool cancel);
+    bool AdvanceTexture(Renderer& view,TextureReadResult& upload,bool required);
     std::map<Renderer::ResourceKey,std::uint64_t> TexturePrefetchFailures;
     std::uint64_t TexturePrefetchRevision=0;
 private:

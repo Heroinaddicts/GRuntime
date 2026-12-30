@@ -7,6 +7,7 @@
 #include "RuntimeShaders.h"
 #include "RuntimeRenderResourceLease.h"
 #include "RuntimeFrustum.h"
+#include "RuntimeShadowDepth.h"
 #include "RuntimeMeshProjection.h"
 #include "GRHIApi.h"
 #include <map>
@@ -28,11 +29,12 @@ struct RenderObjectChange;
 struct RenderObjectTransform;
 struct CachedRenderObjectTransform;
 struct TerrainVegetationData;
-namespace RuntimeShadowMath { struct CascadeSet; struct ReceiverFootprint; }
+namespace RuntimeShadowMath { struct CascadeSet; class CasterVisibility; }
 namespace RenderEnvironment { struct Uniform; }
-class Renderer final : public IRuntimeViewport,public IVegetationLODView,public IVegetationEffectsView,public IPresentationControl {
+class Renderer : public IRuntimeViewport,public IVegetationLODView,public IVegetationEffectsView,public IPresentationControl {
 public:
     Renderer(Runtime& runtime,GRHI::IDevice& device,IRuntimeResourceProvider& resources);
+    static Renderer* CreateWindowRenderer(Runtime&,GRHI::IDevice&,IRuntimeResourceProvider&,GRHI::ISurface*);
     ~Renderer() override;
     Renderer(const Renderer&)=delete;
     Renderer& operator=(const Renderer&)=delete;
@@ -43,7 +45,6 @@ public:
     bool SupportsPresentationMode(PresentationMode mode) const override;
     PresentationMode GetPresentationMode() const override;
     bool SetPresentationMode(PresentationMode mode,std::string& error) override;
-    void BindSurface(GRHI::ISurface* surface) {_Surface=surface;}
 
     const std::string& GetLastError() const override {return _Error;}
     const RenderStatistics& GetStatistics() const override {return _Statistics;}
@@ -57,6 +58,8 @@ public:
     bool AppendSelectionOutline(IScene* scene,std::uint64_t objectID,DebugDrawList& draw,
         const Color& tint,bool depthTest) override;
     bool AppendColliderWireframes(IScene* scene,const ColliderDebugOptions& options,DebugDrawList& draw) override;
+protected:
+    template<class Timing> bool RenderFrame(const RenderView&,Timing);
 private:
     friend class RenderResourceCache;
     GRHI::IPresentationControl* PresentationControl() const;
@@ -164,23 +167,32 @@ private:
     struct BoundUniform {std::uint32_t Slot=0;std::vector<std::uint8_t> Bytes;};
     struct LitSurfaceMaps {
         ResourceReference ORM,Transmission;
+        // Only successful linear color bindings. Texture replacement bumps
+        // the shared resource generation even if the material did not change.
+        std::uint64_t BoundGeneration=0;
+        TextureGPU* BoundORM=nullptr;
+        TextureGPU* BoundTransmission=nullptr;
         Vector4 ORMTextureST{1,1,0,0},TransmissionTextureST{1,1,0,0};
         Vector4 ORMTextureRemapScale{1,1,1,0},ORMTextureRemapBias{};
         Color TransmissionTint{1,1,1,1};
         float TransmissionStrength=0;
     };
+    struct ShaderGPU;
     struct Material {
         std::uint64_t ResourceRevision=0;
         std::uint64_t SortRank=0;
         MaterialRenderData Data;bool Loaded=false;std::string Error;
         LitSurfaceMaps Surface;
-        bool ShaderAttempted=false,ShaderReady=false;
+        bool ShaderAttempted=false;
+        // Published with the successful binding and cleared before the
+        // shared cache releases its program or any dependent texture.
+        ShaderGPU* BoundShader=nullptr;
         std::vector<BoundUniform> VertexUniforms,FragmentUniforms;
         std::vector<TextureGPU*> ShaderTextures;
         TextureGPU* BaseColorTexture=nullptr;
         TextureGPU* NormalTexture=nullptr;
         bool BaseColorAttempted=false,NormalAttempted=false;
-        bool TexturePrefetchConsidered=false;
+        bool TexturePrefetchConsidered=false,TexturePredictionDeferred=false;
         std::string BaseColorError,NormalError;
     };
     struct ShaderGPU {
@@ -235,6 +247,16 @@ private:
         std::vector<Mat4> LocalTransforms;
         // One local origin per plant with a valid draw.
         std::vector<Vector3> PlantOrigins;
+        // Distances, selection and visibility in local traversal order. Only
+        // changes are propagated back into the full render object snapshot.
+        struct ColorItem {
+            std::uint32_t Plant,Part;
+            std::uint8_t Level=0,Secondary=0,Fade=0;
+            bool Negative=false,Culled=false,Outside=false,Tested=false,Predict=false,ShadowsOnly=false;
+        };
+        std::vector<WorldPoint> WorldOrigins;
+        std::vector<ColorItem> ColorItems;
+        std::size_t ColorBase=0;
         std::size_t First=0,OpaqueSlots=0;
         std::uint32_t ResidentFirst=0;
         std::uint64_t CellRevision=0,PrototypeRevision=0;
@@ -242,8 +264,18 @@ private:
         // Camera motion within this radius cannot bring any plant back
         // across the last authored distance transition.
         WorldPoint RangeCamera{};
+        std::size_t PreparedFirst=static_cast<std::size_t>(-1);
+        std::uint32_t PreparedResidentFirst=0;
+        float RangeWidth=0;
+        bool RangeKnown=false,RangeLODEnabled=false;
         double LastTransition=0,StableRadius=0;
         bool HasSelectedCasters=true;
+        // The single-atlas caster list follows cell order. A distance
+        // transition affects only the cells containing the changed parts.
+        std::size_t CasterSlot=0;
+        // A mesh may supply several sections but contributes just one bound.
+        std::size_t CasterBoundStart=0,CasterBoundCount=0;
+        bool CasterSelectionDirty=true,CasterBillboards=false;
         bool Retained=false;
         float BoundsWindStrength=0,WindPadding=0;
         Mat4d World;
@@ -315,6 +347,11 @@ private:
         std::uint64_t OverrideRevision=0;
         SkinnedMeshRendererComponent* SnapshotSkin=nullptr;
         MeshComponent* SnapshotMesh=nullptr;
+        const GameObjectState* SnapshotOwner=nullptr;
+        std::uint64_t ComponentRetirements=0;
+        // Storage follows the retained skin even when insertion changes
+        // its draw index and the address of the instance indirection.
+        std::uint32_t PaletteBegin=0,PaletteCapacity=0;
     };
     struct PreparedSkinBounds {
         Bounds Local;
@@ -404,6 +441,10 @@ private:
     };
     static_assert(sizeof(SpotShadowUniform)==448,"Spot shadow block must match HLSL packing");
     bool RenderShadows(GRHI::ICommandBuffer&,const FrameView&,float aspect);
+    // A stream offset also distinguishes a one-element resident draw from
+    // the uniform path. Large palettes can still require storage without a
+    // visibility stream when instancing is disabled.
+    static constexpr std::size_t NoInstanceStream=static_cast<std::size_t>(-1);
     struct InstanceDraw {
         std::size_t First;
         std::uint32_t Count;
@@ -435,9 +476,10 @@ private:
         std::uint8_t LaterTerrainChannels=0;
         bool TerrainDoubleSided=false;
         std::uint8_t VegetationFade=0;
+        std::uint32_t VegetationBatch=0; // One-based index of an already grouped color packet.
     };
     struct ShadowCandidate {
-        const DrawObject* Object;
+        const DrawObject* Object=nullptr;
         const MeshGPU* Mesh;
         Bounds World;
         std::uint32_t FirstIndex,IndexCount;
@@ -445,6 +487,11 @@ private:
         const Material* Mask=nullptr;
         std::uint8_t VegetationFade=0;
         std::uint8_t VisibleCascades=0; // Zero leaves culling to the atlas pass.
+        // Keep the hot fields beside the section. The vegetation packets
+        // invalidate on a change of layout, resident address or coverage.
+        bool Plant=Object&&Object->Vegetation;
+        bool MirroredPlant=Plant&&Object->Negative;
+        std::uint32_t PlantSlot=Plant?InstanceSlot(*Object,VegetationFade):0;
     };
     struct ShadowBatch {
         const ShadowCandidate* Caster;
@@ -472,14 +519,15 @@ private:
         Mat4 Projection;
         std::uint32_t LogicalLeft,LogicalTop;
     };
+    static bool ShadowBefore(const ShadowCandidate&,const ShadowCandidate&);
     static void SortShadowCandidates(std::vector<ShadowCandidate>&);
-    static void FilterShadowCandidates(std::vector<ShadowCandidate>&,const RuntimeShadowMath::CascadeSet&,
-        const RuntimeShadowMath::ReceiverFootprint*);
+    void MarkShadowCandidates(std::vector<ShadowCandidate>&,const RuntimeShadowMath::CasterVisibility&);
+    void FilterShadowCandidates(std::vector<ShadowCandidate>&,const RuntimeShadowMath::CasterVisibility&);
+    void PrepareVegetationShadows(const RuntimeShadowMath::CasterVisibility&);
     bool DrawShadowAtlas(GRHI::ICommandBuffer&,GRHI::ITexture&,const FrameView&,
         const RuntimeShadowMath::CascadeSet&,std::uint32_t tile,std::uint32_t columns,
         const std::vector<ShadowCandidate>&,InstanceStream&,std::uint32_t cascadeMask=0xF,
-        const std::vector<ShadowRegion>* repair=nullptr,
-        const RuntimeShadowMath::ReceiverFootprint* receivers=nullptr);
+        const std::vector<ShadowRegion>* repair=nullptr,bool plantBatches=false);
     static bool BuildShadowRepairRegions(const Mat4*,const std::vector<Bounds>& removedBounds,
         const std::vector<Bounds>& addedBounds,const Vector4* scroll,std::uint32_t tile,std::uint32_t columns,
         std::uint32_t count,std::vector<ShadowRegion>&);
@@ -510,8 +558,9 @@ private:
     void AppendTerrainLayers(const PreparedDraw&,std::vector<PreparedDraw>&);
     const MaterialRenderData* ShadowSectionMaterial(const DrawObject&,const MeshSection&) const;
     static bool OpaqueDrawBefore(const PreparedDraw&,const PreparedDraw&);
+    static bool SameInstanceState(const PreparedDraw&,const PreparedDraw&);
     static bool PriorityAndDepthBefore(const PreparedDraw&,const PreparedDraw&);
-    void SortPrepared(std::vector<PreparedDraw>&);
+    static void SortPrepared(const std::vector<PreparedDraw>&,std::vector<std::size_t>& order);
     void PrepareInstanceBatches(const std::vector<PreparedDraw>&,bool enabled,
         std::vector<InstanceDraw>&,std::vector<std::uint32_t>&) const;
     static InstanceVertex ResidentTransform(const DrawObject&);
@@ -519,8 +568,8 @@ private:
     bool UploadSkinPalettes(GRHI::ICommandBuffer&);
     bool UploadInstanceStream(GRHI::ICommandBuffer&,InstanceStream&);
     bool PrepareSingleInstanceIndices();
-    void BindResidentInstances(GRHI::IRenderPass&,const DrawObject&,const InstanceStream&,
-        std::size_t indexOffset,std::uint32_t instanceCount) const;
+    std::uint32_t BindResidentInstances(GRHI::IRenderPass&,const DrawObject&,const InstanceStream&,
+        std::size_t indexOffset) const;
     bool PrepareColorInstances(GRHI::ICommandBuffer&,const FrameView&);
     bool ExtractPlanarObjects(const FrameView&,const Renderer& source);
     bool RenderPlanarReflection(GRHI::ICommandBuffer&,const FrameView&,std::uint32_t width,std::uint32_t height,
@@ -532,7 +581,7 @@ private:
         GRHI::TextureFormat,const std::vector<DirectionalLight>&,const RenderEnvironment::Uniform&,const EnvironmentGPU*);
     bool DrawBuiltin(GRHI::IRenderPass&,const PreparedDraw&,const FrameView&,const MeshProjection&,
         GRHI::TextureFormat,const std::vector<DirectionalLight>&,const RenderEnvironment::Uniform&,const EnvironmentGPU*,
-        std::size_t firstInstance=0,std::uint32_t instanceCount=1);
+        std::size_t firstInstance,std::uint32_t instanceCount);
     void InvalidateInstanceUploads();
     void ClearInstanceBuffers();
     bool ExtractLights(IScene*,std::vector<DirectionalLight>&);
@@ -568,8 +617,8 @@ private:
     };
     bool PrepareUI(IScene&,std::uint32_t width,std::uint32_t height,std::uint64_t previewObjectID,Vector2 gameViewportSize);
     bool DrawUI(GRHI::IRenderPass&,GRHI::TextureFormat color,GRHI::TextureFormat depth);
-    bool DrawUIScreenDebug(GRHI::IRenderPass&,GRHI::TextureFormat color,GRHI::TextureFormat depth,
-        Vector2 viewport,const UIDebugDrawList&,std::vector<GRHI::IBuffer*>& transientBuffers);
+    bool PrepareUIScreenDebug(GRHI::ICommandBuffer&,Vector2 viewport,const UIDebugDrawList&);
+    bool DrawUIScreenDebug(GRHI::IRenderPass&,GRHI::TextureFormat color,GRHI::TextureFormat depth);
     bool InitializeSamples();
     bool InitializeUIFallback();
     const FontRenderData* UIFontData(const ResourceReference&);
@@ -612,11 +661,13 @@ private:
     GRHI::ITexture* UploadPreparedTexture(const TextureRenderData&,std::string&);
     GRHI::ISampler* CreateTextureSampler(const SamplerSettings&);
     TextureGPU* MaterialTexture(Material&,bool normal,bool& pending);
+    void PrepareRenderPreloads(bool enablePrefetch);
+    TextureGPU* PreloadTexture(const ResourceReference&,bool enablePrefetch);
     void BeginTexturePrefetchFrame(bool enabled);
     void EndTexturePrefetchFrame();
     bool PrefetchTexture(const ResourceReference&,bool visible);
     void PredictMaterialTextures(Material&);
-    bool _TexturePrefetchEnabled=false;
+    bool _TexturePrefetchEnabled=false,_HasPrefetchLease=false;
     std::uint64_t _SeenTexturePrefetchRevision=0;
     Material* MaterialData(const ResourceReference& reference);
     ShaderGPU* Shader(const ResourceReference& reference);
@@ -701,6 +752,110 @@ private:
     VegetationEffectsSettings _VegetationEffects;
     Vector4 _VegetationWind{}; // Horizontal shear XZ, time phase, enabled.
     std::unordered_map<std::uint64_t,VegetationCell> _VegetationCells;
+    // These caches contain only CPU packets owned by this renderer. Their
+    // borrowed addresses follow the vegetation layout, not moving actors.
+    struct VegetationPackets {
+        // Per-section identity stays in traversal order. The texture and
+        // material packet is shared by all ready instances of a state.
+        struct ColorInstance {
+            const DrawObject* Object;
+            const ResourceReference* Material;
+            std::uint32_t Source,Section,Slot;
+        };
+        std::vector<ColorInstance> Color;
+        std::vector<PreparedDraw> ColorSources;
+        std::vector<std::size_t> ColorOrder;
+        std::vector<InstanceDraw> ColorBatches;
+        std::vector<std::uint32_t> ColorSlots;
+        // Stable built-in opaque state. Visibility, resident slot and the
+        // complementary coverage of a transition are per-instance data.
+        struct ColorKey {
+            MeshGPU* Mesh;
+            const MaterialRenderData* Material;
+            std::uint32_t First,Count;
+            std::uint8_t Layer;
+            bool Negative,Receive;
+            bool operator==(const ColorKey&) const =default;
+        };
+        struct ColorHash {
+            std::size_t operator()(const ColorKey& k) const noexcept {
+                auto value=std::hash<MeshGPU*>{}(k.Mesh);
+                value=value*31+std::hash<const MaterialRenderData*>{}(k.Material);
+                return ((value*31+k.First)*31+k.Count)*1031+k.Layer*4+k.Negative*2+k.Receive;
+            }
+        };
+        struct ColorState {
+            std::vector<std::size_t> Visible;
+            std::uint32_t Source=0;
+            TextureGPU* Base=nullptr;
+            TextureGPU* Normal=nullptr;
+            TextureGPU* ORM=nullptr;
+            TextureGPU* Transmission=nullptr;
+            bool Ready=false;
+        };
+        using ColorTable=std::unordered_map<ColorKey,ColorState,ColorHash>;
+        ColorTable ColorStates;
+        // A part shares mesh sections, material references and layer. The
+        // six variants cover three mesh levels with either winding. Learn
+        // only from a complete draw, preserving the regular first-use path.
+        struct SectionBinding {
+            ColorState* State;
+            const ResourceReference* Reference;
+            Material* CachedMaterial;
+        };
+        struct GeometryBinding {
+            MeshGPU* Mesh=nullptr;
+            std::vector<SectionBinding> Sections;
+        };
+        struct PartBinding {
+            std::array<GeometryBinding,6> Variants;
+            bool PendingPrediction=false,Resolved=false;
+        };
+        std::vector<PartBinding> Bindings;
+        struct VisibilityBlock {
+            VegetationCell* Cell;
+            std::size_t First,End;
+            bool Changed=false;
+        };
+        std::vector<VisibilityBlock> Visibility;
+        std::vector<ColorState*> VisibleStates;
+        bool CanGroup=false;
+        std::uint32_t Visible=0,Skipped=0,Plants=0;
+        TerrainVegetationLODStatistics LOD{};
+        std::uint64_t PrefetchRevision=0;
+        bool ColorKnown=false,PrefetchEnabled=false;
+        // LOD changes in one cell leave all other section arrays in place.
+        // Batch pointers are borrowed only until the next invalidation.
+        struct CasterCell {
+            std::vector<ShadowCandidate> Sections;
+            bool Hidden=false;
+        };
+        std::vector<CasterCell> CasterCells;
+        std::size_t SectionCount=0;
+        std::vector<Bounds> PreviousWorld;
+        std::vector<std::uint32_t> PreviousPrimaryIndices;
+        std::vector<std::size_t> CasterOrder;
+        std::vector<const ShadowCandidate*> VisibleCasters;
+        struct CascadeBatches {
+            std::vector<ShadowBatch> Batches;
+            std::vector<std::uint32_t> Slots;
+        };
+        std::array<CascadeBatches,4> Cascades;
+        std::vector<std::uint32_t> PrimaryIndices;
+        bool InPrimaryJournal=false;
+        RuntimeShadowMath::CasterDepthCache Depth;
+        std::uint32_t LightMask=0;
+        bool CastersKnown=false,Billboards=false,Clipped=false,FilteredKnown=false;
+        FrameCamera Camera{};
+        float Aspect=0;
+        LightShadowSettings Settings{};
+        Mat4 Projections[4];
+        const DrawObject* Objects=nullptr;
+        WorldPoint Origin{};
+        bool CasterCellsKnown=false;
+        void InvalidateSelection() {ColorKnown=CastersKnown=FilteredKnown=false;}
+        void Invalidate() {InvalidateSelection();CasterCellsKnown=false;}
+    } _PlantPackets;
     struct StreamHost {std::uint64_t ID;std::size_t First;};
     std::vector<StreamHost> _StreamHosts;
     std::vector<DrawObject> _StreamScratch;
@@ -728,7 +883,21 @@ private:
     FrameUniform _ShaderFrame;
     std::vector<PreparedDraw> _PreparedDraws;
     std::vector<PreparedDraw> _VisibleDrawScratch;
-    std::vector<std::size_t> _OpaqueDrawOrder,_VisibleOpaqueSlots,_VisibleTransparentSlots;
+    // Scratch only for mixed instanced views. All entries refer to this
+    // PrepareDraws invocation, never to a previous resource generation.
+    struct OrdinaryPackets {
+        struct Entry {
+            const DrawObject* Object;
+            const ResourceReference* Reference;
+            std::size_t Source,Next;
+        };
+        struct Bucket {std::size_t Head,Tail;};
+        std::size_t Expected=0;
+        std::vector<Entry> Sequence;
+        std::vector<Bucket> Buckets;
+    };
+    std::unique_ptr<OrdinaryPackets> _OrdinaryPackets;
+    std::vector<std::size_t> _OpaqueDrawOrder,_VisibleOpaqueSlots,_VisibleTransparentSlots,_VisibleOrdinarySlots;
     bool _OpaqueDrawOrderKnown=false;
     std::vector<SkinnedDrawState> _SkinnedDraws;
     std::vector<Mat4> _SkinScratch;
@@ -746,6 +915,7 @@ private:
     std::string _PreparedDiagnostic;
     std::size_t _SortedMeshCount=0,_SortedMaterialCount=0;
     std::uint64_t _ObjectSceneID=0,_ObjectSceneRevision=0,_ObjectAuthoringBatch=0,_LightSceneID=0,_LightSceneRevision=0;
+    std::uint64_t _ObjectAuthoringRevision=0,_SnapshotNodeRetirements=0;
     std::uint32_t _ObjectCullingMask=0,_ExtractionSkipped=0;
     bool _ObjectSnapshotKnown=false,_LightSnapshotKnown=false;
     std::string _ExtractionDiagnostic,_LightDiagnostic;
@@ -810,6 +980,7 @@ private:
     std::vector<SkinPalettePackRange> _SkinPalettePackRanges;
     std::vector<InstanceBoneMatrix> _SkinPaletteMatrices;
     bool _SkinPaletteLayoutDirty=true;
+    bool _SkinPaletteRemap=false;
     bool _HasStorageSkin=false;
     std::vector<InstanceVertex> _InstanceTransforms;
     struct ResidentRange {std::uint32_t First,Count;};
@@ -832,6 +1003,13 @@ private:
     std::map<ResourceKey,UIFont> _UIFonts;
     std::map<std::pair<GRHI::TextureFormat,GRHI::TextureFormat>,GRHI::IGraphicsPipeline*> _UIPipelines;
     GRHI::IBuffer* _UIBuffer=nullptr;
+    struct ScreenGeometry {
+        std::unique_ptr<GRHI::IBuffer> Buffer;
+        std::vector<UIDebugTriangle> Triangles;
+        Vector2 Viewport{};
+        bool Submitted=false;
+    };
+    std::unique_ptr<ScreenGeometry> _ScreenGeometry;
     std::vector<UIBatch> _UIBatches;
     std::uint64_t _UISceneID=0,_UISceneRevision=0,_UIResourceRevision=0,_UIViewportRevision=0;
     std::uint64_t _UIPreviewObjectID=0;

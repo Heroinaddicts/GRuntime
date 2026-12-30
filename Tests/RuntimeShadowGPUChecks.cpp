@@ -27,7 +27,8 @@ public:
     std::uint64_t GetRevision()const override{return Revision;}
     bool LoadMesh(const ResourceReference& reference,MeshRenderData& data,std::string& error)override{
         data={};error.clear();data.VertexStride=24;
-        const bool skinned=reference.LocalID==3||reference.LocalID==4;
+        const bool skinned=reference.LocalID==3||reference.LocalID==4||
+            (reference.LocalID>=81&&reference.LocalID<=84);
         if(skinned) {
             data.VertexStride=56;
             data.BoneIndicesOffset=24;
@@ -40,20 +41,35 @@ public:
             // so background/sky changes cannot be mistaken for a shadow.
             positions={{-4,-4,0},{4,-4,0},{4,4,0},{-4,4,0}};indices={0,1,2,0,2,3};
             data.LocalBounds={{},{4,4,0}};
+        }else if(reference.LocalID>=80&&reference.LocalID<=84) {
+            // Two independent quads. 81 is the single-range reference. The
+            // index gap in 83 would cast an extra triangle if bridged.
+            for(float y:{-.6f,.6f}) {
+                const auto i=static_cast<std::uint32_t>(positions.size());
+                positions.insert(positions.end(),{{-.45f,y-.3f,0},{.45f,y-.3f,0},{.45f,y+.3f,0},{-.45f,y+.3f,0}});
+                if(i&&reference.LocalID==83)indices.insert(indices.end(),{3,2,5});
+                if(reference.LocalID!=81)data.Sections.push_back({std::uint32_t(indices.size()),6,i?1u:0u});
+                indices.insert(indices.end(),{i,i+1,i+2,i,i+2,i+3});
+            }
+            if(reference.LocalID==84)std::swap(data.Sections[0],data.Sections[1]);
+            data.LocalBounds={{},{.45f,.9f,0}};
         }else if(reference.LocalID==6) {
             data.VertexStride=48;data.ColorOffset=24;data.UVOffset=40;
             positions={{-.3f,-.3f,0},{.3f,-.3f,0},{.3f,.3f,0},{-.3f,.3f,0}};
             indices={0,1,2,0,2,3};
             data.LocalBounds={{},{.3f,.3f,0}};
-        }else if(reference.LocalID==7) {
-            // A single opaque section at the 2048-triangle automatic LOD threshold.
-            for(unsigned y=0;y<=32;++y)for(unsigned x=0;x<=32;++x) {
-                positions.push_back({float(x)/32-.5f,float(y)/32-.5f,0});
-                if(x<32&&y<32) {
-                    const auto i=y*33+x;
-                    indices.insert(indices.end(),{i,i+1,i+34,i,i+34,i+33});
+        }else if(reference.LocalID==7||reference.LocalID==8) {
+            // Mesh 7 has one section at the automatic LOD threshold. Mesh 8
+            // has 128 sections to exercise mixed visibility with few objects.
+            const unsigned side=reference.LocalID==7?32:8;
+            for(unsigned y=0;y<=side;++y)for(unsigned x=0;x<=side;++x) {
+                positions.push_back({float(x)/side-.5f,float(y)/side-.5f,0});
+                if(x<side&&y<side) {
+                    const auto i=y*(side+1)+x;
+                    indices.insert(indices.end(),{i,i+1,i+side+2,i,i+side+2,i+side+1});
                 }
             }
+            if(reference.LocalID==8)for(unsigned i=0;i<indices.size();i+=3)data.Sections.push_back({i,3,0});
             data.LocalBounds={{},{.5f,.5f,0}};
         }else if(reference.LocalID==5){
             positions={{-.65f,-.65f,0},{.65f,-.65f,0},{.65f,.65f,0},{-.65f,.65f,0}};
@@ -95,6 +111,7 @@ public:
         data={};data.ShadingModel=MaterialShadingModel::Lit;data.BaseColor={.4f,.4f,.4f,1};
         if(reference.LocalID==11)data.BaseColor={.8f,.2f,.1f,1};
         if(reference.LocalID==12)data.DoubleSided=true;
+        if(reference.LocalID==90)data.EnableGPUInstancing=false;
         if(reference.LocalID==21)data.ShadingModel=MaterialShadingModel::Preview;
         if(reference.LocalID>=13&&reference.LocalID<=17) {
             data.BaseColorTexture={Guid,20};data.BaseColor.A=.8f;data.DoubleSided=true;
@@ -320,6 +337,129 @@ void CheckObjectShadowControls(IGRuntime& runtime,IRuntimeViewport& viewport,boo
         run(*receiver->GetComponent<IMeshRendererComponent>(),*caster->GetComponent<IMeshRendererComponent>());
         CheckTwoSidedAndInstancedShadows(*scene,viewport,view,*receiver,*caster);
     }
+}
+
+void CheckOpaqueShadowRanges(IGRuntime& runtime,IRuntimeViewport& viewport) {
+    constexpr unsigned contiguousDraws=1;
+    auto* scene=runtime.CreateScene("Contiguous depth ranges");
+    auto* receiver=MeshObject(*scene,"Receiver",1);
+    Check(receiver->GetComponent<IMeshRendererComponent>()->SetShadowCastingMode(ShadowCastingMode::Off),
+          "Disable receiver shadows");
+    auto* node=scene->CreateGameObject("Sun");
+    auto* sun=node->AddComponent<ILightComponent>();
+    Check(node->GetTransform()->SetLocalRotation(Yaw(225)),"Aim depth range light");
+    auto settings=sun->GetSettings();
+    settings.Shadows.Enabled=true;settings.Shadows.Distance=20;settings.Shadows.Resolution=512;
+    settings.Shadows.CascadeCount=1;settings.Shadows.Soft=false;
+    Check(sun->SetSettings(settings),"Enable depth range light");
+    RenderView view;view.Scene=scene;view.DrawGrid=false;view.Camera.Position={0,0,5};
+    view.Camera.Projection.Projection=CameraProjection::Orthographic;
+    view.Camera.Projection.OrthographicHeight=4;view.Camera.Projection.FarPlane=30;
+    Check(TryMakeLookAt(view.Camera.Position,{0,0,0},{0,1,0},view.Camera.View),"Aim depth range camera");
+    const auto sample=[&](unsigned expected,const char* label) {
+        sun->RequestShadowRefresh();
+        auto frame=Render(viewport,view);
+        Check(frame.Statistics.ShadowDrawCalls==expected,std::string(label)+" expected "+std::to_string(expected)+
+              " depth draws, got "+std::to_string(frame.Statistics.ShadowDrawCalls));
+        return frame;
+    };
+    const auto add=[&](std::uint64_t id,float x) {
+        auto* caster=MeshObject(*scene,"Two strips",id);
+        caster->GetTransform()->SetLocalPosition({x,0,1.3f});
+        auto* renderer=caster->GetComponent<IMeshRendererComponent>();
+        Check(renderer->SetMaterials({{Guid,10},{Guid,11}})&&renderer->SetShadowCastingMode(ShadowCastingMode::ShadowsOnly),
+              "Set depth range materials");
+        if(id!=80)SkinShadowObject(*scene,*caster);
+        return caster;
+    };
+    const auto clear=Render(viewport,view);
+    auto* object=add(81,1.3f);
+    auto* mesh=object->GetComponent<IMeshComponent>();
+    auto* renderer=object->GetComponent<IMeshRendererComponent>();
+    const auto reference=sample(1,"Single section");
+    EffectiveShadow(clear,reference,"Depth reference");
+    for(auto id:{82u,83u,84u}) {
+        mesh->SetMesh({Guid,id});
+        Check(sample(id==82?contiguousDraws:2,"Index range").Pixels==reference.Pixels,
+              "Gap, reversed order or contiguous range changed pixels");
+    }
+    mesh->SetMesh({Guid,82});
+    for(auto id:{12u,18u,90u}) {
+        Check(renderer->SetMaterial(1,{Guid,id}),"Select material boundary");
+        Check(sample(2,"Material boundary").Pixels==reference.Pixels,"Sidedness, alpha or instancing changed pixels");
+    }
+    Check(renderer->SetMaterial(1,{Guid,19}),"Clip second range");
+    const auto clipped=sample(2,"Alpha mask");
+    Check(Difference(clipped,reference)>100&&Difference(clear,clipped)>100,"Alpha mask lost one of its silhouettes");
+    Check(renderer->SetMaterial(1,{Guid,11}),"Reset range materials");
+    auto* second=add(82,2.5f);
+    const auto grouped=sample(contiguousDraws,"Two skins");
+    Check(Difference(grouped,reference)>100,"Second shadow missing");
+    view.EnableGPUInstancing=false;
+    Check(sample(contiguousDraws*2,"Individual skins").Pixels==grouped.Pixels,"Skin batching changed shadows");
+    Check(scene->DestroyGameObject(object)&&scene->DestroyGameObject(second),"Retire skinned casters");
+    auto* rigid=add(80,1.3f);
+    Check(sample(contiguousDraws,"Rigid without instancing").Pixels==reference.Pixels,"Rigid range changed shadows");
+    view.EnableGPUInstancing=true;
+    Check(sample(2,"Rigid singleton").Pixels==reference.Pixels,"Rigid vertex paths changed shadows");
+    Check(rigid->SetStaticFlags(StaticFlags::ShadowCasterStatic),"Set static caster");
+    settings.Shadows.CacheStaticCasters=true;
+    Check(sun->SetSettings(settings),"Enable static cache");
+    view.EnableGPUInstancing=false;
+    const auto layered=sample(2,"Static layer");
+    Check(!Render(viewport,view).Statistics.ShadowMapUpdates,"Static cache failed to settle");
+    rigid->GetTransform()->SetLocalPosition({2.2f,0,1.3f});
+    const auto moved=Render(viewport,view);
+    Check(moved.Statistics.StaticShadowMapUpdates&&Difference(moved,layered)>100,"Stale static depth after movement");
+}
+
+void CheckMixedCasterVisibility(IGRuntime& runtime,IRuntimeViewport& viewport) {
+    auto* scene=runtime.CreateScene("Mixed caster visibility");
+    auto* receiver=MeshObject(*scene,"Receiver",1);
+    Check(receiver->GetComponent<IMeshRendererComponent>()->SetShadowCastingMode(ShadowCastingMode::Off),
+          "Cannot disable receiver shadow");
+    const auto addPair=[&](std::uint64_t mesh,float x,std::uint8_t layer) {
+        auto* object=MeshObject(*scene,"Ordinary caster",mesh);
+        auto* host=scene->CreateGameObject("Plant caster");
+        Check(object->SetLayer(layer)&&host->SetLayer(layer)&&
+              object->GetComponent<IMeshRendererComponent>()->SetShadowCastingMode(ShadowCastingMode::ShadowsOnly),
+              "Cannot configure mixed casters");
+        object->GetTransform()->SetLocalPosition({x,0,1.3});
+        host->GetTransform()->SetLocalPosition({x+1.5f,0,1.3});
+        TerrainVegetationData data;data.Source={Guid,30};data.Instances={{1,{}}};
+        auto& part=data.Parts.emplace_back();
+        part.Mesh={Guid,mesh};part.Materials={{Guid,10}};part.Casting=ShadowCastingMode::ShadowsOnly;
+        std::string error;
+        auto* group=host->AddComponent<ITerrainVegetationComponent>();
+        Check(group&&group->SetData(data,error),error);
+    };
+    // Include the extra 2048 sections per stream only in the second light
+    // mask. All are outside the atlas. The two real shadows occupy the tail.
+    for(unsigned i=0;i<16;++i)addPair(8,500.f+i,1);
+    addPair(2,.55f,0);
+    auto* node=scene->CreateGameObject("Sun");
+    auto* sun=node->AddComponent<ILightComponent>();
+    Check(node->GetTransform()->SetLocalRotation(Yaw(225)),"Cannot aim mixed caster light");
+    auto settings=sun->GetSettings();
+    settings.Shadows.Enabled=true;settings.Shadows.Resolution=512;settings.Shadows.Distance=20;
+    settings.Shadows.CascadeCount=1;settings.Shadows.Soft=false;
+    RenderView view;view.Scene=scene;view.DrawGrid=false;view.Camera.Position={0,0,5};
+    view.Camera.Projection.Projection=CameraProjection::Orthographic;
+    view.Camera.Projection.OrthographicHeight=4;view.Camera.Projection.FarPlane=30;
+    Check(TryMakeLookAt(view.Camera.Position,{0,0,0},{0,1,0},view.Camera.View),"Cannot aim mixed caster camera");
+    const auto sample=[&](unsigned mask) {
+        settings.CullingMask=mask;
+        Check(sun->SetSettings(settings),"Cannot select caster layers");
+        const auto frame=Render(viewport,view);
+        Check(frame.Statistics.ShadowMapUpdates==1&&frame.Statistics.ShadowDrawCalls==2,
+              "Mixed visibility dropped a caster or kept a rejected section");
+        return frame.Pixels;
+    };
+    const auto reference=sample(1);
+    Check(sample(3)==reference,"Combined shadow marking changed the serial image");
+    const auto idle=Render(viewport,view);
+    Check(!idle.Statistics.ShadowMapUpdates&&idle.Pixels==reference,"Mixed shadow map failed to cache");
+    Check(sample(1)==reference,"Returning to serial marking retained mixed shadow data");
 }
 
 void CheckFadingShadows(IRuntimeViewport& viewport,RenderView view,ITerrainVegetationComponent& group,bool spot) {
@@ -619,7 +759,16 @@ void CheckSkinnedShadowInstancing(IGRuntime& runtime,IRuntimeViewport& viewport,
     const auto individual=Render(viewport,view);
     Check(draws(individual)==2&&Difference(instance,individual)<16,
         "Instanced depth disagrees with individual draws for distinct skeletal poses");
+    bones[0]->Parent()->SetActive(false);
+    light->RequestShadowRefresh();
+    const auto uniformSingle=Render(viewport,view);
     view.EnableGPUInstancing=true;
+    light->RequestShadowRefresh();
+    const auto residentSingle=Render(viewport,view);
+    Check(draws(uniformSingle)==1&&draws(residentSingle)==1&&Difference(uniformSingle,residentSingle)<16,
+        "A lone skinned shadow caster did not read its own palette slot");
+    EffectiveShadow(base,residentSingle,"Single resident skin shadow");
+    bones[0]->Parent()->SetActive(true);
     bones[1]->GetTransform()->SetLocalPosition({.85f,.68f,0});
     const auto moved=Render(viewport,view);
     Check(draws(moved)==1&&Difference(instance,moved)>100,"Changing one bone did not update the skinned shadow batch");
@@ -1622,6 +1771,8 @@ int main(int argc,char** argv){
         CheckLayeredShadows(*runtime,*viewport,provider);
         CheckScrollingShadows(*runtime,*viewport,provider,ShadowFilterQuality::Medium);
         CheckScrollingShadows(*runtime,*viewport,provider,ShadowFilterQuality::High);
+        CheckMixedCasterVisibility(*runtime,*viewport);
+        CheckOpaqueShadowRanges(*runtime,*viewport);
         CheckObjectShadowControls(*runtime,*viewport,false);
         CheckObjectShadowControls(*runtime,*viewport,true);
         CheckSkinnedShadowInstancing(*runtime,*viewport,false);

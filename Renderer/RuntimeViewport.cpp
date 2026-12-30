@@ -134,7 +134,7 @@ IRuntimeViewport* Runtime::CreateViewport(const NativeWindow& window,IRuntimeRes
     auto* surface=sdlWindow?device->CreateSDLSurface(reinterpret_cast<void*>(window.Handle)):device->CreateSurface(handle);
     if(!surface){error=device->GetLastError();return nullptr;}
     try {
-        auto* renderer=new Renderer(*this,*device,*resources);renderer->BindSurface(surface);return renderer;
+        return Renderer::CreateWindowRenderer(*this,*device,*resources,surface);
     }catch(...){surface->Release();delete surface;error="Cannot allocate the Runtime viewport";return nullptr;}
 }
 IRuntimeViewport* Runtime::CreateOffscreenRenderer(std::uint32_t width,std::uint32_t height,IRuntimeResourceProvider* resources,std::string& error) {

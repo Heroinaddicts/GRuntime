@@ -1,6 +1,7 @@
 #pragma once
 #include "RuntimeRenderSpace.h"
 #include "RuntimeShadowRays.h"
+#include "RuntimeShadowDepth.h"
 #include "Api/RuntimeRenderApi.h"
 #include "Api/Math/TransformMath.h"
 #include <algorithm>
@@ -255,7 +256,7 @@ inline bool Build(const FrameCamera& camera,float aspect,Vector3 towardsLight,fl
     std::uint32_t cascadeCount,std::uint32_t tileResolution,const Bounds* casterWorldBounds,
     std::size_t casterCount,CascadeSet& output,double receiverFitScale=1,const Mat4* retainedXY=nullptr,
     std::uint32_t fitMask=0xF,const std::array<float,3>& cascadeSplits={},float filterRadius=1.0f,
-    float normalBias=0,Vector3d gridOrigin={}) {
+    float normalBias=0,Vector3d gridOrigin={},CasterDepthCache* retainedCasters=nullptr) {
     if(!RuntimeMath::IsFinite(gridOrigin)||!IsValidShadowCascadeSplits(cascadeCount,cascadeSplits)||tileResolution<8||tileResolution>32768||
        !std::isfinite(aspect)||aspect<=0||!std::isfinite(shadowDistance)||
        !std::isfinite(receiverFitScale)||receiverFitScale<1||!(filterRadius>=0&&filterRadius<=2.5f)||
@@ -283,10 +284,56 @@ inline bool Build(const FrameCamera& camera,float aspect,Vector3 towardsLight,fl
     const Vector3 referenceUp=std::fabs(light.Y)>.99f?Vector3{0,0,1}:Vector3{0,1,0};
     if(!referenceUp.Cross(-light).TryNormalize(right))return false;
     up=(-light).Cross(right);
-    for(std::size_t index=0;index<casterCount;++index) {
-        const auto& bound=casterWorldBounds[index];
-        if(!RuntimeMath::IsFinite(bound.Center)||!RuntimeMath::IsFinite(bound.Extents)||
-           bound.Extents.X<0||bound.Extents.Y<0||bound.Extents.Z<0)return false;
+    const auto valid=[](const Bounds& bound) {
+        return RuntimeMath::IsFinite(bound.Center)&&RuntimeMath::IsFinite(bound.Extents)&&
+            bound.Extents.X>=0&&bound.Extents.Y>=0&&bound.Extents.Z>=0;
+    };
+    for(std::size_t index=0;index<casterCount;++index)if(!valid(casterWorldBounds[index]))return false;
+    if(retainedCasters&&!retainedCasters->Validated) {
+        // Validation follows the same ownership as the cached projection.
+        // An earlier range can move the remaining copies to new offsets
+        // without changing any of their bounds. Check new data only.
+        auto& cache=*retainedCasters;
+        std::size_t first=0;
+        for(std::size_t i=0;i<cache.Used;++i) {
+            auto& range=cache.Ranges[i];
+            if(range.First!=first||range.Count>cache.World.size()-first)return false;
+            const auto end=first+range.Count;
+            if(!range.Validated) {
+                for(auto j=first;j<end;++j)if(!valid(cache.World[j]))return false;
+                range.Validated=true;
+            }
+            first=end;
+        }
+        for(;first<cache.World.size();++first)if(!valid(cache.World[first]))return false;
+        retainedCasters->Validated=true;
+    }
+    if(retainedCasters&&retainedCasters->Used) {
+        auto& cache=*retainedCasters;
+        const bool same=cache.Direction.X==light.X&&cache.Direction.Y==light.Y&&cache.Direction.Z==light.Z;
+        cache.Direction=light;
+        // Precompute extrema in the same double-precision basis as extend().
+        // They are independent of camera position, atlas size and split count.
+        constexpr double infinity=std::numeric_limits<double>::infinity();
+        for(std::size_t i=0;i<cache.Used;++i) {
+            auto& range=cache.Ranges[i];
+            if(range.Count<8||(same&&range.Projected))continue;
+            range.MinX=range.MinY=range.MinZ=infinity;
+            range.MaxX=range.MaxY=range.MaxZ=-infinity;
+            range.ExtentX=range.ExtentY=0;
+            for(auto j=range.First;j<range.First+range.Count;++j) {
+                const auto& bound=cache.World[j];
+                const Detail::Point point{bound.Center.X,bound.Center.Y,bound.Center.Z};
+                const double x=Detail::Dot(right,point),y=Detail::Dot(up,point);
+                const double z=Detail::Dot(light,point),extent=Detail::Extent(light,bound.Extents);
+                range.MinX=std::min(range.MinX,x);range.MaxX=std::max(range.MaxX,x);
+                range.MinY=std::min(range.MinY,y);range.MaxY=std::max(range.MaxY,y);
+                range.ExtentX=std::max(range.ExtentX,Detail::Extent(right,bound.Extents));
+                range.ExtentY=std::max(range.ExtentY,Detail::Extent(up,bound.Extents));
+                range.MinZ=std::min(range.MinZ,z-extent);range.MaxZ=std::max(range.MaxZ,z+extent);
+            }
+            range.Projected=true;
+        }
     }
     CascadeSet result;result.Count=cascadeCount;
     const bool radial=UsesRadialCascades(camera,cascadeCount);
@@ -348,13 +395,43 @@ inline bool Build(const FrameCamera& camera,float aspect,Vector3 towardsLight,fl
             minimumZ=std::numeric_limits<double>::infinity();maximumZ=-minimumZ;
             for(const auto corner:corners){const double z=Detail::Dot(light,corner);minimumZ=std::min(minimumZ,z);maximumZ=std::max(maximumZ,z);}
         }
-        for(std::size_t index=0;index<casterCount;++index) {
-            const auto& bound=casterWorldBounds[index];
+        const auto extend=[&](const Bounds& bound,double& low,double& high) {
             const Detail::Point point{bound.Center.X,bound.Center.Y,bound.Center.Z};
             if(std::fabs(Detail::Dot(right,point)-centerX)>radius+Detail::Extent(right,bound.Extents)||
-               std::fabs(Detail::Dot(up,point)-centerY)>radius+Detail::Extent(up,bound.Extents))continue;
+               std::fabs(Detail::Dot(up,point)-centerY)>radius+Detail::Extent(up,bound.Extents))return;
             const double z=Detail::Dot(light,point),extent=Detail::Extent(light,bound.Extents);
-            minimumZ=std::min(minimumZ,z-extent);maximumZ=std::max(maximumZ,z+extent);
+            low=std::min(low,z-extent);high=std::max(high,z+extent);
+        };
+        for(std::size_t index=0;index<casterCount;++index)extend(casterWorldBounds[index],minimumZ,maximumZ);
+        if(retainedCasters) {
+            auto& saved=retainedCasters->Slices[cascade];
+            if(saved.Radius!=radius||saved.CenterX!=centerX||saved.CenterY!=centerY||
+               saved.Direction.X!=light.X||saved.Direction.Y!=light.Y||saved.Direction.Z!=light.Z) {
+                constexpr double infinity=std::numeric_limits<double>::infinity();
+                saved={light,centerX,centerY,radius,infinity,-infinity};
+                if(!retainedCasters->Used)
+                    for(const auto& bound:retainedCasters->World)extend(bound,saved.Minimum,saved.Maximum);
+                for(std::size_t i=0;i<retainedCasters->Used;++i) {
+                    const auto& r=retainedCasters->Ranges[i];
+                    if(r.Projected) {
+                        // A whole group can be rejected only when even the
+                        // largest extent cannot reach the receiver square.
+                        if(r.MinX-centerX>radius+r.ExtentX||centerX-r.MaxX>radius+r.ExtentX||
+                           r.MinY-centerY>radius+r.ExtentY||centerY-r.MaxY>radius+r.ExtentY)continue;
+                        // If all centres are inside, every bound contributes.
+                        if(r.MaxX-centerX<=radius&&centerX-r.MinX<=radius&&
+                           r.MaxY-centerY<=radius&&centerY-r.MinY<=radius) {
+                            saved.Minimum=std::min(saved.Minimum,r.MinZ);
+                            saved.Maximum=std::max(saved.Maximum,r.MaxZ);
+                            continue;
+                        }
+                    }
+                    for(auto j=r.First;j<r.First+r.Count;++j)
+                        extend(retainedCasters->World[j],saved.Minimum,saved.Maximum);
+                }
+            }
+            minimumZ=std::min(minimumZ,saved.Minimum);
+            maximumZ=std::max(maximumZ,saved.Maximum);
         }
         // A moving receiver can use the XY guard band while advancing toward
         // or away from the sun. Keep corresponding slack in the cached depth.

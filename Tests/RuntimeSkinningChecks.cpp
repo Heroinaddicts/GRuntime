@@ -1,6 +1,7 @@
 #include "TranslatedRenderChecks.h"
 #include "GRuntimeExport.h"
 #include "RuntimeRenderApi.h"
+#include "../Renderer/RuntimeSkinIndexing.h"
 #include <array>
 #include <bit>
 #include <cmath>
@@ -82,6 +83,7 @@ static void CheckInsertedSkin(GRuntime::IGRuntime& runtime,GRuntime::IRuntimeVie
     std::string error;
     auto* scene=runtime.CreateScene("Inserted skin");
     auto* earlier=scene->CreateGameObject("Earlier branch");
+    auto* insertHere=scene->CreateGameObject("Late additions");
     const auto right=CreateCharacter(*scene,.5f);
     const auto left=CreateCharacter(*scene,-.5f);
     auto* rightSkin=right.Mesh->GetComponent<ISkinnedMeshRendererComponent>();
@@ -127,6 +129,56 @@ static void CheckInsertedSkin(GRuntime::IGRuntime& runtime,GRuntime::IRuntimeVie
     pose[provider.ActiveJoint](0,3)=-.25f;
     Check(rightSkin->SetSkinPose(pose),"Cannot move shifted palette");
     compare(-.2f,.25f);
+    // Swap one mesh with its neighbour still holding a distinct pose. A
+    // resident slot can fit an equal or smaller palette, never a larger one.
+    const auto original=provider.BoneCount;
+    const auto swap=[&](std::uint64_t id,std::uint32_t count,float shift,bool grows) {
+        provider.BoneCount=count;
+        right.Mesh->GetComponent<IMeshComponent>()->SetMesh({"0123456789abcdef0123456789abcdef",id});
+        pose.resize(count);
+        pose[provider.ActiveJoint](0,3)=shift;
+        Check(rightSkin->SetSkinPose(pose),"Cannot replace a mesh palette");
+        compare(-.2f,.5f+shift);
+        for(auto* target:{second.get(),&first}) {
+            const auto bytes=target->GetStatistics().InstanceSkinPaletteUploadBytes;
+            Check(grows?bytes>=(count+original)*48:bytes==count*48,
+                "Palette replacement uploaded an unrelated skin or missed its layout growth");
+        }
+    };
+    swap(2,original,-.125f,false);
+    swap(3,original+3,-.25f,true);
+    swap(1,original,0.f,false);
+    swap(3,original+3,-.125f,false);
+    // The prior growth has spare storage. Inserting before the right-hand
+    // character changes its slot, not its palette. Compare both readers to a
+    // full upload after each insertion, including an ordinary slot-only edit.
+    const auto oldJoint=provider.ActiveJoint;
+    provider.ActiveJoint=1;
+    provider.BoneCount=2;
+    const auto insert=[&](bool skinned) {
+        auto* subtree=scene->CreateGameObject("Late attachment");
+        Check(subtree&&subtree->SetParent(nullptr,false),"Cannot detach a staged attachment");
+        subtree->GetTransform()->SetLocalPosition({.8,skinned?.4:-.4,0.});
+        auto* mesh=subtree->AddComponent<IMeshComponent>();
+        Check(mesh&&subtree->AddComponent<IMeshRendererComponent>(),"Cannot stage a new renderer");
+        mesh->SetMesh({"0123456789abcdef0123456789abcdef",4});
+        if(skinned) {
+            auto* skin=subtree->AddComponent<ISkinnedMeshRendererComponent>();
+            const std::array<Mat4,2> matrices{};
+            Check(skin&&skin->SetSkinPose(matrices),"Cannot stage a new small palette");
+        } else subtree->SetActive(false);
+        Check(insertHere->AddChild(subtree,false),"Cannot insert an attachment into retained draws");
+        compare(-.2f,.375f);
+        for(auto* target:{second.get(),&first}) {
+            const auto bytes=target->GetStatistics().InstanceSkinPaletteUploadBytes;
+            Check(bytes<original*48&&(!skinned||bytes>=2*48),
+                "Inserting a drawable unnecessarily uploaded retained poses");
+        }
+    };
+    insert(true);
+    insert(false);
+    provider.ActiveJoint=oldJoint;
+    provider.BoneCount=original;
 }
 
 class SkinParityDigest {
@@ -149,10 +201,10 @@ static std::uint64_t CheckSkinBoundsParity(GRuntime::IGRuntime& runtime,
     constexpr std::size_t skinCount=257,boneCount=60;
     constexpr std::size_t runLength=69,secondRunStart=128;
     constexpr std::size_t skinBytes=boneCount*12*sizeof(float),offsetBytes=skinCount*sizeof(std::uint32_t);
-    enum Phase { Warm, AllDirty, Unchanged, Disjoint, Single, Invalid, PhaseCount };
+    enum Phase { Warm, AllDirty, Unchanged, Disjoint, Single, Alternating, Retained, Invalid, PhaseCount };
     constexpr std::array<std::size_t,PhaseCount> expectedUploads{
         skinCount*skinBytes+offsetBytes,skinCount*skinBytes,0,2*runLength*skinBytes,skinBytes,
-        (skinCount-2)*skinBytes+offsetBytes};
+        ((skinCount+1)/2)*skinBytes,0,(skinCount-2)*skinBytes};
     provider.BadWeight=provider.DiagonalNormal=provider.UV=provider.Color=false;
     provider.UseEveryBone=true;
     provider.BoneCount=boneCount;
@@ -189,7 +241,8 @@ static std::uint64_t CheckSkinBoundsParity(GRuntime::IGRuntime& runtime,
         for(std::size_t i=0;i<instances.size();++i) {
             const bool inDirtyRun=i<runLength || (i>=secondRunStart && i<secondRunStart+runLength);
             const bool dirty=phase==Warm || phase==AllDirty || phase==Invalid ||
-                (phase==Disjoint && inDirtyRun) || (phase==Single && i==skinCount-1);
+                (phase==Disjoint && inDirtyRun) || (phase==Single && i==skinCount-1) ||
+                (phase==Alternating && i%2==0);
             if(dirty)posePhases[i]=phase;
             const auto posePhase=posePhases[i];
             const bool outside=(i+posePhase)%3==0;
@@ -219,6 +272,18 @@ static std::uint64_t CheckSkinBoundsParity(GRuntime::IGRuntime& runtime,
             throw std::runtime_error("Wrong parity palette upload bytes in phase "+std::to_string(phase)+
                 ": expected "+std::to_string(expectedUploads[phase])+", got "+std::to_string(stats.InstanceSkinPaletteUploadBytes));
         Check(provider.MeshLoads==meshLoads+1,"Parity instances did not share the prepared mesh");
+        if(phase==Alternating||phase==Retained) {
+            // A new viewport has to upload the whole palette. Its pixels are
+            // independent of every earlier partial update to the first one.
+            std::unique_ptr<IRuntimeViewport> fresh(runtime.CreateOffscreenRenderer(256,256,&provider,error));
+            Check(bool(fresh),error);
+            Check(fresh->Render(view),fresh->GetLastError());
+            std::vector<std::uint8_t> reference;
+            Check(fresh->ReadPixels(reference,error),error);
+            Check(fresh->GetStatistics().InstanceSkinPaletteUploadBytes==skinCount*skinBytes+offsetBytes,
+                "Fresh viewport reused a private palette");
+            Check(reference==pixels,"Disjoint skin updates overwrote resident bones");
+        }
         const auto& diagnostic=viewport.GetLastError();
         if(phase!=Invalid)Check(diagnostic.empty(),diagnostic);
         else {
@@ -245,11 +310,47 @@ static std::uint64_t CheckSkinBoundsParity(GRuntime::IGRuntime& runtime,
     return digest.Value;
 }
 
+static void CheckIndexRemapping() {
+    using namespace GRuntime;
+    MeshRenderData data;
+    data.VertexCount=8;
+    data.VertexStride=96;
+    data.PositionOffset=0;
+    data.NormalOffset=12;
+    data.UVOffset=40;
+    data.ColorOffset=48;
+    data.BoneIndicesOffset=64;
+    data.BoneWeightsOffset=80;
+    data.Bytes.resize(data.VertexCount*data.VertexStride);
+    const auto set=[&](std::size_t vertex,std::size_t offset) {
+        data.Bytes[vertex*data.VertexStride+offset]=0x80;
+    };
+    set(1,23); // signed zero normal
+    set(2,47); // UV seam
+    set(3,63); // vertex tint
+    set(4,79); // final bone index
+    set(5,95); // final bone weight
+    set(6,11); // final position element
+    set(7,29); // tangent is unused in both passes
+    const std::vector<std::uint32_t> ids{7,6,0,1,2,3,4,5,0};
+    const auto original=data.Bytes;
+    const auto wantDepth=std::vector<std::uint32_t>{7,6,7,7,7,7,4,5,7};
+    Check(SkinIndexing::Remap<false>(data,ids)==std::vector<std::uint32_t>{7,6,7,1,2,3,4,5,7},
+          "Skin colour pass merged distinct inputs or changed the first occurrence");
+    Check(SkinIndexing::Remap<true>(data,ids)==wantDepth,"Depth pass lost skin or position inputs");
+    data.ColorOffset=data.UVOffset=-1;
+    Check(SkinIndexing::Remap<false>(data,ids)==std::vector<std::uint32_t>{7,6,7,1,7,7,4,5,7},
+          "Absent skin attributes affected vertex identity");
+    Check(SkinIndexing::Remap<false>(data,{6,1,7,4,5,6}).empty(),"Unique indices allocated an alternate stream");
+    Check(data.Bytes==original,"Remapping changed the source mesh");
+}
+
 int main(int argc,char** argv) {
     GRuntime::IGRuntime* runtime=nullptr;
     GRuntime::IRuntimeViewport* renderer=nullptr;
     SkinProvider provider;std::string error;
     try {
+        CheckIndexRemapping();
         Check(argc==2,"Pass SDK output directory");runtime=Export(argv[1]);Check(runtime,"Cannot load Runtime");
         renderer=runtime->CreateOffscreenRenderer(256,256,&provider,error);
         if(!renderer){delete runtime;std::cout<<"SKIP Runtime GPU unavailable: "<<error<<'\n';return 77;}
@@ -269,6 +370,17 @@ int main(int argc,char** argv) {
         Check(renderer->ReadPixels(pixels,error),error);
         Check(!renderer->GetStatistics().SceneSnapshotRebuilds && Pixel(pixels,-.5f)<5 && Pixel(pixels,.5f)>100,
               "Hiding one rig rebuilt the world or affected another character");
+        Check(renderer->GetStatistics().InstanceVisibilityUploadBytes==sizeof(std::uint32_t)&&
+              !renderer->GetStatistics().InstancedDrawCalls&&!renderer->GetStatistics().SavedDrawCalls,
+              "A single visible rig must use its resident slot without counting a merged draw");
+        const auto residentPixels=pixels;
+        view.EnableGPUInstancing=false;
+        Check(renderer->Render(view)&&renderer->ReadPixels(pixels,error),error);
+        Check(pixels==residentPixels,"A single resident skin differed from its uniform reference");
+        view.EnableGPUInstancing=true;
+        Check(renderer->Render(view)&&renderer->ReadPixels(pixels,error),error);
+        Check(pixels==residentPixels&&!renderer->GetStatistics().InstanceVisibilityUploadBytes,
+              "Re-enabling a single resident skin lost or reuploaded an unchanged slot");
         {
             std::unique_ptr<GRuntime::IRuntimeViewport> cold(runtime->CreateOffscreenRenderer(256,256,&provider,error));
             Check(bool(cold),error);

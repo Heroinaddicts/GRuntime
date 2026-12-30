@@ -1,6 +1,7 @@
 #include "GRuntime.h"
 #include "GameObject.h"
 #include "Scene.h"
+#include "Components/ScriptComponent.h"
 #include "Components/TransformComponent.h"
 #include "Renderer/RuntimeRetainedMesh.h"
 #include "../Tools/FrameTiming.h"
@@ -10,12 +11,35 @@
 
 namespace GRuntime {
 namespace {
+bool IsWorldRenderComponent(const std::type_info& type) {
+    return type == typeid(IMeshRendererComponent) || type == typeid(ITerrainVegetationComponent) ||
+        type == typeid(ILightComponent);
+}
+
 bool HasWorldRenderer(const GameObjectState& object) {
     return std::any_of(object.Components.begin(), object.Components.end(), [](const auto& component) {
         const auto& type = component.Pointer->GetComponentType();
-        return type == typeid(IMeshRendererComponent) || type == typeid(ITerrainVegetationComponent) || type == typeid(ILightComponent) ||
-            type == typeid(IAnimatorComponent);
+        return IsWorldRenderComponent(type) || type == typeid(IAnimatorComponent);
     });
+}
+
+bool LayerAffectsWorldSnapshot(const GameObjectState& object) {
+    // Layers belong to the renderer's owner. Descendants have their own
+    // layers, and the layer of a bone or animation driver does not bind a pose.
+    for (const auto& entry : object.Components) {
+        if (entry.Pointer == object.BuiltinTransform) continue;
+        if (entry.BuiltinType) {
+            if (IsWorldRenderComponent(*entry.BuiltinType)) return true;
+        } else if (typeid(*entry.Pointer) == typeid(ScriptComponent)) {
+            // Match GetComponent's native script lookup by ID. Never start
+            // a script or search the whole catalog for each interface.
+            const auto& script = *static_cast<const ScriptComponent*>(entry.Pointer);
+            if (entry.PendingRemove || !script.PeekNativeInstance()) continue;
+            const auto* registration = object.Owner.FindScriptType(script.GetScriptTypeID());
+            if (registration && IsWorldRenderComponent(*registration->CppType) && script.GetNativeInstance()) return true;
+        } else if (IsWorldRenderComponent(entry.Pointer->GetComponentType())) return true;
+    }
+    return false;
 }
 
 bool SubtreeHasWorldRenderer(const GameObjectState& object) {
@@ -60,10 +84,11 @@ bool UpdateMeshVisibility(GameObjectState& root) {
 
 bool AffectsWorldSnapshot(const GameObjectState& object, SceneNodeEventType type) {
     switch (type) {
+    case SceneNodeEventType::LayerChanged:
+        return LayerAffectsWorldSnapshot(object);
     case SceneNodeEventType::Create:
     case SceneNodeEventType::Destroy:
         // Attach/detach emit per-node events, including each descendant.
-    case SceneNodeEventType::LayerChanged:
     case SceneNodeEventType::StaticFlagsChanged:
         return HasWorldRenderer(object);
     case SceneNodeEventType::Reparent:

@@ -6,6 +6,7 @@
 #include "UI/RuntimeUILayout.h"
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <exception>
 
 namespace GRuntime {
@@ -371,13 +372,18 @@ bool Renderer::DrawUI(GRHI::IRenderPass& pass,GRHI::TextureFormat color,GRHI::Te
     return true;
 }
 
-bool Renderer::DrawUIScreenDebug(GRHI::IRenderPass& pass,GRHI::TextureFormat color,GRHI::TextureFormat depth,
-    Vector2 viewport,const UIDebugDrawList& overlay,std::vector<GRHI::IBuffer*>& transientBuffers) {
-    if(overlay.Triangles.empty())return true;
+bool Renderer::PrepareUIScreenDebug(GRHI::ICommandBuffer& command,Vector2 viewport,const UIDebugDrawList& overlay) {
     if(overlay.Triangles.size()>MaxUIVertices/3)return Fail("Screen debug geometry exceeds the viewport vertex limit");
-    if(!InitializeSamples())return false;
-    auto* pipeline=UIPipeline(color,depth);
-    if(!pipeline)return false;
+    if(!_ScreenGeometry)_ScreenGeometry=std::make_unique<ScreenGeometry>();
+    auto& cache=*_ScreenGeometry;
+    // Input is borrowed for one Render and may be edited in place. Never
+    // infer equality from an address, triangle count or a hash alone.
+    static_assert(sizeof(UIDebugTriangle)==10*sizeof(float));
+    if(cache.Submitted&&cache.Viewport.X==viewport.X&&cache.Viewport.Y==viewport.Y&&
+       cache.Triangles.size()==overlay.Triangles.size()&&
+       std::memcmp(cache.Triangles.data(),overlay.Triangles.data(),cache.Triangles.size()*sizeof(UIDebugTriangle))==0)
+        return true;
+    cache.Submitted=false;
     std::vector<UIVertex> vertices;
     vertices.reserve(overlay.Triangles.size()*3);
     for(const auto& triangle:overlay.Triangles) {
@@ -388,19 +394,36 @@ bool Renderer::DrawUIScreenDebug(GRHI::IRenderPass& pass,GRHI::TextureFormat col
             vertices.push_back({position,{},triangle.Tint});
         }
     }
-    GRHI::BufferDesc desc;desc.Size=vertices.size()*sizeof(UIVertex);
-    const GRHI::BufferInitialData initial{vertices.data(),desc.Size};
-    // The transient buffer is released only after the recording is submitted.
-    auto& buffer=transientBuffers.emplace_back(nullptr);
-    buffer=_Device.CreateBuffer(desc,&initial);
-    if(!buffer)return Fail(DeviceError("Upload screen debug geometry"));
+    const auto bytes=vertices.size()*sizeof(UIVertex);
+    if(!cache.Buffer||cache.Buffer->GetSize()<bytes) {
+        GRHI::BufferDesc desc;
+        desc.Size=std::min(MaxUIVertices*sizeof(UIVertex),bytes+bytes/2);
+        desc.InitializeToZero=false;
+        cache.Buffer.reset(_Device.CreateBuffer(desc));
+        if(!cache.Buffer)return Fail(DeviceError("Create screen debug vertex buffer"));
+    }
+    // Cycling may discard the previous storage. Always upload every byte
+    // used by this draw and publish the snapshot only on successful Submit.
+    cache.Triangles=overlay.Triangles;
+    cache.Viewport=viewport;
+    const GRHI::BufferUpload upload{cache.Buffer.get(),0,vertices.data(),bytes,true};
+    if(!command.UploadBuffers(&upload,1))return Fail(DeviceError("Upload screen debug geometry"));
+    return true;
+}
+
+bool Renderer::DrawUIScreenDebug(GRHI::IRenderPass& pass,GRHI::TextureFormat color,GRHI::TextureFormat depth) {
+    if(!InitializeSamples())return false;
+    auto* pipeline=UIPipeline(color,depth);
+    if(!pipeline)return false;
+    const auto& cache=*_ScreenGeometry;
+    const auto viewport=cache.Viewport;
     pass.SetViewport({0,0,viewport.X,viewport.Y});
     pass.SetPipeline(pipeline);
-    pass.SetVertexBuffer(0,buffer);
+    pass.SetVertexBuffer(0,cache.Buffer.get());
     pass.SetFragmentTextureSampler(0,_White,_DefaultSampler);
-    pass.Draw(static_cast<std::uint32_t>(vertices.size()),1,0);
+    pass.Draw(static_cast<std::uint32_t>(cache.Triangles.size()*3),1,0);
     ++_Statistics.DrawCalls;
-    _Statistics.Triangles+=static_cast<std::uint32_t>(overlay.Triangles.size());
+    _Statistics.Triangles+=static_cast<std::uint32_t>(cache.Triangles.size());
     return true;
 }
 }

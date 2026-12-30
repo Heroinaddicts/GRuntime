@@ -53,17 +53,27 @@ bool Renderer::OpaqueDrawBefore(const PreparedDraw& left,const PreparedDraw& rig
     return left.Object->Skinned<right.Object->Skinned;
 }
 
-void Renderer::SortPrepared(std::vector<PreparedDraw>& draws) {
+void Renderer::SortPrepared(const std::vector<PreparedDraw>& draws,std::vector<std::size_t>& order) {
     // Queue class always wins over material priority. Transparent draws remain
     // back-to-front inside each priority; custom vertex/depth programs are not
     // assumed order independent and remain barriers to opaque state sorting.
-    std::stable_sort(draws.begin(),draws.end(),PriorityAndDepthBefore);
-    for(std::size_t begin=0;begin<draws.size();) {
-        if(draws[begin].Transparent||draws[begin].Shader){++begin;continue;}
+    order.resize(draws.size());
+    std::iota(order.begin(),order.end(),std::size_t{0});
+    std::stable_sort(order.begin(),order.end(),[&](auto left,auto right) {
+        return PriorityAndDepthBefore(draws[left],draws[right]);
+    });
+    for(std::size_t begin=0;begin<order.size();) {
+        const auto& first=draws[order[begin]];
+        if(first.Transparent||first.Shader){++begin;continue;}
         std::size_t end=begin+1;
-        while(end<draws.size()&&!draws[end].Transparent&&!draws[end].Shader&&
-            draws[end].Material->SortingPriority==draws[begin].Material->SortingPriority)++end;
-        std::stable_sort(draws.begin()+begin,draws.begin()+end,OpaqueDrawBefore);
+        while(end<order.size()) {
+            const auto& next=draws[order[end]];
+            if(next.Transparent||next.Shader||next.Material->SortingPriority!=first.Material->SortingPriority)break;
+            ++end;
+        }
+        std::stable_sort(order.begin()+begin,order.begin()+end,[&](auto left,auto right) {
+            return OpaqueDrawBefore(draws[left],draws[right]);
+        });
         begin=end;
     }
 }
@@ -128,12 +138,29 @@ void Renderer::ClearInstanceBuffers() {
     InvalidateInstanceUploads();
 }
 
+bool Renderer::SameInstanceState(const PreparedDraw& draw,const PreparedDraw& next) {
+    return next.Mesh==draw.Mesh&&next.Section.FirstIndex==draw.Section.FirstIndex&&
+        next.Section.IndexCount==draw.Section.IndexCount&&next.Object->Negative==draw.Object->Negative&&
+        next.Material==draw.Material&&next.Object->Layer==draw.Object->Layer&&
+        (draw.Material->ShadingModel!=MaterialShadingModel::Lit||
+           (next.Object->ReceiveShadows==draw.Object->ReceiveShadows&&next.LocalLightIndices==draw.LocalLightIndices&&
+            next.ReflectionProbeIndex==draw.ReflectionProbeIndex));
+}
+
 void Renderer::PrepareInstanceBatches(const std::vector<PreparedDraw>& draws,bool enabled,
     std::vector<InstanceDraw>& batches,std::vector<std::uint32_t>& indices) const {
     GAMESPROUT_FRAME_SCOPE(Runtime, "render/instance_batches");
     batches.clear();
     for(std::size_t begin=0;begin<draws.size();) {
         const auto& draw=draws[begin];
+        if(draw.VegetationBatch) {
+            const auto& batch=_PlantPackets.ColorBatches[draw.VegetationBatch-1];
+            const auto slots=_PlantPackets.ColorSlots.begin()+batch.IndexOffset;
+            batches.push_back({begin,batch.Count,indices.size()});
+            indices.insert(indices.end(),slots,slots+batch.Count);
+            ++begin;
+            continue;
+        }
         // The base and its weight passes must remain consecutive even when
         // several channels reference the same material on the same mesh.
         const bool eligible=(draw.Object->Vegetation||(enabled&&draw.Material->EnableGPUInstancing))&&!draw.Transparent&&!draw.Shader&&
@@ -141,20 +168,18 @@ void Renderer::PrepareInstanceBatches(const std::vector<PreparedDraw>& draws,boo
         std::size_t end=begin+1;
         if(eligible)while(end<draws.size()) {
             const auto& next=draws[end];
-            if(next.Shader||next.Transparent||next.Object->Skinned!=draw.Object->Skinned||
+            if(next.VegetationBatch||next.Shader||next.Transparent||next.Object->Skinned!=draw.Object->Skinned||
                 bool(next.Object->Vegetation)!=bool(draw.Object->Vegetation)||
                 (!next.Object->Vegetation&&(!enabled||!next.Material->EnableGPUInstancing))||
-                next.Mesh!=draw.Mesh||next.Section.FirstIndex!=draw.Section.FirstIndex||
-                next.Section.IndexCount!=draw.Section.IndexCount||next.Object->Negative!=draw.Object->Negative)break;
-            if(next.Material!=draw.Material||next.Object->Layer!=draw.Object->Layer||
-                (draw.Material->ShadingModel==MaterialShadingModel::Lit&&
-                    (next.Object->ReceiveShadows!=draw.Object->ReceiveShadows||next.LocalLightIndices!=draw.LocalLightIndices||
-                     next.ReflectionProbeIndex!=draw.ReflectionProbeIndex)))break;
+                !SameInstanceState(draw,next))break;
             ++end;
         }
         const auto count=static_cast<std::uint32_t>(end-begin);
-        batches.push_back({begin,count,indices.size()});
-        if(count>1||draw.Object->Vegetation)for(auto index=begin;index<end;++index)
+        // Enabled skins already uploaded the resident palette. Even a
+        // singleton can reuse it instead of copying 128 matrices per section.
+        const bool streamed=count>1||draw.Object->Vegetation||(eligible&&draw.Object->Skinned);
+        batches.push_back({begin,count,streamed?indices.size():NoInstanceStream});
+        if(streamed)for(auto index=begin;index<end;++index)
             indices.push_back(InstanceSlot(*draws[index].Object,draws[index].VegetationFade));
         begin=end;
     }
@@ -173,7 +198,17 @@ Renderer::InstanceVertex Renderer::ResidentTransform(const DrawObject& object) {
     // the exact stored high word in double so fractional metres survive at range.
     if(object.Vegetation)anchor.Origin={float(center.X),float(center.Y),float(center.Z)};
 #endif
-    InstanceVertex vertex{RenderSpace::GpuMatrix(anchor.RelativeModel(object.WorldModel)),object.Normal};
+    // SetDrawTransform already validated and narrowed the basis. Only the
+    // translation depends on the anchor. Take it from the original doubles,
+    // never from the view-relative floats. Culled plants can defer rebasing.
+    InstanceVertex vertex{object.Model,object.Normal};
+    if(object.Vegetation)vertex.Model=RenderSpace::GpuMatrix(anchor.RelativeModel(object.WorldModel));
+    else {
+        const auto p=anchor.Point(center);
+        vertex.Model(0,3)=p.X;
+        vertex.Model(1,3)=p.Y;
+        vertex.Model(2,3)=p.Z;
+    }
     vertex.Normal(0,3)=float(anchor.Origin.X);
     vertex.Normal(1,3)=float(anchor.Origin.Y);
     vertex.Normal(2,3)=float(anchor.Origin.Z);
@@ -306,16 +341,33 @@ bool Renderer::UploadResidentInstances(GRHI::ICommandBuffer& command) {
     }else if(!changes.empty()) {
         std::vector<GRHI::BufferUpload> uploads;
         std::size_t uploadedBytes=0;
+        // A partially moving group can produce hundreds of tiny copy commands.
+        // Bridge short gaps only from the authoritative CPU mirror. Never cross
+        // unwritten slots or pay for more than half as many additional records.
+        constexpr std::size_t maxGapBytes=512;
+        std::size_t spare=changes.size()>=32?changes.size()/2:0;
         for(std::size_t start=0;start<changes.size();) {
             const auto first=changes[start];
             auto end=start+1;
-            while(end<changes.size()&&changes[end]==changes[end-1]+1)++end;
-            const auto bytes=(end-start)*sizeof(InstanceVertex);
+            while(end<changes.size()) {
+                const auto next=changes[end-1]+1;
+                const auto gap=changes[end]-next;
+                if(gap) {
+                    if(gap>spare||gap>maxGapBytes/sizeof(InstanceVertex))break;
+                    if(std::find(_ResidentWritten.begin()+next,_ResidentWritten.begin()+changes[end],0)!=
+                        _ResidentWritten.begin()+changes[end])break;
+                    spare-=gap;
+                }
+                ++end;
+            }
+            const auto bytes=(changes[end-1]-first+1)*sizeof(InstanceVertex);
             // Cycle must remain false: other blocks in this allocation are live.
             uploads.push_back({_InstanceTransformsBuffer,first*sizeof(InstanceVertex),_InstanceTransforms.data()+first,bytes,false});
             uploadedBytes+=bytes;
             start=end;
         }
+        GAMESPROUT_FRAME_COUNT(Runtime,"render/transform_upload_regions",uploads.size());
+        GAMESPROUT_FRAME_COUNT(Runtime,"render/transform_gap_bytes",uploadedBytes-changes.size()*sizeof(InstanceVertex));
         // A failed GRHI command cannot accept a retry. Preserve the first
         // error and rebuild the complete mirror on the next valid command.
         if(!command.UploadBuffers(uploads.data(),static_cast<std::uint32_t>(uploads.size()))) {
@@ -363,15 +415,19 @@ bool Renderer::PrepareSingleInstanceIndices() {
     return true;
 }
 
-void Renderer::BindResidentInstances(GRHI::IRenderPass& pass,const DrawObject& object,
-    const InstanceStream& stream,std::size_t indexOffset,std::uint32_t instanceCount) const {
-    if(instanceCount>1||object.Vegetation)pass.SetVertexBuffer(1,stream.Buffer,indexOffset*sizeof(std::uint32_t));
-    else pass.SetVertexBuffer(1,_SingleInstanceIndicesBuffer,object.ResidentSlot()*sizeof(std::uint32_t));
+std::uint32_t Renderer::BindResidentInstances(GRHI::IRenderPass& pass,const DrawObject& object,
+    const InstanceStream& stream,std::size_t indexOffset) const {
+    // Built-in pipelines consume one explicit uint per instance, without a
+    // shader instance-ID builtin. Select the range at draw time so adjacent
+    // draws can share the binding. Allocation caps the byte span at UINT32_MAX.
+    const bool streamed=indexOffset!=NoInstanceStream;
+    pass.SetVertexBuffer(1,streamed?stream.Buffer:_SingleInstanceIndicesBuffer,0);
     pass.SetVertexStorageBuffer(0,_InstanceTransformsBuffer);
     if(object.Skinned) {
         pass.SetVertexStorageBuffer(1,_SkinPaletteOffsetsBuffer);
         pass.SetVertexStorageBuffer(2,_SkinPaletteBuffer);
     }
+    return streamed?static_cast<std::uint32_t>(indexOffset):object.ResidentSlot();
 }
 
 void Renderer::PackSkinMatrices(const Mat4* source,InstanceBoneMatrix* destination,std::uint32_t count) noexcept {
@@ -386,67 +442,85 @@ void Renderer::PackSkinMatrices(const Mat4* source,InstanceBoneMatrix* destinati
 bool Renderer::UploadSkinPalettes(GRHI::ICommandBuffer& command) {
     GAMESPROUT_FRAME_SCOPE(Runtime, "render/skin_palette_upload");
     if(_SkinnedDraws.empty())return true;
-    const bool layoutChanged=_SkinPaletteLayoutDirty;
+    bool layoutChanged=_SkinPaletteLayoutDirty;
+    std::size_t firstOffset=_SkinPaletteOffsets.size(),offsetEnd=0;
+    if(!layoutChanged&&_SkinPaletteRemap) {
+        // Rebind moved slots without touching the palettes already on the
+        // GPU. Append growing/new skins only within existing buffer space.
+        // When it runs out, compact live ranges before considering growth.
+        auto used=_SkinPaletteMatrices.size();
+        const auto capacity=_SkinPaletteBuffer?_SkinPaletteBuffer->GetSize()/sizeof(InstanceBoneMatrix):0;
+        for(auto& skin:_SkinnedDraws) {
+            auto& object=_SceneObjects[skin.ObjectIndex];
+            const auto count=object.SkinMatrices.size();
+            if(object.SkinPoseReady&&count>skin.PaletteCapacity) {
+                if(used>capacity||count>capacity-used) {
+                    layoutChanged=true;
+                    break;
+                }
+                skin.PaletteBegin=static_cast<std::uint32_t>(used);
+                skin.PaletteCapacity=static_cast<std::uint32_t>(count);
+                used+=count;
+                object.SkinUploadDirty=true;
+            }
+            if(!skin.PaletteCapacity)continue;
+            const std::size_t slot=object.ResidentSlot();
+            if(slot>=_SkinPaletteOffsets.size())_SkinPaletteOffsets.resize(slot+1);
+            else if(_SkinPaletteOffsets[slot]==skin.PaletteBegin)continue;
+            _SkinPaletteOffsets[slot]=skin.PaletteBegin;
+            firstOffset=std::min(firstOffset,slot);
+            offsetEnd=std::max(offsetEnd,slot+1);
+        }
+        if(!layoutChanged)_SkinPaletteMatrices.resize(used);
+    }
     if(layoutChanged) {
-        // Pose changes keep a drawable's bone count and offset in the resident palette.
         _SkinPaletteOffsets.assign(_SceneObjects.size(),0);
         constexpr auto maxMatrices=std::numeric_limits<std::uint32_t>::max()/sizeof(InstanceBoneMatrix);
         std::uint32_t matrixCount=0;
-        for(const auto& skinned:_SkinnedDraws) {
+        for(auto& skinned:_SkinnedDraws) {
             const auto& object=_SceneObjects[skinned.ObjectIndex];
+            skinned.PaletteBegin=matrixCount;
+            skinned.PaletteCapacity=0;
             if(!object.SkinPoseReady)continue;
             if(object.SkinMatrices.size()>maxMatrices-matrixCount)
                 return Fail("Skinned instance palette exceeds the storage buffer limit");
             _SkinPaletteOffsets[object.ResidentSlot()]=matrixCount;
-            matrixCount+=static_cast<std::uint32_t>(object.SkinMatrices.size());
+            skinned.PaletteCapacity=static_cast<std::uint32_t>(object.SkinMatrices.size());
+            matrixCount+=skinned.PaletteCapacity;
         }
         _SkinPaletteMatrices.resize(matrixCount);
     }
+    _SkinPaletteRemap=false;
     if(_SkinPaletteMatrices.empty()) {
         _SkinPaletteLayoutDirty=false;
         return true;
     }
-    // Matrices for each drawable have stable offsets until scene membership or its mesh changes.
-    // Merge adjacent dirty spans. For many separate spans, one full upload is cheaper.
-    struct Span { std::uint32_t Begin,End; };
-    constexpr std::size_t maxSpans=32;
-    std::array<Span,maxSpans> spans;
-    std::size_t spanCount=0;
-    bool fullUpload=layoutChanged;
+    const auto offsetBytes=_SkinPaletteOffsets.size()*sizeof(std::uint32_t);
+    if(layoutChanged||!_SkinPaletteOffsetsBuffer||offsetBytes>_SkinPaletteOffsetsBuffer->GetSize()) {
+        firstOffset=0;
+        offsetEnd=_SkinPaletteOffsets.size();
+    }
+    const auto updatedOffsets=offsetEnd>firstOffset?(offsetEnd-firstOffset)*sizeof(std::uint32_t):0;
+    // The ranges are disjoint. A growing skin may be appended out of
+    // order, so coalesce only when one span starts at the exact prior end.
     auto* objects=_SceneObjects.data();
     const auto* offsets=_SkinPaletteOffsets.data();
     auto* packed=_SkinPaletteMatrices.data();
     constexpr std::size_t minimumParallelMatrices=8192;
-    auto& workers=_Runtime.GetRenderWorkers();
-    const bool collectRanges=_SkinPaletteMatrices.size()>=minimumParallelMatrices&&workers.WorkerCount()!=0;
     auto& ranges=_SkinPalettePackRanges;
+    ranges.clear();
     std::size_t dirtyMatrixCount=0;
-    if(collectRanges) {
-        ranges.clear();
-        ranges.reserve(_SkinnedDraws.size());
-    }
-    const auto finishRange=[&](DrawObject& object,std::uint32_t begin,std::uint32_t count) {
-        object.SkinUploadDirty=false;
-        if(fullUpload)return;
-        const auto end=begin+count;
-        if(spanCount&&spans[spanCount-1].End==begin)spans[spanCount-1].End=end;
-        else if(spanCount==maxSpans)fullUpload=true;
-        else spans[spanCount++]={begin,end};
-    };
     for(const auto& skinned:_SkinnedDraws) {
-        auto& object=objects[skinned.ObjectIndex];
+        const auto& object=objects[skinned.ObjectIndex];
         if(!object.SkinPoseReady||(!layoutChanged&&!object.SkinUploadDirty))continue;
         const auto begin=offsets[object.ResidentSlot()];
         const auto count=static_cast<std::uint32_t>(object.SkinMatrices.size());
-        if(collectRanges) {
-            ranges.push_back({skinned.ObjectIndex,begin,count});
-            dirtyMatrixCount+=count;
-        } else {
-            PackSkinMatrices(object.SkinMatrices.data(),packed+begin,count);
-            finishRange(object,begin,count);
-        }
+        if(!count)continue;
+        ranges.push_back({skinned.ObjectIndex,begin,count});
+        dirtyMatrixCount+=count;
     }
-    if(collectRanges&&!ranges.empty()) {
+    if(ranges.empty()&&!updatedOffsets)return true;
+    {
         struct PackWork {
             const SkinPalettePackRange* Ranges;
             const DrawObject* Objects;
@@ -461,34 +535,50 @@ bool Renderer::UploadSkinPalettes(GRHI::ICommandBuffer& command) {
         };
         // Layout gives each drawable its own range. The worker batch joins
         // before touching dirty flags, upload spans, or the graphics device.
-        if(dirtyMatrixCount>=minimumParallelMatrices) {
+        if(dirtyMatrixCount>=minimumParallelMatrices&&_Runtime.GetRenderWorkers().WorkerCount()!=0) {
             GAMESPROUT_FRAME_COUNT(Runtime, "render/skin_palette_worker_jobs", dirtyMatrixCount);
             GAMESPROUT_FRAME_SCOPE(Runtime, "render/skin_palette_worker_batch");
-            workers.RunBlocks(ranges.size(),&work,packRanges);
+            _Runtime.GetRenderWorkers().RunBlocks(ranges.size(),&work,packRanges);
         } else packRanges(&work,0,ranges.size());
-        for(const auto& range:ranges)finishRange(objects[range.ObjectIndex],range.Begin,range.Count);
-        ranges.clear();
     }
-    if(!fullUpload&&!spanCount)return true;
     // Repack and retry the full palette if this upload cannot be recorded.
     _SkinPaletteLayoutDirty=true;
-    const auto offsetBytes=_SkinPaletteOffsets.size()*sizeof(std::uint32_t);
     const auto matrixBytes=_SkinPaletteMatrices.size()*sizeof(InstanceBoneMatrix);
     if(!ReserveInstanceBuffer(_Device,_SkinPaletteOffsetsBuffer,offsetBytes,GRHI::BufferUsage::VertexStorage)||
        !ReserveInstanceBuffer(_Device,_SkinPaletteBuffer,matrixBytes,GRHI::BufferUsage::VertexStorage))
         return Fail(DeviceError("Allocate skinned instance buffers"));
-    std::array<GRHI::BufferUpload,maxSpans+1> uploads;
+    // Limit stack use and batch the descriptions, never the number of
+    // changes. A partial update must not cycle away untouched GPU data.
+    std::array<GRHI::BufferUpload,64> uploads;
     std::uint32_t uploadCount=0;
-    if(layoutChanged)uploads[uploadCount++]={_SkinPaletteOffsetsBuffer,0,_SkinPaletteOffsets.data(),offsetBytes,true};
-    if(fullUpload)uploads[uploadCount++]={_SkinPaletteBuffer,0,_SkinPaletteMatrices.data(),matrixBytes,true};
-    else for(std::size_t i=0;i<spanCount;++i) {
-        const auto [begin,end]=spans[i];
+    std::size_t regions=0;
+    const auto flush=[&] {
+        if(!command.UploadBuffers(uploads.data(),uploadCount))return Fail(DeviceError("Upload skinned instance palettes"));
+        regions+=uploadCount;
+        uploadCount=0;
+        return true;
+    };
+    if(updatedOffsets)uploads[uploadCount++]={_SkinPaletteOffsetsBuffer,firstOffset*sizeof(std::uint32_t),
+        _SkinPaletteOffsets.data()+firstOffset,updatedOffsets,updatedOffsets==offsetBytes};
+    if(dirtyMatrixCount==_SkinPaletteMatrices.size()) {
+        uploads[uploadCount++]={_SkinPaletteBuffer,0,packed,matrixBytes,true};
+    } else for(std::size_t i=0;i<ranges.size();) {
+        const auto begin=ranges[i].Begin;
+        auto end=begin+ranges[i].Count;
+        while(++i<ranges.size()&&ranges[i].Begin==end)end+=ranges[i].Count;
+        if(uploadCount==uploads.size()&&!flush())return false;
         uploads[uploadCount++]={_SkinPaletteBuffer,begin*sizeof(InstanceBoneMatrix),
-            _SkinPaletteMatrices.data()+begin,(end-begin)*sizeof(InstanceBoneMatrix)};
+            packed+begin,(end-begin)*sizeof(InstanceBoneMatrix),false};
     }
-    if(!command.UploadBuffers(uploads.data(),uploadCount))return Fail(DeviceError("Upload skinned instance palettes"));
+    if(!flush())return false;
+    GAMESPROUT_FRAME_COUNT(Runtime,"render/skin_palette_regions",regions);
+    GAMESPROUT_FRAME_COUNT(Runtime,"render/skin_palette_layout_bytes",updatedOffsets);
+    GAMESPROUT_FRAME_COUNT(Runtime,"render/skin_palette_repacked",layoutChanged?1:0);
+    GAMESPROUT_FRAME_COUNT(Runtime,"render/skin_palette_resident_bytes",matrixBytes);
     ++_Statistics.InstanceBufferUploads;
-    for(std::uint32_t i=0;i<uploadCount;++i)_Statistics.InstanceSkinPaletteUploadBytes+=uploads[i].Size;
+    _Statistics.InstanceSkinPaletteUploadBytes+=dirtyMatrixCount*sizeof(InstanceBoneMatrix)+updatedOffsets;
+    for(const auto& range:ranges)objects[range.ObjectIndex].SkinUploadDirty=false;
+    ranges.clear();
     _SkinPaletteLayoutDirty=false;
     return true;
 }

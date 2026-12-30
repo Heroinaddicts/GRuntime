@@ -16,7 +16,7 @@ bool Renderer::DrawBuiltin(GRHI::IRenderPass& pass,const PreparedDraw& draw,cons
     if(key.TerrainOverlay)key.DoubleSided=draw.TerrainDoubleSided;
     else if(!data.TerrainMaterials.empty())key.Color=-1;
     key.Lit=draw.Material->ShadingModel==MaterialShadingModel::Lit;
-    key.Instanced=instanceCount>1||draw.Object->Vegetation||RequiresSkinStorage(*draw.Object);
+    key.Instanced=firstInstance!=NoInstanceStream||RequiresSkinStorage(*draw.Object);
     const auto* surface=draw.CachedMaterial?&draw.CachedMaterial->Surface:nullptr;
     const bool transmits=surface&&surface->TransmissionStrength>0&&
         (draw.TransmissionTexture||surface->Transmission.Guid.empty());
@@ -78,7 +78,7 @@ bool Renderer::DrawBuiltin(GRHI::IRenderPass& pass,const PreparedDraw& draw,cons
         uniform.BaseColor={1,1,1,1};
     }
     pass.SetPipeline(pipeline);pass.SetVertexBuffer(0,vertices,0);
-    if(key.Instanced)BindResidentInstances(pass,*draw.Object,_ColorInstances,firstInstance,instanceCount);
+    const auto instanceBase=key.Instanced?BindResidentInstances(pass,*draw.Object,_ColorInstances,firstInstance):0u;
     auto* skinIndices=draw.Object->Skinned?draw.Mesh->SkinColorIndices.get():nullptr;
     if(draw.Object->Skinned&&!draw.Transparent&&draw.Mesh->SkinOrderedColorIndices)
         skinIndices=draw.Mesh->SkinOrderedColorIndices.get();
@@ -128,7 +128,7 @@ bool Renderer::DrawBuiltin(GRHI::IRenderPass& pass,const PreparedDraw& draw,cons
         pass.SetFragmentTextureSampler(1,draw.NormalTexture?draw.NormalTexture->Texture:_White,
             draw.NormalTexture?draw.NormalTexture->Sampler:_DefaultSampler);
     } else if(key.TerrainOverlay)pass.SetFragmentUniform(0,&layer,sizeof(layer));
-    pass.DrawIndexed(draw.Section.IndexCount,instanceCount,draw.Section.FirstIndex,0,0);
+    pass.DrawIndexed(draw.Section.IndexCount,instanceCount,draw.Section.FirstIndex,0,instanceBase);
     ++_Statistics.DrawCalls;_Statistics.Triangles+=std::uint64_t(draw.Section.IndexCount/3)*instanceCount;
     if(draw.ReflectionProbeIndex)++_Statistics.ReflectionProbeDrawCalls;
     return true;

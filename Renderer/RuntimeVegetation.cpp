@@ -45,6 +45,7 @@ bool Renderer::SetVegetationEffects(const VegetationEffectsSettings& s) {
         (s.DistanceAAStart!=previous.DistanceAAStart||s.DistanceAAEnd!=previous.DistanceAAEnd));
     if(boundsChanged)_PreparedKnown=false;
     if(boundsChanged||windChanged||coverageChanged) {
+        _PlantPackets.Invalidate();
         _ShadowValid=false;
         _SpotShadowValid=false;
     }
@@ -57,6 +58,7 @@ bool Renderer::SetVegetationEffects(const VegetationEffectsSettings& s) {
 void Renderer::SetVegetationLODEnabled(bool enabled) {
     if(_VegetationLODEnabled==enabled)return;
     _VegetationLODEnabled=enabled;
+    _PlantPackets.Invalidate();
     _PreparedKnown=false;
 }
 
@@ -89,6 +91,8 @@ bool Renderer::AppendVegetation(VegetationCell& cell,const TerrainVegetationData
     const bool staticShadow=(owner.GetStaticFlags()&StaticFlags::ShadowCasterStatic)!=StaticFlags::None;
     cell.LocalTransforms.reserve(data.Parts.size()*data.Instances.size());
     cell.PlantOrigins.reserve(data.Instances.size());
+    cell.ColorItems.reserve(data.Parts.size()*data.Instances.size());
+    cell.WorldOrigins.reserve(data.Instances.size());
     for(const auto& plant:data.Instances) {
         const auto plantIndex=static_cast<std::uint32_t>(_SceneObjects.size());
         const auto ordinal=static_cast<std::uint32_t>(cell.PlantOrigins.size());
@@ -104,6 +108,7 @@ bool Renderer::AppendVegetation(VegetationCell& cell,const TerrainVegetationData
             if(plantIndex==_SceneObjects.size()) {
                 const auto& t=plant.LocalTransform;
                 cell.PlantOrigins.push_back({t(0,3),t(1,3),t(2,3)});
+                cell.WorldOrigins.push_back(world.TransformPoint({t(0,3),t(1,3),t(2,3)}));
             }
             auto& draw=_SceneObjects.emplace_back();
             draw.InstanceIndex=static_cast<std::uint32_t>(_SceneObjects.size()-1);
@@ -116,6 +121,11 @@ bool Renderer::AppendVegetation(VegetationCell& cell,const TerrainVegetationData
             draw.ReceiveShadows=source.ReceiveShadows;
             draw.StaticShadowCaster=staticShadow;
             SetDrawTransform(draw,transform);
+            auto& item=cell.ColorItems.emplace_back();
+            item.Plant=ordinal;
+            item.Part=static_cast<std::uint32_t>(i);
+            item.Negative=draw.Negative;
+            item.ShadowsOnly=draw.ShadowMode==ShadowCastingMode::ShadowsOnly;
             cell.LocalTransforms.push_back(local);
         }
     }
@@ -127,10 +137,18 @@ bool Renderer::MoveVegetation(VegetationCell& cell,const Mat4d& world,const Rend
     if(!std::memcmp(world.Data,cell.World.Data,sizeof(world.Data)))return true;
     if(cell.SkippedTransforms)return false;
     cell.StableRadius=0;
+    cell.RangeKnown=false;
+    _PlantPackets.Invalidate();
     if(cell.BoundsWindStrength>0)cell.BoundsWindStrength=-1;
     if(cell.HasLOD||cell.HasRanges||cell.BoundsWindStrength!=_VegetationEffects.WindStrength)_PreparedKnown=false;
     for(std::size_t i=0;i<cell.LocalTransforms.size();++i) {
-        if(!UpdateDrawTransform(_SceneObjects[cell.First+i],world*cell.LocalTransforms[i],frustum))return false;
+        auto& draw=_SceneObjects[cell.First+i];
+        if(!UpdateDrawTransform(draw,world*cell.LocalTransforms[i],frustum))return false;
+        cell.ColorItems[i].Negative=draw.Negative;
+    }
+    for(std::size_t i=0;i<cell.PlantOrigins.size();++i) {
+        const auto& p=cell.PlantOrigins[i];
+        cell.WorldOrigins[i]=world.TransformPoint({p.X,p.Y,p.Z});
     }
     cell.World=world;
     if(cell.HasBounds)cell.WorldBox={cell.Minimum,cell.Maximum,_Space.RelativeModel(world),cell.WindPadding};
@@ -138,7 +156,17 @@ bool Renderer::MoveVegetation(VegetationCell& cell,const Mat4d& world,const Rend
 }
 
 void Renderer::PrepareVegetationCells(const RenderFrustum::Frustum& frustum,WorldPoint cameraPosition) {
+    if(_PlantPackets.Objects!=_SceneObjects.data()||_PlantPackets.Origin!=_Space.Origin) {
+        _PlantPackets.Invalidate();
+        _PlantPackets.Objects=_SceneObjects.data();
+        _PlantPackets.Origin=_Space.Origin;
+    }
     for(auto& [id,cell]:_VegetationCells) {
+        if(cell.PreparedFirst!=cell.First||cell.PreparedResidentFirst!=cell.ResidentFirst) {
+            cell.PreparedFirst=cell.First;
+            cell.PreparedResidentFirst=cell.ResidentFirst;
+            _PlantPackets.Invalidate();
+        }
         if(!cell.ResourcesReady) {
             for(auto& part:cell.Parts) {
                 part.Geometry=Mesh(part.Mesh,!cell.HasRanges);
@@ -203,63 +231,109 @@ void Renderer::PrepareVegetationCells(const RenderFrustum::Frustum& frustum,Worl
             cell.BoundsWindStrength=_VegetationEffects.WindStrength;
             if(cell.HasBounds)cell.WorldBox={cell.Minimum,cell.Maximum,_Space.RelativeModel(cell.World),cell.WindPadding};
         }
-        cell.Outside=cell.HasBounds&&!frustum.Intersects(cell.WorldBox);
+        const bool outside=cell.HasBounds&&!frustum.Intersects(cell.WorldBox);
+        if(outside!=cell.Outside)_PlantPackets.ColorKnown=false;
+        cell.Outside=outside;
         if(!cell.HasRanges&&!cell.HasLOD)continue;
         // Offscreen plants still cast into the visible scene. All parts of
         // one plant use the same origin under nonuniform parent transforms.
         const float width=_VegetationEffects.LODTransitionWidth;
-        if(cell.StableRadius>0) {
+        if(cell.RangeKnown&&cell.RangeWidth==width&&cell.RangeLODEnabled==_VegetationLODEnabled) {
+            if(cell.RangeCamera==cameraPosition)continue;
             const auto movement=cameraPosition-cell.RangeCamera;
             if(movement.Dot(movement)<cell.StableRadius*cell.StableRadius)continue;
         }
-        double nearestSquared=std::numeric_limits<double>::infinity();
+        cell.RangeKnown=false;
+        double nearestSquared=std::numeric_limits<double>::infinity(),farthestSquared=0;
         cell.HasSelectedCasters=!cell.HasRanges;
         double distanceSquared=0;
         VegetationDistanceSelection automatic;
-        for(std::size_t i=0;i<cell.LocalTransforms.size();++i) {
-            auto& draw=_SceneObjects[cell.First+i];
-            if(draw.PlantIndex==cell.First+i) {
-                const auto& origin=cell.PlantOrigins[draw.PlantOrdinal];
-                const Vector3d offset=cell.World.TransformPoint({origin.X,origin.Y,origin.Z})-cameraPosition;
+        for(std::size_t i=0;i<cell.ColorItems.size();++i) {
+            auto& item=cell.ColorItems[i];
+            const auto& part=cell.Parts[item.Part];
+            if(i==0||item.Plant!=cell.ColorItems[i-1].Plant) {
+                const Vector3d offset=cell.WorldOrigins[item.Plant]-cameraPosition;
                 distanceSquared=offset.Dot(offset);
                 nearestSquared=std::min(nearestSquared,distanceSquared);
+                farthestSquared=std::max(farthestSquared,distanceSquared);
                 if(cell.HasLOD&&_VegetationLODEnabled)
                     automatic=SelectAutomaticVegetationLOD(distanceSquared,width);
             }
             auto selected=automatic;
             if(cell.HasRanges) {
-                const auto& part=*draw.Vegetation;
                 selected=SelectVegetationPart({part.MinDistance,part.MaxDistance,part.MinTransitionLimit,
                     part.MaxTransitionLimit},distanceSquared,width);
-                cell.HasSelectedCasters|=!selected.Culled&&draw.ShadowMode!=ShadowCastingMode::Off;
-            } else if(!draw.Geometry||!draw.Geometry->VegetationLODs[0]) {
+                if(!selected.Culled&&!cell.HasSelectedCasters)
+                    cell.HasSelectedCasters=_SceneObjects[cell.First+i].ShadowMode!=ShadowCastingMode::Off;
+            } else if(!part.Geometry||!part.Geometry->VegetationLODs[0]) {
                 // Count the plant's primary level for statistics, but leave
                 // parts without derived geometry fully visible in every band.
-                draw.VegetationLOD=automatic.LOD;
+                if(item.Level!=automatic.LOD) {
+                    _PlantPackets.ColorKnown=false;
+                    _SceneObjects[cell.First+i].VegetationLOD=item.Level=automatic.LOD;
+                }
                 continue;
-            } else selected=ResolveAutomaticVegetationLOD(selected,bool(draw.Geometry->VegetationLODs[1]));
-            if(draw.VegetationRangeCulled==selected.Culled&&draw.VegetationLOD==selected.LOD&&
-                draw.SecondaryLOD==selected.SecondaryLOD&&draw.VegetationFade==selected.Fade)continue;
-            if(!cell.HasRanges&&(draw.VegetationLOD!=selected.LOD||draw.SecondaryLOD!=selected.SecondaryLOD||
-                bool(draw.VegetationFade)!=bool(selected.Fade)))_OpaqueDrawOrderKnown=false;
+            } else selected=ResolveAutomaticVegetationLOD(selected,bool(part.Geometry->VegetationLODs[1]));
+            if(item.Culled==selected.Culled&&item.Level==selected.LOD&&
+                item.Secondary==selected.SecondaryLOD&&item.Fade==selected.Fade)continue;
+            auto& draw=_SceneObjects[cell.First+i];
+            // Selected meshes now have independent color states. A distance
+            // change affects which slots are visible, not the scene layout.
             if(draw.VegetationRangeCulled&&!selected.Culled)RebaseDraw(draw);
-            draw.VegetationRangeCulled=selected.Culled;
-            draw.VegetationLOD=selected.LOD;
-            draw.SecondaryLOD=selected.SecondaryLOD;
-            draw.VegetationFade=selected.Fade;
+            draw.VegetationRangeCulled=item.Culled=selected.Culled;
+            draw.VegetationLOD=item.Level=selected.LOD;
+            draw.SecondaryLOD=item.Secondary=selected.SecondaryLOD;
+            draw.VegetationFade=item.Fade=selected.Fade;
+            cell.CasterSelectionDirty=true;
+            _PlantPackets.InvalidateSelection();
             _ColorInstanceBatchesKnown=false;
             _ShadowValid=false;
             _SpotShadowValid=false;
         }
+        cell.RangeKnown=true;
+        cell.RangeCamera=cameraPosition;
+        cell.RangeWidth=width;
+        cell.RangeLODEnabled=_VegetationLODEnabled;
+        // Every origin distance can change by at most the camera translation.
+        // Retain selections only when the entire expanded interval stays in
+        // one non-fading band. The reference eye is unchanged on cache hits.
+        const auto nearest=std::sqrt(nearestSquared),farthest=std::sqrt(farthestSquared);
+        cell.StableRadius=0;
+        if(!std::isfinite(nearest)||!std::isfinite(farthest))continue;
+        const double margin=.001+16*std::numeric_limits<double>::epsilon()*farthest;
         if(cell.HasRanges) {
-            // Use actual plant origins, not mesh bounds. Even the widest
-            // legal transition ends before LastTransition. Leave a margin
-            // at the boundary for rounding of camera distances.
-            cell.RangeCamera=cameraPosition;
-            cell.StableRadius=std::max(0.,std::sqrt(nearestSquared)-cell.LastTransition-.001);
+            double gap=nearest-cell.LastTransition;
+            if(gap<=margin) {
+                gap=std::numeric_limits<double>::infinity();
+                const auto constrain=[&](double distance,float limit) {
+                    if(distance<=0)return;
+                    const double half=.5*std::min(width,limit);
+                    gap=std::min(gap,std::max(nearest-distance-half,distance-half-farthest));
+                };
+                for(const auto& part:cell.Parts) {
+                    constrain(part.MinDistance,part.MinTransitionLimit);
+                    constrain(part.MaxDistance,part.MaxTransitionLimit);
+                }
+            }
+            cell.StableRadius=std::max(0.,gap-margin);
+        } else if(!_VegetationLODEnabled) {
+            cell.StableRadius=std::numeric_limits<double>::infinity();
+        } else {
+            // Automatic primary levels are monotonic and their solid bands
+            // are contiguous. Probe a cache radius using the actual selector,
+            // keeping its transition limits and quantization in one place.
+            const double radius=std::max(1.,double(width));
+            const double low=std::max(0.,nearest-radius),high=farthest+radius;
+            const auto first=SelectAutomaticVegetationLOD(low*low,width);
+            const auto last=SelectAutomaticVegetationLOD(high*high,width);
+            if(first.LOD==last.LOD&&!first.Fade&&!last.Fade)
+                cell.StableRadius=std::max(0.,radius-margin);
         }
     }
-    if(!_OpaqueDrawOrderKnown)for(auto& [id,cell]:_VegetationCells)cell.OpaqueSlots=0;
+    if(!_OpaqueDrawOrderKnown) {
+        _PlantPackets.Invalidate();
+        for(auto& [id,cell]:_VegetationCells)cell.OpaqueSlots=0;
+    }
 }
 
 }

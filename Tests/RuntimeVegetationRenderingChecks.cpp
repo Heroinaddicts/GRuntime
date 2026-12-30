@@ -34,13 +34,19 @@ public:
     std::uint64_t Revision=1;
     std::uint64_t MeshRevision=1;
     unsigned Rings=64;
+    unsigned DeferredPrefetches=0;
     bool CustomRed=false;
+    bool AlternateTint=false;
+    std::uint64_t TintLoadRevision=0;
+    std::uint64_t SurfaceRevision=1;
+    unsigned SurfaceMaterialLoads=0,SurfaceTextureLoads=0;
     std::uint64_t GetRevision()const override{return Revision;}
     std::uint64_t GetResourceRevision(const ResourceReference& ref)const override {
         if(ref.Guid!=Guid) {
             for(unsigned i=0;i<Cells.size();++i)if(ref==CellKey(i))return Cells[i].Revision;
             if(ref==CellKey(4))return PrototypeRevision;
         }
+        if(ref.LocalID==93)return SurfaceRevision;
         return ref.LocalID==4?MeshRevision:ref.LocalID==11?Revision:1;
     }
     bool LoadVegetationCell(const ResourceReference& ref,TerrainVegetationData& data,std::string& error) override {
@@ -80,12 +86,15 @@ public:
         // Mesh 1 is the ordinary receiving plane painted with one material.
         const bool receiver=ref.LocalID==1;
         mesh.VertexStride=24;
+        if(ref.LocalID==6){mesh.VertexStride=32;mesh.UVOffset=24;}
         mesh.VertexCount=receiver?4:8;
         for(unsigned i=0;i<mesh.VertexCount;++i) {
             const float x=(i%4==0||i%4==3)?-1.f:1.f;
             const float y=(i%4<2)?-1.f:1.f;
             const float px=receiver?x*4.f:x*.18f+(i<4?-.18f:.18f);
             for(float value:{px,y*(receiver?4.f:.28f),0.f,0.f,0.f,1.f})
+                Append(mesh.Bytes,std::bit_cast<std::uint32_t>(value));
+            if(ref.LocalID==6)for(float value:{(x+1)*.5f,(y+1)*.5f})
                 Append(mesh.Bytes,std::bit_cast<std::uint32_t>(value));
         }
         mesh.IndexOffset=mesh.Bytes.size();
@@ -108,16 +117,37 @@ public:
         material.Roughness=1;
         material.DoubleSided=true;
         if(ref.LocalID==11) {
-            material.BaseColor={.85f,.02f,.01f,1};
+            TintLoadRevision=Revision;
+            material.BaseColor=AlternateTint?Color{.02f,.08f,.85f,1}:Color{.85f,.02f,.01f,1};
             if(CustomRed) {
                 material.ShadingModel=MaterialShadingModel::Preview;
                 material.Shader={Guid,90};
             }
         } else if(ref.LocalID==12)material.BaseColor={.02f,.8f,.02f,1};
+        else if(ref.LocalID==13) {
+            ++SurfaceMaterialLoads;
+            material.BaseColor={.9f,.9f,.9f,1};
+            material.Textures.push_back({"ORMTexture",{Guid,93}});
+        }
+        else if(ref.LocalID==14||ref.LocalID==15) {
+            material.EnableGPUInstancing=true;
+            material.BaseColor=ref.LocalID==14?Color{.8f,.1f,.1f,1}:Color{.1f,.8f,.1f,1};
+        }
+        else if(ref.LocalID==91)material.BaseColorTexture={Guid,92};
         else material.BaseColor={.5f,.5f,.5f,1};
         return true;
     }
-    bool LoadTexture(const ResourceReference&,TextureRenderData& texture,std::string& error)override {
+    bool ResolveTexturePrefetch(const ResourceReference& reference,TexturePrefetchSource&)override {
+        if(reference==ResourceReference{Guid,92})++DeferredPrefetches;
+        return false;
+    }
+    bool LoadTexture(const ResourceReference& ref,TextureRenderData& texture,std::string& error)override {
+        if(ref==ResourceReference{Guid,93}) {
+            ++SurfaceTextureLoads;
+            texture={};texture.Width=texture.Height=1;texture.SRGB=false;
+            texture.Pixels={std::uint8_t(SurfaceRevision%2?255:0),255,0,255};
+            return true;
+        }
         texture={};error="Unexpected texture request";return false;
     }
 };
@@ -309,6 +339,23 @@ void CheckDistanceLOD(IGRuntime& runtime,IRuntimeViewport& viewport,Resources& r
     Check(Render(viewport,view).Pixels==far.Pixels&&levels()==Levels{0,0,2},"Idle far-detail counters or pixels changed");
     transition(79,{0,2,0},middle.Stats.Triangles+far.Stats.Triangles);
     transition(81,{0,0,2},middle.Stats.Triangles+far.Stats.Triangles);
+    // Moving through solid bands and complementary fades must select
+    // exactly the same material sections as an uncached camera.
+    for(float z:{84.f,81.25f,80.25f,79.75f,77.f,62.5f,60.25f,60.f,59.5f,56.f}) {
+        aim(z);
+        const auto warm=Render(viewport,view);
+        const auto selected=levels();
+        std::unique_ptr<IRuntimeViewport> fresh(runtime.CreateOffscreenRenderer(128,128,&resources,error));
+        Check(bool(fresh),error);
+        auto* freshLOD=dynamic_cast<IVegetationLODView*>(fresh.get());
+        Check(freshLOD,"Cold renderer lacks LOD controls");
+        freshLOD->SetVegetationLODEnabled(true);
+        const auto cold=Render(*fresh,view);
+        Check(warm.Pixels==cold.Pixels&&warm.Stats.Triangles==cold.Stats.Triangles&&
+            warm.Stats.DrawCalls==cold.Stats.DrawCalls&&warm.Stats.InstancedInstances==cold.Stats.InstancedInstances&&
+            selected==freshLOD->GetVegetationLODStatistics().VisibleInstances&&!warm.Stats.InstanceTransformUploadBytes,
+            "Moving LOD selection or material grouping diverged from a cold viewport");
+    }
     aim(95);
     Check(Render(viewport,view).Pixels==far.Pixels,"Far frame changed after leaving a transition");
     SceneRaycastHit hit;
@@ -664,6 +711,162 @@ void CheckPicking(IGRuntime& runtime,IRuntimeViewport& viewport) {
     Check(runtime.DestroyScene(scene),"Destroy picking fixture");
 }
 
+void CheckDistantPrefetch(IGRuntime& runtime,IRuntimeViewport& viewport,Resources& resources) {
+    auto* scene=runtime.CreateScene("Deferred vegetation material");
+    auto* group=scene->CreateGameObject("Mixed cell")->AddComponent<ITerrainVegetationComponent>();
+    TerrainVegetationData data;data.Source={Guid,20};
+    TerrainVegetationPart part;
+    part.Mesh={Guid,2};part.Materials={{Guid,11},{Guid,12}};
+    data.Parts.push_back(part);
+    part.LocalTransform=Translation(80.5f,0,0);
+    part.Materials={{Guid,91},{Guid,12}};
+    data.Parts.push_back(part);
+    data.Instances={{1,Translation(0,0,1)}};
+    std::string error;
+    Check(group&&group->SetData(data,error),error);
+    RenderView view;view.Scene=scene;view.DrawGrid=false;view.EnableTexturePrefetch=true;
+    view.Camera.Projection.Projection=CameraProjection::Orthographic;
+    view.Camera.Projection.OrthographicHeight=4;
+    const auto move=[&](double x) {
+        view.Camera.Position={x,0,5};
+        Check(TryMakeLookAt(view.Camera.Position,{x,0,0},{0,1,0},view.Camera.View),"Aim prefetch camera");
+        const auto frame=Render(viewport,view);
+        Check(frame.Stats.VisibleVegetationInstances==1&&frame.Stats.Triangles==4,
+            "A deferred texture affected the two visible material slots");
+    };
+    move(0);move(.01);move(.010002);
+    Check(resources.DeferredPrefetches==0,"Distant material crossed the prefetch boundary early");
+    move(1);move(1.000002);
+    Check(resources.DeferredPrefetches==1,"Retesting visible slots missed or repeated a nearby texture request");
+    // The first pass resolves shadow materials even for an offscreen cell.
+    // A new camera must count the whole skipped cell on the normal traversal.
+    data.Parts.resize(1);
+    data.Parts.front().Casting=ShadowCastingMode::ShadowsOnly;
+    data.Instances.front().LocalTransform=Translation(40,0,0);
+    Check(group->SetData(data,error),error);
+    Render(viewport,view);
+    view.Camera.Position={1.01,0,5};
+    Check(TryMakeLookAt(view.Camera.Position,{1.01,0,0},{0,1,0},view.Camera.View),"Aim offscreen cell view");
+    const auto hidden=Render(viewport,view);
+    Check(hidden.Stats.SkippedObjects==1&&!hidden.Stats.VisibleObjects&&!hidden.Stats.VisibleVegetationInstances,
+        "A new camera reused the layout pass count for an offscreen shadow-only part");
+    Check(runtime.DestroyScene(scene),"Destroy prefetch fixture");
+}
+
+void CheckMovingCells(IGRuntime& runtime,IRuntimeViewport& viewport,Resources& resources) {
+    auto* scene=runtime.CreateScene("Moving vegetation visibility");
+    // The default scene has no lighting. Give both Lit sections a visible
+    // response so a material change cannot pass through identical black pixels.
+    auto ambient=scene->GetEnvironmentLighting();
+    ambient.Mode=AmbientLightMode::Color;
+    ambient.AmbientColor={.65f,.65f,.65f,1};
+    Check(scene->SetEnvironmentLighting(ambient),"Set moving cell ambient light");
+    std::string error;
+    auto* parent=scene->CreateGameObject("Cell roots");
+    std::array<IGameObject*,24> props{};
+    for(unsigned i=0;i<props.size();++i) {
+        auto* node=props[i]=scene->CreateGameObject("Moving prop");
+        node->GetTransform()->SetLocalPosition({(int(i%8)-4)*.8,(int(i/8)-1)*.75,1.7});
+        if(i%4==0)node->GetTransform()->SetLocalScale({-1,1,1});
+        node->AddComponent<IMeshComponent>()->SetMesh({Guid,6});
+        auto* renderer=node->AddComponent<IMeshRendererComponent>();
+        Check(renderer->SetMaterials({{Guid,13},{Guid,i%3?11u:12u}}),"Set mixed prop sections");
+    }
+    for(unsigned index=0;index<2;++index) {
+        auto* node=scene->CreateGameObject("Mixed ranges",parent);
+        node->GetTransform()->SetLocalPosition({index?5.0:-5.0,0,0});
+        auto* group=node->AddComponent<ITerrainVegetationComponent>();
+        TerrainVegetationData data;data.Source={Guid,20};
+        TerrainVegetationPart near;near.Mesh={Guid,2};near.Materials={{Guid,11},{Guid,12}};
+        near.MaxDistance=12;
+        auto far=near;far.MinDistance=12;far.MaxDistance=0;far.Mesh={Guid,3};
+        auto common=near;common.MaxDistance=0;common.LocalTransform=Translation(.15f,.32f,-.2f);
+        data.Parts={near,far,common};
+        // Three parts per plant split across worker blocks, with two states
+        // for winding and several simultaneous distance transitions.
+        for(unsigned i=0;i<529;++i) {
+            auto m=Translation((int(i%23)-11)*.55f,(int(i/23)-11)*.45f,-float(i%5)*.1f);
+            if(i%5==0)m(0,0)=-1;
+            data.Instances.push_back({i+1,m});
+        }
+        Check(group&&group->SetData(data,error),error);
+    }
+    RenderView view;view.Scene=scene;view.DrawGrid=false;view.EnableTexturePrefetch=true;
+    view.Camera.Projection.Projection=CameraProjection::Orthographic;
+    view.Camera.Projection.OrthographicHeight=10;
+    const auto compare=[&](double x,double z,double turn) {
+        view.Camera.Position={x,0,z};
+        Check(TryMakeLookAt(view.Camera.Position,{x+turn,0,0},{0,1,0},view.Camera.View),"Aim moving cell view");
+        const auto warm=Render(viewport,view);
+        Check(resources.TintLoadRevision==resources.Revision,"Warm viewport missed the revised vegetation material");
+        std::unique_ptr<IRuntimeViewport> cold(runtime.CreateOffscreenRenderer(128,128,&resources,error));
+        Check(bool(cold),error);
+        const auto baseline=Render(*cold,view);
+        const auto& a=warm.Stats;const auto& b=baseline.Stats;
+        Check(warm.Pixels==baseline.Pixels&&a.Triangles==b.Triangles&&a.DrawCalls==b.DrawCalls&&
+              a.VisibleObjects==b.VisibleObjects&&a.SkippedObjects==b.SkippedObjects&&
+              a.VisibleVegetationInstances==b.VisibleVegetationInstances&&a.InstancedInstances==b.InstancedInstances&&
+              a.InstancedDrawCalls==b.InstancedDrawCalls&&a.SavedDrawCalls==b.SavedDrawCalls,
+              "Moving cell visibility, coverage, or counters diverged from a cold viewport");
+        return warm.Pixels;
+    };
+    compare(-2,9,0);compare(-1,10,.75);compare(0,11.9999999,1);compare(0,12,1);
+    const auto stopped=compare(1,12.25,0);
+    Check(compare(1,12.25,0)==stopped,"Standing still changed selected sections");
+    const auto dominant=[](const auto& pixels,std::size_t i,unsigned channel) {
+        return pixels[i+channel]>int(pixels[i+1])+16&&pixels[i+channel]>int(pixels[i+2-channel])+16;
+    };
+    unsigned red=0;
+    for(std::size_t i=0;i<stopped.size();i+=4)red+=dominant(stopped,i,0);
+    Check(red>100,"Moving cell fixture did not cover the target with lit red sections before reload");
+    resources.AlternateTint=true;++resources.Revision;
+    const auto recolored=compare(1,12.25,0);
+    unsigned blue=0;
+    for(std::size_t i=0;i<stopped.size();i+=4)
+        if(dominant(stopped,i,0)&&dominant(recolored,i,2))++blue;
+    Check(blue>100,"Material revision did not turn the visible red sections blue");
+    resources.AlternateTint=false;++resources.Revision;
+    Check(compare(1,12.25,0)==stopped,"Restoring the vegetation material did not restore the original image");
+    const auto loads=resources.SurfaceMaterialLoads;
+    const auto textures=resources.SurfaceTextureLoads;
+    ++resources.SurfaceRevision;++resources.Revision;
+    const auto occluded=compare(1,12.25,0);
+    Check(occluded!=stopped&&resources.SurfaceTextureLoads==textures+1&&resources.SurfaceMaterialLoads==loads,
+        "A texture revision did not refresh the shared linear map on a retained material");
+    ++resources.SurfaceRevision;++resources.Revision;
+    Check(compare(1,12.25,0)==stopped,"Restoring a shared linear map changed the mixed color order");
+    props[0]->SetActive(false);
+    props[5]->GetTransform()->SetLocalPosition({1,0,2});
+    Check(props[7]->GetComponent<IMeshRendererComponent>()->SetMaterials({{Guid,12},{Guid,13}}),
+        "Change one of several repeated prop bindings");
+    compare(1.4,12.5,-1);compare(16,15,0);compare(0,11,0);
+    parent->GetTransform()->SetLocalPosition({.5,0,-.75});
+    compare(-.5,10.25,0);compare(0,10,.25);
+    // With all cells outside, every ordinary section is in the tail of
+    // the merge. Both mirrored and regular windings must keep their order.
+    parent->GetTransform()->SetLocalPosition({160,0,0});
+    props[0]->SetActive(true);
+    for(auto* prop:props)Check(prop->GetComponent<IMeshRendererComponent>()->SetMaterials({{Guid,14},{Guid,15}}),
+        "Bind repeated ordinary sections");
+    compare(0,10,0);
+    compare(.1,10,0);
+    const auto& grouped=viewport.GetStatistics();
+    Check(!grouped.VisibleVegetationInstances&&grouped.VisibleObjects==props.size()&&
+          grouped.Triangles==4*props.size()&&grouped.InstancedInstances==2*props.size()&&grouped.InstancedDrawCalls==4,
+          "A repeated ordinary section or winding was lost after the last plant");
+    view.EnableGPUInstancing=false;
+    compare(.1,10,0);
+    Check(!viewport.GetStatistics().InstancedInstances&&viewport.GetStatistics().DrawCalls==2*props.size(),
+        "Disabling instancing reused stale ordinary batches");
+    view.EnableGPUInstancing=true;
+    props[4]->GetTransform()->SetLocalScale({1,1,1});
+    compare(.2,10,0);
+    Check(props[7]->GetComponent<IMeshRendererComponent>()->SetMaterials({{Guid,15},{Guid,14}}),
+        "Swap a repeated ordinary material pair");
+    compare(.3,10,0);
+    Check(runtime.DestroyScene(scene),"Destroy moving cell scene");
+}
+
 void CheckRendering(IGRuntime& runtime,IRuntimeViewport& viewport,Resources& resources) {
     auto* scene=runtime.CreateScene("Vegetation color and shadow");
     auto* receiver=scene->CreateGameObject("Ordinary receiving plane");
@@ -727,6 +930,55 @@ void CheckRendering(IGRuntime& runtime,IRuntimeViewport& viewport,Resources& res
     const auto idle=Render(viewport,view);
     Check(idle.Stats.VisibleVegetationInstances==2&&!idle.Stats.InstanceTransformUploadBytes&&idle.Pixels==full.Pixels,
         "An idle frame lost visible plants or reuploaded transforms");
+    // Ordinary object activation rebuilds the color queue at a fixed camera.
+    // Its offscreen slot must not change the retained plant sections or counts.
+    marker->GetTransform()->SetLocalPosition({100,0,0});
+    marker->SetActive(true);
+    const auto mixed=Render(viewport,view);
+    Check(mixed.Pixels==full.Pixels&&mixed.Stats.VisibleVegetationInstances==2&&
+          mixed.Stats.VisibleObjects==idle.Stats.VisibleObjects&&mixed.Stats.Triangles==idle.Stats.Triangles,
+          "A moving ordinary mesh changed retained vegetation packets");
+    marker->SetActive(false);
+    // A moving view can preserve the entire set, cut through the cell, then
+    // restore both plants. Compare each warm result with a fresh viewport.
+    const auto compareView=[&](double x) {
+        auto moved=view;
+        moved.Camera.Position={x,0,5};
+        Check(TryMakeLookAt(moved.Camera.Position,{x,0,0},{0,1,0},moved.Camera.View),"Aim moving view");
+        const auto warm=Render(viewport,moved);
+        std::unique_ptr<IRuntimeViewport> fresh(runtime.CreateOffscreenRenderer(128,128,&resources,error));
+        Check(bool(fresh),error);
+        const auto cold=Render(*fresh,moved);
+        Check(warm.Pixels==cold.Pixels&&warm.Stats.VisibleVegetationInstances==cold.Stats.VisibleVegetationInstances&&
+              warm.Stats.Triangles==cold.Stats.Triangles&&warm.Stats.InstancedInstances==cold.Stats.InstancedInstances&&
+              warm.Stats.ShadowDrawCalls==cold.Stats.ShadowDrawCalls,"Retained plant batches diverged from a cold view");
+    };
+    compareView(.05);compareView(2);compareView(0);
+    // Only one of four parts intersects this point light. A representative
+    // cannot supply lighting choices for every instance in a retained batch.
+    auto point=light;point.Type=LightType::Point;point.Range=.75f;
+    sunNode->GetTransform()->SetLocalPosition({-.8,.6,1.7});
+    Check(sun->SetSettings(point),"Select one part with a point light");
+    const auto local=Render(viewport,view);
+    Check(local.Stats.InstancedInstances==6&&local.Stats.VisibleVegetationInstances==2,
+          "Local light did not split singletons from retained three-instance batches");
+    sunNode->GetTransform()->SetLocalPosition({0,0,0});
+    Check(sun->SetSettings(light),"Restore directional light");
+    const auto restored=Render(viewport,view);
+    Check(restored.Pixels==full.Pixels&&restored.Stats.InstancedInstances==8,
+          "Removing the local light failed to restore uniform vegetation batches");
+    // Identical section resources can still require opposite winding. Each
+    // mirrored part must retain its own resident slot as the camera turns.
+    data.Instances[1].LocalTransform(0,0)=-1;
+    publish();
+    const auto mirrored=Render(viewport,view);
+    Check(mirrored.Stats.VisibleVegetationInstances==2&&mirrored.Stats.InstancedInstances==8&&
+          mirrored.Stats.InstancedDrawCalls==4&&mirrored.Pixels!=full.Pixels,
+          "Compact vegetation entries lost mirrored section identity");
+    compareView(.125);compareView(2);compareView(0);
+    data.Instances[1].LocalTransform(0,0)=1;
+    publish();
+    Check(Render(viewport,view).Pixels==full.Pixels,"Restoring winding retained stale vegetation slots");
     parent->GetTransform()->SetLocalPosition({2,0,0});
     Check(picks(-1,receiver)&&picks(1,node),"Parent motion before Render retained old vegetation picking bounds");
     Check(Render(viewport,view).Stats.VisibleVegetationInstances==1,"The edge of a cell must cull individual plants");
@@ -741,6 +993,17 @@ void CheckRendering(IGRuntime& runtime,IRuntimeViewport& viewport,Resources& res
     const auto shadow=Render(viewport,view);
     Check(shadow.Stats.VisibleVegetationInstances==0&&shadow.Stats.ShadowDrawCalls==2&&DarkerPixels(away,shadow)>100,
         "Offscreen plant shadows lost their instance batches or receiver pixels");
+    marker->SetActive(true);
+    sun->RequestShadowRefresh();
+    const auto refreshed=Render(viewport,view);
+    Check(refreshed.Pixels==shadow.Pixels&&refreshed.Stats.ShadowDrawCalls==shadow.Stats.ShadowDrawCalls,
+          "Refreshing with an ordinary caster lost offscreen vegetation shadows");
+    marker->SetActive(false);
+    compareView(.125);compareView(2);compareView(0);
+    parent->GetTransform()->SetLocalPosition({40,0,0});
+    Check(Render(viewport,view).Pixels==away.Pixels,"Moving a retained cell left its old shadow behind");
+    parent->GetTransform()->SetLocalPosition({4,0,0});
+    Check(Render(viewport,view).Pixels==shadow.Pixels,"Restoring a retained cell lost its shadow");
     parent->GetTransform()->SetLocalPosition({0,0,0});
     for(auto& instance:data.Instances)instance.LocalTransform(2,3)=1.4f;
     publish();
@@ -781,6 +1044,8 @@ int main(int argc,char** argv) try {
     // The first viewport still owns live graphics resources after the other
     // Runtime releases its last renderer and its device.
     CheckRendering(*runtime,*viewport,resources);
+    CheckDistantPrefetch(*runtime,*viewport,resources);
+    CheckMovingCells(*runtime,*viewport,resources);
     CheckDistanceLOD(*runtime,*viewport,resources);
     CheckAuthoredRanges(*runtime,*viewport,resources);
     CheckStreamSlots(*runtime,*viewport,resources);

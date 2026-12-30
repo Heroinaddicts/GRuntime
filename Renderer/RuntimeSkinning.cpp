@@ -8,6 +8,10 @@
 #if defined(__SSE2__) || defined(_M_X64)
 #include <emmintrin.h>
 #endif
+#if defined(_M_X64) && defined(_MSC_VER) && !defined(__clang__) && !defined(_M_ARM64EC)
+#include <immintrin.h>
+#include <isa_availability.h>
+#endif
 
 namespace GRuntime {
 std::optional<std::span<const Mat4>> Renderer::SkinMatrices(IGameObject& object,const MeshGPU& mesh,
@@ -44,16 +48,50 @@ std::optional<std::span<const Mat4>> Renderer::SkinMatrices(IGameObject& object,
     return std::span<const Mat4>(matrices);
 }
 
-bool Renderer::TryConservativeSkinPoseBounds(const MeshGPU& mesh,std::span<const Mat4> matrices,Bounds& bounds) noexcept {
-    if(matrices.empty()) {
-        bounds={mesh.CullMinimum*.5f+mesh.CullMaximum*.5f,mesh.CullMaximum*.5f-mesh.CullMinimum*.5f};
-        return true;
-    }
-
+namespace {
+#if defined(_M_X64) && defined(_MSC_VER) && !defined(__clang__) && !defined(_M_ARM64EC)
+// Keep AVX instructions out of the baseline function. Four lanes cover XYZ
+// together, with the same double operations as the scalar bounds. The fourth
+// row is never used when converting the extrema to a local box.
+__declspec(noinline) void AccumulateWide(const auto& mesh,const Mat4* palette,
+        double* minimum,double* maximum,double* magnitude) noexcept {
     constexpr auto infinity=std::numeric_limits<double>::infinity();
-    double minimum[3]={infinity,infinity,infinity};
-    double maximum[3]={-infinity,-infinity,-infinity};
-    double magnitude[3]={};
+    auto low=_mm256_set1_pd(infinity),high=_mm256_set1_pd(-infinity),size=_mm256_setzero_pd();
+    const auto sign=_mm256_set1_pd(-0.0);
+    for(const auto& source:mesh.JointBounds) {
+        const auto* matrix=palette[source.Joint].Data;
+        const auto x=_mm256_cvtps_pd(_mm_loadu_ps(matrix)),y=_mm256_cvtps_pd(_mm_loadu_ps(matrix+4));
+        const auto z=_mm256_cvtps_pd(_mm_loadu_ps(matrix+8)),t=_mm256_cvtps_pd(_mm_loadu_ps(matrix+12));
+        const auto ax=_mm256_andnot_pd(sign,x),ay=_mm256_andnot_pd(sign,y),az=_mm256_andnot_pd(sign,z);
+        auto center=_mm256_add_pd(t,_mm256_mul_pd(x,_mm256_broadcast_sd(source.Center)));
+        center=_mm256_add_pd(center,_mm256_mul_pd(y,_mm256_broadcast_sd(source.Center+1)));
+        center=_mm256_add_pd(center,_mm256_mul_pd(z,_mm256_broadcast_sd(source.Center+2)));
+        auto radius=_mm256_mul_pd(ax,_mm256_broadcast_sd(source.Extent));
+        radius=_mm256_add_pd(radius,_mm256_mul_pd(ay,_mm256_broadcast_sd(source.Extent+1)));
+        radius=_mm256_add_pd(radius,_mm256_mul_pd(az,_mm256_broadcast_sd(source.Extent+2)));
+        auto scale=_mm256_add_pd(_mm256_andnot_pd(sign,t),_mm256_mul_pd(ax,_mm256_broadcast_sd(source.Magnitude)));
+        scale=_mm256_add_pd(scale,_mm256_mul_pd(ay,_mm256_broadcast_sd(source.Magnitude+1)));
+        scale=_mm256_add_pd(scale,_mm256_mul_pd(az,_mm256_broadcast_sd(source.Magnitude+2)));
+        low=_mm256_min_pd(_mm256_sub_pd(center,radius),low);
+        high=_mm256_max_pd(_mm256_add_pd(center,radius),high);
+        size=_mm256_max_pd(scale,size);
+    }
+    _mm256_storeu_pd(minimum,low);
+    _mm256_storeu_pd(maximum,high);
+    _mm256_storeu_pd(magnitude,size);
+    _mm256_zeroupper();
+}
+#endif
+
+void AccumulateBounds(const auto& mesh,const Mat4* palette,double* minimum,double* maximum,double* magnitude) noexcept {
+#if defined(_M_X64) && defined(_MSC_VER) && !defined(__clang__) && !defined(_M_ARM64EC)
+    // The CRT level includes OS support for saving the extended registers.
+    if(__isa_available>=__ISA_AVAILABLE_AVX2)return AccumulateWide(mesh,palette,minimum,maximum,magnitude);
+#endif
+    constexpr auto infinity=std::numeric_limits<double>::infinity();
+    std::fill_n(minimum,3,infinity);
+    std::fill_n(maximum,3,-infinity);
+    std::fill_n(magnitude,3,0.0);
 #if defined(__SSE2__) || defined(_M_X64)
     auto minimumXY=_mm_set1_pd(infinity),maximumXY=_mm_set1_pd(-infinity),magnitudeXY=_mm_setzero_pd();
     const auto sign=_mm_set1_pd(-0.0);
@@ -65,7 +103,6 @@ bool Renderer::TryConservativeSkinPoseBounds(const MeshGPU& mesh,std::span<const
     // already validated the palette, and only the first three rows affect the
     // positions written by linear skinning.
     const auto* jointBounds=mesh.JointBounds.data();
-    const auto* palette=matrices.data();
     for(std::size_t joint=0;joint<mesh.JointBounds.size();++joint) {
         const auto& source=jointBounds[joint];
         const auto& matrix=palette[source.Joint].Data;
@@ -107,6 +144,16 @@ bool Renderer::TryConservativeSkinPoseBounds(const MeshGPU& mesh,std::span<const
     _mm_storeu_pd(maximum,maximumXY);
     _mm_storeu_pd(magnitude,magnitudeXY);
 #endif
+}
+}
+
+bool Renderer::TryConservativeSkinPoseBounds(const MeshGPU& mesh,std::span<const Mat4> matrices,Bounds& bounds) noexcept {
+    if(matrices.empty()) {
+        bounds={mesh.CullMinimum*.5f+mesh.CullMaximum*.5f,mesh.CullMaximum*.5f-mesh.CullMinimum*.5f};
+        return true;
+    }
+    double minimum[4],maximum[4],magnitude[4];
+    AccumulateBounds(mesh,matrices.data(),minimum,maximum,magnitude);
 
     constexpr auto floatLimit=std::numeric_limits<float>::max();
     constexpr double roundingGuard=32.0*std::numeric_limits<float>::epsilon();

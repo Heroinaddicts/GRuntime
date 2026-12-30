@@ -2,6 +2,7 @@
 #include "Api/GRuntimeApi.h"
 #include "Api/RuntimePropertyObserver.h"
 #include "Api/RuntimeSceneStateApi.h"
+#include "Api/RuntimeRenderPreload.h"
 #include "Api/RuntimeWeatherApi.h"
 #include "Api/RuntimeEnvironmentApi.h"
 #include "Animation/AnimationResources.h"
@@ -33,7 +34,7 @@ class RenderResourceLease;
 class Runtime final : public IGRuntime, public IWeatherRuntime, public IEnvironmentRuntime,
                       public IPrefabOriginRuntime, public IDetachedObjectRetention, public IFixedStepRuntime,
                       public IRuntimeServiceRegistry, public IScriptDispatcher, public IPhysicsShapeQueries,
-                      public IPhysicsBackendProbe, public IRuntimeSceneState {
+                      public IPhysicsBackendProbe, public IRuntimeSceneState, public IRenderResourcePreloader {
 public:
     Runtime();
     ~Runtime() override;
@@ -41,6 +42,7 @@ public:
     Runtime& operator=(const Runtime&) = delete;
     IRuntimeViewport* CreateViewport(const NativeWindow&,IRuntimeResourceProvider*,std::string&) override;
     IRuntimeViewport* CreateOffscreenRenderer(std::uint32_t,std::uint32_t,IRuntimeResourceProvider*,std::string&) override;
+    bool RequestRenderPreload(std::span<const RenderPreloadItem>,std::string&) override;
     IScene* CreateScene(const std::string& name) override;
     IGameObject* CreateGameObject(const std::string& name,IGameObject* parent=nullptr) override;
     bool DestroyScene(IScene* scene) override;
@@ -588,6 +590,7 @@ private:
     GRHI::GRHIApi* _RenderApi=nullptr;
     GRHI::IDevice* _RenderDevice=nullptr;
     std::map<IRuntimeResourceProvider*,RenderResourceCache*> _RenderResourceCaches;
+    void CancelRenderPreloads();
     std::uint64_t _LastSkinBoundsMeshIdentity=0;
     friend class RenderResourceLease;
     friend class Renderer;

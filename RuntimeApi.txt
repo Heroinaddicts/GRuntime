@@ -36,7 +36,8 @@ GameLogic 工厂通过接收 IGRuntime* 的构造函数创建 Script 和 Module 
 实例借用当前执行会话的 Runtime。脚本工厂在调用构造函数前绑定所属 GameObject。
 构造函数只绑定实例状态。脚本依赖同批装配结果的逻辑放在 OnInitialized，
 模块查找其他模块的逻辑放在 Initialize 或之后的阶段。
-GameLogic 的创建回调显式接收 Runtime 指针。当前 Runtime ABI 为 11，脚本模块 ABI 为 21。动画操作观察接口和播放状态布局已变更，宿主和项目动态库须使用匹配的 SDK 重新构建。
+GameLogic 的创建回调显式接收 Runtime 指针。当前 Runtime ABI 为 12，脚本模块 ABI 为 22，分别对应 GRuntimeExport.h 的 RuntimeABIVersion 和 RuntimeScriptApi.h 的 ScriptModuleABIVersion。
+RuntimeProjectSettings 新增 SimulationHz。即使结构体大小未变，旧调用方也不会初始化该字段。宿主、Runtime 和项目原生脚本模块须使用同一版 SDK 重新构建。
 
 脚本执行域与回调
 每个 Runtime 默认使用 ScriptExecutionDomain::Standalone。宿主在所属线程、执行已停止且 Runtime 空闲时调用 SetScriptExecutionDomain(domain, error)，用 GetScriptExecutionDomain() 查询。非法值、构造或执行期间的设置返回 false 并保留原值。EndExecution 后保留当前选择。
@@ -167,6 +168,13 @@ RuntimeScriptModule.h 也提供 GS_DEBUG、GS_TRACE 和 GS_ERROR，支持 printf
 Vector2/3/4、Mat3/4、Quaternion、Color、Rect、Bounds、Plane、Ray、Viewport 各自独立头文件。
 Math/WorldMath.h 定义双精度世界点 WorldPoint、位移 Vector3d、矩阵 Mat4d、世界包围盒 WorldBounds 与世界射线 WorldRay。
 GetLocalPosition 使用 Vector3d。GetLocalMatrix、GetWorldMatrix、GetPresentationWorldMatrix 和相机视图使用 Mat4d。
+在对象所属线程调用 ITransformComponent::SetLocalTRS(position, rotation, scale) 可一次提交父空间位置（Vector3d，米）、
+局部旋转（Quaternion，XYZW）和局部缩放（Vector3，允许负值和零）。旋转沿用 SetLocalRotation 的归一化和符号规则。
+SetLocalTRS 是非虚内联方法，查询本组件的 ILocalTransformWriter 扩展并调用 TrySetLocalTRS。
+未提供扩展时直接返回 false，不调用单项写入接口。内置变换拒绝场景根、非有限输入和零四元数。
+失败时返回 false，且不改变任何分量、姿态所有权或修订号。
+内置实现接受后返回 true。各项与当前读取值相同则不通知。实际变化只提交一次变换编辑，编辑修订号递增一次。
+发生编辑时与单项写入一样接管物理姿态并清除显示插值，动画驱动保持有效。只改一个属性时仍可用对应的单项接口。
 世界矩阵的 Translation() 返回 WorldPoint。两点相减得到 Vector3d，可在扣除视图原点后调用 RuntimeMath::TryNarrow 写入 float。
 TryNarrow 拒绝非有限或超出 float 范围的值，失败时保留输出。单位四元数、局部缩放和相机投影使用 float。
 Math/TransformMath.h 公开有限值检查、TRS组合、仿射求逆、TRS分解；RuntimeMath.h仅是内部转发。
@@ -238,6 +246,10 @@ Runtime 内部按需创建共享 Device，多个 viewport 各自持有自己的 
 GetPresentationMode() 返回已确认模式。离屏、已失效、执行中或后端没有该能力时返回 Unavailable。切换失败返回 false 和 error，宿主决定如何处理。
 未支持或非法请求保留原模式。后端重配失败可能使已确认模式失效，此时应重新设置或重建视口。
 RenderView::WaitForSurface 仅控制取帧策略。实际呈现节奏还受设备处理和系统调度影响。
+需要指定单帧最早提交时刻时，包含 RuntimeSubmissionTiming.h，从窗口视口借用 auto* timing = dynamic_cast<IRuntimeSubmissionTiming*>(viewport)。
+离屏视口或没有该扩展时返回 nullptr。扩展随视口失效。宿主按需在窗口和 Runtime 的所有者线程调用 timing->RenderScheduled(view, earliestSubmit)，与普通 Render 遵守相同的回调与重入限制。
+earliestSubmit 是 std::chrono::steady_clock 的绝对时间点。超过当前时刻 100 毫秒的请求在取帧前返回 false，错误见 viewport->GetLastError()。已过去的时刻不增加等待。
+本次绘制仅在取帧、录制成功后，正常提交前按需等待。窗口暂不可用时的跳过和错误清理均不等待该时刻。该请求不保证实际显示时刻，也不会延续到下一帧。普通 Render 不增加此项等待。
 RenderView 指定 Scene、观察相机 View/Projection/Position、网格、调试绘制和本帧渲染选项，渲染目标绑定在 viewport 内部。
 离屏 viewport 通过 Resize 调整像素尺寸，任一维度为零时暂停绘制。ReadPixels 只在当前目标最近一次 Render 提交成功后返回紧密 RGBA8 字节，纯清屏帧也可读取。首次提交前、Render 失败或成功 Resize 后读取返回 false，清空输出并报告原因。失败的 Resize 保留原目标及其可读状态。
 Qt 宿主在原生窗口即将销毁时先删除 viewport，句柄重建后重新 CreateViewport；Runtime 不销毁宿主窗口。
@@ -270,6 +282,7 @@ Billboard 默认关闭，仅适用于已制作多方向侧面及顶部面片的�
 方向光及聚光灯阴影保留近 0 远 1，清深度为 1，使用 LessEqual。阴影采样比较和偏移沿用阴影图约定。
 离线 SDL_shadercross 生成 SPIRV/MSL/DXIL 并嵌入发布 DLL；正常运行不依赖 ShaderCompiler/Slang/编译工具。
 RuntimeGenerateShaders 显式重新生成，或运行 GenerateShaders.py --shadercross 工具路径。
+默认从目标平台目录下的 ShaderTools/bin 选取 shadercross。可用 GAMESPROUT_SHADER_TOOLS_ROOT 指向独立工具包。如果构建机无法运行目标工具，用 GRUNTIME_HOST_SHADERCROSS 指定构建机可执行文件的完整路径。常规构建直接使用已生成的着色器。
 自定义网格 Shader 使用 GameSproutDraw 时，顶点 b0/space1 必须是 256 字节，依次为四个列主序 float4x4：
 Model、ViewProjection、NormalMatrix 和 ObjectToClip，偏移为 0、64、128、192。缺少第四个矩阵时拒绝绘制并报告着色器错误。
 Model 和 ViewProjection 仍表示局部到绝对世界、绝对世界到裁剪空间，Frame.CameraPosition 为绝对世界点，供世界空间着色使用。
@@ -374,7 +387,9 @@ AppendSelectionOutline 将实际Mesh边按顶点索引去重后追加到调试�
 当前拾取直接遍历候选三角形，没有BVH；线框生成针对单个选中对象，不把调试数据存入场景。
 Runtime.RendererGPU同时覆盖最近/精确拾取、父旋转与镜像非均匀缩放、资源删除与不可见过滤、真实GPU工具overlay/深度遮挡。
 
-验证
+SDK 目录与验证
+桌面 Runtime 构建、预构建库导入和独立 Tests 按目标系统及架构选择仓库下的 Bin/Windows_x64、Bin/Windows_arm64、Bin/Linux_x64、Bin/Linux_arm64 或 Bin/macOS（仅 arm64）。每个架构使用独立构建目录。
+GAMESPROUT_BIN_DIRECTORY 可直接指定完整平台目录。GAMESPROUT_SDK_DIRECTORY 可单独指定完整 SDK 目录，两者都不会再追加平台名。GRUNTIME_OUTPUT_DIRECTORY 覆盖 Runtime 输出，GRUNTIME_BINARY_DIRECTORY 覆盖预构建库位置。独立测试使用不同目录的 GRHI 时另设 GAMESPROUT_GRHI_BINARY_DIRECTORY。
 cmake -S GameSprout/GRuntime -B /tmp/gruntime-build -DGRUNTIME_BUILD_TESTS=ON
 cmake --build /tmp/gruntime-build
 ctest --test-dir /tmp/gruntime-build --output-on-failure

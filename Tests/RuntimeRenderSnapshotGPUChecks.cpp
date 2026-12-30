@@ -8,6 +8,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
 
 using namespace GRuntime;
 namespace {
@@ -31,16 +32,45 @@ MeshRenderData TriangleMesh(float offset) {
     data.LocalBounds={{offset,0,0},{.2f,.2f,0}};
     return data;
 }
+MeshRenderData SkinnedTriangle() {
+    auto data=TriangleMesh(0);
+    const auto source=std::move(data.Bytes);
+    data.VertexStride=56;
+    data.BoneIndicesOffset=24;
+    data.BoneWeightsOffset=40;
+    data.Bones.push_back({"joint",{}});
+    data.IndexOffset=data.VertexCount*data.VertexStride;
+    data.Bytes.assign(data.IndexOffset+data.IndexCount*sizeof(std::uint32_t),0);
+    const float weight=1;
+    for(std::size_t i=0;i<data.VertexCount;++i) {
+        auto* vertex=data.Bytes.data()+i*data.VertexStride;
+        std::memcpy(vertex,source.data()+i*24,24);
+        std::memcpy(vertex+data.BoneWeightsOffset,&weight,sizeof(weight));
+    }
+    std::memcpy(data.Bytes.data()+data.IndexOffset,source.data()+data.VertexCount*24,data.IndexCount*sizeof(std::uint32_t));
+    return data;
+}
 class Provider final:public IRuntimeResourceProvider {
 public:
     std::uint64_t Revision=1;
+    const ResourceReference Cell{"1123456789abcdef0123456789abcdef",1};
+    const ResourceReference Prototype{"2123456789abcdef0123456789abcdef",1};
+    TerrainVegetationData CellData;
+    std::uint64_t CellRevision=1,PrototypeRevision=1;
     unsigned MeshLoads=0,MaterialLoads=0;
     bool Green=false;
     float MeshOffset=0;
     std::uint64_t GetRevision() const override{return Revision;}
+    std::uint64_t GetResourceRevision(const ResourceReference& ref) const override {
+        return ref==Cell?CellRevision:ref==Prototype?PrototypeRevision:Revision;
+    }
+    bool LoadVegetationCell(const ResourceReference& ref,TerrainVegetationData& data,std::string& error) override {
+        if(ref!=Cell){data={};error="Unknown snapshot vegetation cell";return false;}
+        data=CellData;data.Prototype=Prototype;return true;
+    }
     bool LoadMesh(const ResourceReference& reference,MeshRenderData& data,std::string&) override {
         ++MeshLoads;
-        data=TriangleMesh(MeshOffset+(reference.LocalID==2?.7f:0));
+        data=reference.LocalID==3?SkinnedTriangle():TriangleMesh(MeshOffset+(reference.LocalID==2?.7f:0));
         return true;
     }
     bool LoadTexture(const ResourceReference&,TextureRenderData&,std::string&) override{return false;}
@@ -87,6 +117,222 @@ IGameObject* Object(IScene& scene,IGameObject* parent=nullptr){
 }
 void Rebuilt(const RenderStatistics& stats,const char* operation){
     Check(stats.SceneSnapshotRebuilds==1,std::string(operation)+": object snapshot was stale");
+}
+
+void CheckVegetationRebuilds(IGRuntime& runtime,IRuntimeViewport& first,IRuntimeViewport& second,Provider& provider) {
+    auto* scene=runtime.CreateScene("Retained vegetation ranges");
+    auto* prefix=Object(*scene);
+    prefix->GetTransform()->SetLocalPosition({4,0,0});
+    auto* host=scene->CreateGameObject("Inline group");
+    auto* group=host->AddComponent<ITerrainVegetationComponent>();
+    TerrainVegetationData data;
+    data.Source={Guid,1};
+    auto& part=data.Parts.emplace_back();
+    part.Mesh=data.Source;part.Materials={{Guid,11}};part.Casting=ShadowCastingMode::Off;
+    data.Instances={{1,{}},{2,{}}};
+    for(auto& instance:data.Instances)instance.LocalTransform(0,3)=-.55f;
+    data.Instances[1].LocalTransform(1,3)=.55f;
+    std::string error;
+    Check(group&&group->SetData(data,error),error);
+    auto* tail=Object(*scene);
+    tail->GetTransform()->SetLocalPosition({.55,0,0});
+    const auto view=View(scene);
+    for(auto* viewport:{&first,&second})
+        Check(Render(*viewport,view).VisibleVegetationInstances==2&&Pixel(*viewport,-.55f)[0]>100&&
+              Pixel(*viewport,.55f)[0]>100,"Cannot prime mixed vegetation snapshot");
+    Check(scene->DestroyGameObject(tail),"Cannot retire trailing mesh");
+    const auto stats=Render(first,view);
+    Rebuilt(stats,"Retire trailing mesh");
+    Check(stats.VisibleVegetationInstances==2&&!stats.InstanceTransformUploadBytes&&
+          Pixel(first,-.55f)[0]>100&&Pixel(first,.55f)[0]<5,"Stable plants were lost or uploaded again");
+
+    // The second viewport missed the intervening rebuild. A material change
+    // must invalidate its previous bindings even at the same dense offset.
+    part.Materials={{Guid,12}};
+    Check(group->SetData(data,error),error);
+    for(auto* viewport:{&second,&first})
+        Check(Render(*viewport,view).VisibleVegetationInstances==2&&Pixel(*viewport,-.55f)[1]>100&&
+              Pixel(*viewport,.55f)[0]<5,"Old material or removed mesh survived a mixed rebuild");
+    data.Instances[0].LocalTransform(0,3)=0;
+    Check(group->SetData(data,error),error);
+    Check(Render(first,view).VisibleVegetationInstances==2&&Pixel(first)[1]>100&&
+          Pixel(first,-.55f)[1]<5,"Inline placement change retained the previous transform");
+    host->GetTransform()->SetLocalPosition({.55,0,0});
+    Check(scene->DestroyGameObject(prefix),"Cannot retire leading mesh");
+    for(auto* viewport:{&first,&second})
+        Check(Render(*viewport,view).VisibleVegetationInstances==2&&Pixel(*viewport,.55f)[1]>100&&
+              Pixel(*viewport)[1]<5,"Host move or earlier mesh removal left stale instance slots");
+    host->SetActive(false);
+    Check(!Render(first,view).DrawCalls,"Inactive group left stale draws");
+    host->SetActive(true);
+    Check(Render(first,view).VisibleVegetationInstances==2&&Pixel(first,.55f)[1]>100,
+          "Reactivated group lost its material or placement");
+
+    // Streamed data is owned by the viewport. A revision can coincide with
+    // an unrelated retirement, before the second reader refreshes its cache.
+    provider.CellData=data;
+    TerrainVegetationData binding;
+    binding.Cell=provider.Cell;
+    binding.BoundsMin={-1,-1,-1};binding.BoundsMax={1,1,1};binding.StreamDistance=6;
+    Check(group->SetData(binding,error),error);
+    tail=Object(*scene);
+    for(auto* viewport:{&first,&second})
+        Check(Render(*viewport,view).VisibleVegetationInstances==2&&Pixel(*viewport,.55f)[1]>100,
+              "Cannot replace inline vegetation with a streamed cell");
+    Check(scene->DestroyGameObject(tail),"Cannot retire mesh behind streamed plants");
+    Check(Render(first,view).VisibleVegetationInstances==2&&Pixel(first,.55f)[1]>100&&Pixel(first)[0]<5,
+          "Streamed group was lost after mesh retirement");
+    provider.CellData.Parts[0].Materials={{Guid,11}};
+    ++provider.PrototypeRevision;
+    Check(Render(second,view).VisibleVegetationInstances==2&&Pixel(second,.55f)[0]>100,
+          "Rebuild reused a stale prototype material");
+    provider.CellData.Instances[0].LocalTransform(0,3)=-.55f;
+    ++provider.CellRevision;
+    for(auto* viewport:{&first,&second})
+        Check(Render(*viewport,view).VisibleVegetationInstances==2&&Pixel(*viewport)[0]>100&&
+              Pixel(*viewport,.55f)[0]<5,"Reader retained an obsolete streamed placement");
+}
+
+void CheckSkinCommandBatches(IGRuntime& runtime,IRuntimeViewport& first,IRuntimeViewport& second) {
+    auto* scene=runtime.CreateScene("Skin binding lifetime");
+    auto* parent=scene->CreateGameObject("Rig");
+    auto* object=Object(*scene,parent);
+    auto* mesh=object->GetComponent<IMeshComponent>();
+    mesh->SetMesh({Guid,3});
+    auto* skin=object->AddComponent<ISkinnedMeshRendererComponent>();
+    std::array<Mat4,1> pose{};
+    const auto view=View(scene);
+    Check(skin&&skin->SetSkinPose(pose),"Cannot prime override pose");
+    // Exercise a full worker batch on enabled builds. Only the first mesh
+    // intersects the camera, so its pose remains identifiable in each view.
+    for(unsigned i=1;i<128;++i) {
+        auto* extra=Object(*scene,parent);
+        extra->GetTransform()->SetLocalPosition({3.0+i,0,0});
+        extra->GetComponent<IMeshComponent>()->SetMesh({Guid,3});
+        auto* extraSkin=extra->AddComponent<ISkinnedMeshRendererComponent>();
+        Check(extraSkin&&extraSkin->SetSkinPose(pose),"Cannot prime batch skin");
+    }
+    Check(object->AddComponent<IRectTransformComponent>(),"Cannot add a temporary skin companion");
+    Check(Render(first,view).DrawCalls==1&&Render(second,view).DrawCalls==1,"Cannot prime skin snapshots");
+    // Retiring a non-drawing component does not invalidate render structure.
+    // The first viewport sees its exact removal record. The second misses
+    // that record and sees the same component count after a replacement.
+    Check(object->RemoveComponent<IRectTransformComponent>(),"Cannot retire a skin companion");
+    Check(object->AddComponent<IRectTransformComponent>(),"Cannot replace a skin companion");
+    pose[0](0,3)=.375f;
+    Check(skin->SetSkinPose(pose)&&!Render(first,view).SceneSnapshotRebuilds&&
+          Pixel(first,.375f)[0]>100&&Pixel(first)[0]<5,"Single-owner refresh lost its skin");
+    for(int i=0;i<2200;++i)parent->SetName(i%2?"Near":"Far");
+    Check(!Render(second,view).SceneSnapshotRebuilds&&Pixel(second,.375f)[0]>100&&
+          Pixel(second)[0]<5,"A lost companion removal broke the delayed reader");
+    Check(object->RemoveComponent<IRectTransformComponent>(),"Cannot remove the replacement companion");
+    std::string batchError;
+    Check(runtime.BeginConstruction(batchError)&&runtime.EndConstruction(batchError),batchError);
+    for(int i=0;i<2200;++i)parent->SetName(i%2?"Forward":"Back");
+    pose[0](0,3)=-.375f;
+    Check(skin->SetSkinPose(pose),"Cannot update an override after a construction batch");
+    for(auto* viewport:{&second,&first})
+        Check(!Render(*viewport,view).SceneSnapshotRebuilds&&Pixel(*viewport,-.375f)[0]>100&&
+              Pixel(*viewport,.375f)[0]<5,"A command gap lost the live owner or retained a stale palette");
+    auto* transient=scene->CreateGameObject("Unrelated");
+    Check(scene->DestroyGameObject(transient),"Cannot retire unrelated node");
+    pose[0](0,3)=.5f;
+    Check(skin->SetSkinPose(pose)&&!Render(first,view).SceneSnapshotRebuilds&&
+          Pixel(first,.5f)[0]>100&&Pixel(first)[0]<5,"Unrelated batch lost the updated override");
+
+    // Force the other reader past the retained authoring history without
+    // changing render membership. Both readers still need the newest pose.
+    for(int i=0;i<2200;++i)parent->SetName(i%2?"Rig A":"Rig B");
+    transient=scene->CreateGameObject("Temporary");
+    Check(scene->DestroyGameObject(transient),"Cannot advance command batch");
+    pose[0](0,3)=-.5f;
+    pose[0](2,0)=.5f;
+    pose[0](2,3)=-.125f;
+    Check(skin->SetSkinPose(pose),"Cannot move skin after journal overflow");
+    for(auto* viewport:{&first,&second}) {
+        Check(!Render(*viewport,view).SceneSnapshotRebuilds&&Pixel(*viewport,-.5f)[0]>100&&
+              Pixel(*viewport,.5f)[0]<5&&mesh->GetLocalBounds().Center.X<-.49f,"Skin rebind lost pose or local bounds");
+        const auto bounds=mesh->GetLocalBounds();
+        Check(std::abs(bounds.Center.Z+.125f)<1e-5f&&std::abs(bounds.Extents.Z-.1f)<1e-5f,
+              "Skin bounds lost the transformed depth axis");
+    }
+    Check(object->RemoveComponent<ISkinnedMeshRendererComponent>(),"Cannot release bound skin");
+    skin=object->AddComponent<ISkinnedMeshRendererComponent>();
+    pose[0](0,3)=.25f;
+    Check(skin&&skin->SetSkinPose(pose),"Cannot bind replacement skin");
+    for(auto* viewport:{&first,&second})
+        Check(Render(*viewport,view).SceneSnapshotRebuilds==1&&Pixel(*viewport,.25f)[0]>100&&
+              Pixel(*viewport,-.5f)[0]<5,"Replacement skin reused the retired pose");
+
+    // Insert a fully configured skin into the warm snapshot. Change the
+    // parent, camera and both poses before the second reader catches up.
+    auto* added=runtime.CreateGameObject("Attached skin");
+    Check(added,"Cannot allocate detached skin");
+    auto* addedMesh=added->AddComponent<IMeshComponent>();
+    addedMesh->SetMesh({Guid,3});
+    Check(added->AddComponent<IMeshRendererComponent>()->SetMaterials({{Guid,11}}),"Cannot set attached material");
+    auto* addedSkin=added->AddComponent<ISkinnedMeshRendererComponent>();
+    pose[0](0,3)=-.6f;
+    Check(addedSkin&&addedSkin->SetSkinPose(pose)&&parent->AddChild(added,false),"Cannot attach configured skin");
+    Check(!Render(first,view).SceneSnapshotRebuilds&&Pixel(first,-.6f)[0]>100&&Pixel(first,.25f)[0]>100,
+          "Inserted skin was missing or displaced an existing draw");
+    parent->GetTransform()->SetLocalPosition({3,0,0});
+    auto moved=view;
+    moved.Camera.Position={3,0,3};
+    Check(TryMakeLookAt(moved.Camera.Position,{3,0,0},{0,1,0},moved.Camera.View),"Cannot track skin hierarchy");
+    pose[0](0,3)=.65f;
+    Check(addedSkin->SetSkinPose(pose),"Cannot move inserted skin");
+    pose[0](0,3)=-.25f;
+    Check(skin->SetSkinPose(pose),"Cannot move replacement skin");
+    for(auto* viewport:{&first,&second}) {
+        Check(!Render(*viewport,moved).SceneSnapshotRebuilds&&Pixel(*viewport,.65f)[0]>100&&
+              Pixel(*viewport,-.25f)[0]>100&&Pixel(*viewport,-.6f)[0]<5&&Pixel(*viewport,.25f)[0]<5&&
+              addedMesh->GetLocalBounds().Center.X>.64f&&mesh->GetLocalBounds().Center.X<-.24f,
+              "Moving view lost a pose or used the wrong skin binding");
+        Check(Render(*viewport,view).DrawCalls==0,"Old camera saw a stale skin transform");
+    }
+
+    // Removing the first draw shifts every survivor into a different slot.
+    // Rebuild with a new material and pose, then reactivate the same mesh
+    // after an ancestor moved while its renderer was dormant.
+    Check(scene->DestroyGameObject(object),"Cannot retire the first skin");
+    parent->GetTransform()->SetLocalPosition({});
+    pose[0](0,3)=-.45f;
+    Check(addedSkin->SetSkinPose(pose)&&added->GetComponent<IMeshRendererComponent>()->SetMaterial(0,{Guid,12}),
+          "Cannot update shifted skin bindings");
+    for(auto* viewport:{&first,&second}) {
+        const auto stats=Render(*viewport,view);
+        const auto sample=Pixel(*viewport,-.45f);
+        Check(stats.SceneSnapshotRebuilds==1&&stats.DrawCalls==1&&sample[0]<5&&sample[1]+sample[2]>100&&
+              Pixel(*viewport,.65f)[0]<5&&addedMesh->GetLocalBounds().Center.X<-.44f,
+              "A shifted skin retained a previous slot's material, bounds or pose");
+    }
+    // An already resident plain mesh must still report a failed skin binding.
+    addedMesh->SetMesh({Guid,1});
+    for(auto* viewport:{&first,&second}) {
+        const auto stats=Render(*viewport,view);
+        Check(!stats.SceneSnapshotRebuilds&&!stats.DrawCalls&&
+              viewport->GetLastError().find("no complete prepared bone bindings")!=std::string::npos,
+              "Resident mesh replacement bypassed the skin diagnostic");
+    }
+    added->SetActive(false);
+    addedMesh->SetMesh({Guid,3});
+    for(auto* viewport:{&first,&second})
+        Check(Render(*viewport,view).DrawCalls==0&&viewport->GetLastError().empty(),
+              "Dormant mesh retained a failed binding or draw");
+    parent->GetTransform()->SetLocalPosition({.2,0,0});
+    pose[0](0,3)=.3f;
+    Check(addedSkin->SetSkinPose(pose),"Cannot update dormant skin");
+    added->SetActive(true);
+    for(auto* viewport:{&second,&first}) {
+        const auto stats=Render(*viewport,view);
+        const auto sample=Pixel(*viewport,.5f);
+        Check(!stats.SceneSnapshotRebuilds&&stats.DrawCalls==1&&sample[1]+sample[2]>100&&viewport->GetLastError().empty()&&
+              addedMesh->GetLocalBounds().Center.X>.29f,"Reactivated skin lost its ancestor transform or pose");
+    }
+    Check(scene->DestroyGameObject(parent),"Cannot retire bound hierarchy");
+    Check(Render(first,view).DrawCalls==0&&Render(second,view).DrawCalls==0,"Retired skin remained bound");
+    Check(runtime.DestroyScene(scene),"Cannot retire skin test scene");
 }
 
 void CheckNonDrawingComponents(IGRuntime& runtime,IRuntimeViewport& viewport,const RenderView& view) {
@@ -156,6 +402,137 @@ void CheckMeshMembership(IRuntimeViewport& viewport,const RenderView& view,IGame
           "Removing the camera from a dormant mesh lost its slot");
 }
 
+void CheckAnimatorLayers(IGRuntime& runtime,IRuntimeViewport& all,IRuntimeViewport& subset) {
+    auto* scene=runtime.CreateScene("Animator layers");
+    auto* rig=scene->CreateGameObject("Rig");
+    auto* driver=scene->CreateGameObject("Animated parent",rig);
+    auto* joint=scene->CreateGameObject("Joint",driver);
+    auto* child=Object(*scene,rig);
+    child->GetComponent<IMeshComponent>()->SetMesh({Guid,3});
+    auto* animator=rig->AddComponent<IAnimatorComponent>();
+    animator->SetSkeleton({Guid,21});
+    auto* skin=child->AddComponent<ISkinnedMeshRendererComponent>();
+    Check(animator->SetNodeBindings({{"/parent",driver->GetInstanceID()},{"joint",joint->GetInstanceID()}})&&
+          skin&&skin->SetAnimatorObjectID(rig->GetInstanceID()),"Cannot bind layered skin");
+    Check(animator->PlayClip({Guid,22},0,1,false),animator->GetLastError());
+    auto view=View(scene),filtered=view;
+    filtered.Camera.Projection.CullingMask=1;
+    Render(all,view);Render(subset,filtered);
+    const auto red=Pixel(all);
+    Check(red[0]>100&&Pixel(subset)==red,"Missing layered skin baseline");
+
+    runtime.ProcessPendingEvents();
+    struct Probe final:IRuntimeListener,IRuntimePropertyObserver {
+        std::uint64_t SceneID=0,ObjectID=0;
+        unsigned Layers=0,Visuals=0,Properties=0;
+        void OnSceneNodeEvent(const SceneNodeEvent& event) override {
+            if(event.Type==SceneNodeEventType::LayerChanged&&event.SceneID==SceneID&&event.ObjectID==ObjectID)++Layers;
+        }
+        void OnSceneVisualChanged(std::uint64_t sceneID) override {if(sceneID==SceneID)++Visuals;}
+        void OnRuntimeObjectPropertiesChanged(std::uint64_t sceneID,std::uint64_t objectID) override {
+            if(sceneID==SceneID&&objectID==ObjectID)++Properties;
+        }
+    } probe;
+    probe.SceneID=scene->GetInstanceID();
+    probe.ObjectID=rig->GetInstanceID();
+    const auto revision=scene->GetAuthoringRevision();
+    const bool listening=runtime.RegisterListener(&probe);
+    const bool observing=runtime.RegisterObjectPropertyObserver(probe.ObjectID,&probe);
+    const bool changed=rig->SetLayer(31);
+    runtime.ProcessPendingEvents();
+    runtime.UnregisterObjectPropertyObserver(probe.ObjectID,&probe);
+    runtime.UnregisterListener(&probe);
+    std::vector<SceneAuthoringChange> changes;
+    Check(listening&&observing&&changed&&probe.Layers==1&&probe.Visuals==1&&probe.Properties==1&&
+          scene->GetAuthoringChanges(revision,changes)&&changes.size()==1&&changes[0].ObjectID==probe.ObjectID&&
+          changes[0].Type==SceneNodeEventType::LayerChanged,"Animator layer edit lost or duplicated notifications");
+    for(auto* reader:{&subset,&all}) {
+        const auto stats=Render(*reader,reader==&all?view:filtered);
+        Check(!stats.SceneSnapshotRebuilds&&!stats.LightSnapshotRebuilds&&Pixel(*reader)==red,
+              "Animator layer rebuilt snapshots or masked a child");
+    }
+
+    Check(animator->SeekClip(.5f),animator->GetLastError());
+    constexpr float x=.375f;
+    WorldBounds bounds;
+    SceneRaycastHit hit;
+    const WorldRay ray{{x,0,3},{0,0,-1}};
+    Check(subset.GetWorldBounds(scene,child->GetInstanceID(),bounds)&&std::abs(bounds.Center.X-x)<1e-5&&
+          subset.Raycast(scene,ray,hit,1)&&hit.ObjectID==child->GetInstanceID()&&!subset.Raycast(scene,ray,hit,1u<<31),
+          "Skin bounds or picking used the Animator layer or an old pose");
+    for(auto* reader:{&all,&subset})
+        Check(!Render(*reader,reader==&all?view:filtered).SceneSnapshotRebuilds&&Pixel(*reader,x)==red&&!Pixel(*reader)[0],
+              "Changing Animator layer lost the next pose");
+    Check(child->SetLayer(1),"Cannot change the skinned child's layer");
+    Rebuilt(Render(subset,filtered),"Skinned child leaving mask");
+    Check(!Pixel(subset,x)[0]&&!subset.Raycast(scene,ray,hit,1)&&subset.Raycast(scene,ray,hit,2)&&
+          hit.ObjectID==child->GetInstanceID()&&!Render(all,view).SceneSnapshotRebuilds&&Pixel(all,x)==red,
+          "Child layer change left stale picking or affected the unfiltered view");
+    filtered.Camera.Projection.CullingMask=2;
+    Rebuilt(Render(subset,filtered),"Camera including skinned child");
+    Check(Pixel(subset,x)==red&&rig->SetLayer(0)&&!Render(subset,filtered).SceneSnapshotRebuilds&&
+          Pixel(subset,x)==red,"Camera mask or repeated parent layer change lost the child");
+
+    // The same Animator now owns a draw. Its own layer must affect membership.
+    rig->AddComponent<IMeshComponent>()->SetMesh({Guid,1});
+    Check(rig->AddComponent<IMeshRendererComponent>()->SetMaterials({{Guid,11}}),"Cannot add an Animator mesh");
+    Render(all,view);Render(subset,filtered);
+    Check(Pixel(all)==red&&!Pixel(subset)[0]&&Pixel(subset,x)==red,"Mixed Animator ignored camera mask");
+    Check(rig->SetLayer(1),"Cannot include Animator mesh");
+    Rebuilt(Render(subset,filtered),"Animator mesh entering mask");
+    Check(Pixel(subset)==red&&Pixel(subset,x)==red,"Animator mesh or its child failed to enter mask");
+    Check(runtime.DestroyScene(scene),"Cannot retire Animator layer test scene");
+}
+
+void CheckMixedParentLayers(IGRuntime& runtime,IRuntimeViewport& all,IRuntimeViewport& subset) {
+    // Single-backend SDKs can omit the platform default. Exercise the collider
+    // query with the available backend without skipping the rendering checks.
+    std::string error;
+    auto settings=runtime.GetProjectSettings();
+    if(!dynamic_cast<const IPhysicsBackendProbe&>(runtime).IsPhysicsBackendAvailable(settings.PhysicsBackend,error)) {
+        settings.PhysicsBackend=settings.PhysicsBackend==PhysicsBackend::PhysX?PhysicsBackend::Jolt:PhysicsBackend::PhysX;
+        Check(runtime.SetProjectSettings(settings,error),error);
+    }
+    for(bool animatorFirst:{true,false}) {
+        auto* scene=runtime.CreateScene("Mixed parent layers");
+        auto* parent=scene->CreateGameObject("Driver");
+        if(animatorFirst)Check(parent->AddComponent<IAnimatorComponent>(),"Cannot add leading Animator");
+        Check(runtime.AddScriptComponent(parent,"Observer",{Guid,1},0,error),error);
+        Check(parent->AddComponent<IBoxColliderComponent>()&&parent->AddComponent<ICameraComponent>(),
+              "Cannot add non-drawing components");
+        if(!animatorFirst)Check(parent->AddComponent<IAnimatorComponent>(),"Cannot add trailing Animator");
+        auto* child=Object(*scene,parent);
+        // The renderer precedes the Animator here, opposite to CheckAnimatorLayers.
+        Check(child->AddComponent<IAnimatorComponent>(),"Cannot add Animator after renderer");
+        const auto view=View(scene);
+        auto filtered=view;filtered.Camera.Projection.CullingMask=1;
+        const WorldRay ray{{0,0,3},{0,0,-1}};
+        const auto colliderHit=[&](std::uint32_t mask) {
+            PhysicsRaycastHit hit;
+            PhysicsQuerySettings query;query.CollisionMask=mask;
+            const bool found=runtime.Raycast(scene,ray,10,hit,query,error);
+            Check(error.empty()&&(!found||hit.Collider.ObjectID==parent->GetInstanceID()),
+                  "Unexpected mixed parent physics query result: "+error);
+            return found;
+        };
+        Check(colliderHit(1),"Missing parent collider before layer edit");
+        Render(all,view);Render(subset,filtered);
+        const auto reference=Pixel(all);
+        Check(reference[0]>100&&Pixel(subset)==reference,"Missing mixed parent baseline");
+        Check(parent->SetLayer(31)&&!colliderHit(1)&&colliderHit(1u<<31),
+              "Non-drawing parent layer change did not update its collider");
+        for(auto* reader:{&subset,&all}) {
+            const auto stats=Render(*reader,reader==&all?view:filtered);
+            Check(!stats.SceneSnapshotRebuilds&&!stats.LightSnapshotRebuilds&&Pixel(*reader)==reference,
+                  "Mixed parent layer rebuilt snapshots or hid the child");
+        }
+        Check(child->SetLayer(31)&&Render(all,view).DrawCalls==1&&Pixel(all)==reference&&
+              !Render(subset,filtered).DrawCalls&&!Pixel(subset)[0],
+              "A trailing Animator concealed the renderer's layer change");
+        Check(runtime.DestroyScene(scene),"Cannot retire mixed parent scene");
+    }
+}
+
 void CheckLayerChanges(IGRuntime& runtime,IRuntimeViewport& all,IRuntimeViewport& subset) {
     auto* scene=runtime.CreateScene("Layers");
     auto* mesh=Object(*scene);
@@ -199,6 +576,86 @@ void CheckLayerChanges(IGRuntime& runtime,IRuntimeViewport& all,IRuntimeViewport
     }
     Check(Render(subset,filtered).DrawCalls==1&&Pixel(subset)==reference,"Lost layer re-entry after binding overflow");
     Check(Render(all,view).DrawCalls==1&&Pixel(all)==reference,"Slow reader lost the last layer or binding");
+}
+
+void CheckMixedLayerChanges(IGRuntime& runtime,IRuntimeViewport& all,IRuntimeViewport* subset,unsigned edits) {
+    auto* scene=runtime.CreateScene("Layer changes beside resident vegetation");
+    auto* mesh=Object(*scene);
+    auto* neighbor=Object(*scene);
+    neighbor->GetTransform()->SetLocalPosition({.55,0,0});
+    // Both ordinary meshes can batch in color, but only the edited one casts.
+    Check(neighbor->GetComponent<IMeshRendererComponent>()->SetShadowCastingMode(ShadowCastingMode::Off),
+          "Cannot disable neighbor shadow");
+    auto* host=scene->CreateGameObject("Resident plants");
+    auto* group=host->AddComponent<ITerrainVegetationComponent>();
+    TerrainVegetationData data;
+    data.Source={Guid,1};
+    auto& part=data.Parts.emplace_back();
+    part.Mesh=data.Source;part.Materials={{Guid,11}};
+    data.Instances={{1,{}},{2,{}}};
+    for(auto& instance:data.Instances)instance.LocalTransform(0,3)=-.55f;
+    data.Instances[1].LocalTransform(1,3)=.55f;
+    std::string error;
+    Check(group&&group->SetData(data,error),error);
+    auto* sun=scene->CreateGameObject("Layer zero light")->AddComponent<ILightComponent>();
+    auto light=sun->GetSettings();
+    light.CullingMask=1;light.Shadows.Enabled=true;light.Shadows.CascadeCount=1;light.Shadows.Resolution=256;
+    Check(sun->SetSettings(light),"Cannot configure layer shadows");
+    const auto view=View(scene);
+    auto filtered=view;filtered.Camera.Projection.CullingMask=1;
+    const auto initial=Render(all,view);
+    const auto reference=Pixel(all);
+    Check(initial.DrawCalls==2&&initial.ShadowDrawCalls==2&&initial.VisibleVegetationInstances==2&&
+          reference[0]>100&&Pixel(all,-.55f)==reference,"Missing mixed layer baseline");
+    if(subset)Render(*subset,filtered);
+    // With --benchmark-mixed-layer --frame-timing=<prefix>, every edit must
+    // report two reused_vegetation_draws and two reused_vegetation_casters.
+    for(unsigned i=0;i<edits;++i) {
+        const bool outside=(i%2)==0;
+        Check(mesh->SetLayer(outside?1:0),"Cannot edit mixed mesh layer");
+        const auto stats=Render(all,view);
+        Check(!stats.SceneSnapshotRebuilds&&!stats.InstanceTransformUploadBytes&&stats.VisibleObjects==4&&
+              stats.VisibleVegetationInstances==2&&stats.DrawCalls==(outside?3u:2u),
+              "Ordinary layer edit lost plants, uploaded transforms or failed to regroup meshes");
+        Check(stats.ShadowMapUpdates==1&&stats.ShadowDrawCalls==(outside?1u:2u),
+              "Ordinary caster did not leave or re-enter the light mask");
+        if(subset) {
+            Check(Pixel(all)==reference&&Pixel(all,-.55f)==reference,"Layer edit lost visible geometry");
+            const auto masked=Render(*subset,filtered);
+            Rebuilt(masked,"Mixed camera layer membership");
+            Check(masked.VisibleVegetationInstances==2&&Pixel(*subset,-.55f)==reference&&
+                  (outside?Pixel(*subset)[0]==0:Pixel(*subset)==reference),
+                  "Filtered viewport lost plants or retained the wrong mesh layer");
+        }
+    }
+    Check(Pixel(all,-.55f)==reference&&Pixel(all)==reference&&Pixel(all,.55f)==reference&&
+          !Render(all,view).ShadowMapUpdates,"Layer edits changed pixels or prevented idle shadow reuse");
+    if(subset) {
+        // Editing the vegetation owner itself must still retire its packets.
+        Check(host->SetLayer(1),"Cannot move plants out of layer zero");
+        const auto moved=Render(all,view);
+        Check(moved.VisibleVegetationInstances==2&&moved.ShadowDrawCalls==1&&Pixel(all,-.55f)==reference&&
+              !Render(*subset,filtered).VisibleVegetationInstances&&!Pixel(*subset,-.55f)[0],
+              "Plant layer edit retained obsolete shadow or color packets");
+        Check(host->SetLayer(0)&&Render(all,view).ShadowDrawCalls==2&&
+              Render(*subset,filtered).VisibleVegetationInstances==2&&Pixel(*subset,-.55f)==reference,
+              "Plant packets did not return to the camera and light masks");
+
+        // Later companions cannot hide the layer dependencies of earlier components.
+        auto* lightOwner=sun->GetGameObject();
+        Check(lightOwner->AddComponent<IAnimatorComponent>()&&host->AddComponent<IAnimatorComponent>(),
+              "Cannot add companions to the light and vegetation");
+        Render(all,view);Render(*subset,filtered);
+        Check(lightOwner->SetLayer(3),"Cannot change mixed light layer");
+        for(auto* reader:{subset,&all}) {
+            const auto stats=Render(*reader,reader==&all?view:filtered);
+            Check(stats.LightSnapshotRebuilds==1&&stats.ShadowDrawCalls==2&&Pixel(*reader,-.55f)==reference,
+                  "Changing a mixed light owner lost the light or altered its culling mask");
+        }
+        Check(host->SetLayer(3)&&Render(all,view).ShadowDrawCalls==1&&Pixel(all,-.55f)==reference&&
+              !Render(*subset,filtered).VisibleVegetationInstances&&!Pixel(*subset,-.55f)[0],
+              "A trailing Animator concealed the vegetation layer change");
+    }
 }
 
 void MeasureSnapshotEdits(IGRuntime& runtime,IRuntimeViewport& viewport,bool layers) {
@@ -334,6 +791,38 @@ void CheckMeshPreviews(IRuntimeViewport& viewport,IRuntimeViewport& second,IGame
 
 // A plain mesh can enter or leave the retained set without changing its
 // material. Check actual pixels as well as the incremental frame counters.
+void CheckMovingMeshGroup(IGRuntime& runtime,IRuntimeViewport& viewport) {
+    auto* scene=runtime.CreateScene("Moving mesh group");
+    auto* root=scene->CreateGameObject("Group");
+    auto* left=Object(*scene,root);
+    auto* right=Object(*scene,root);
+    left->GetTransform()->SetLocalPosition({-.5,0,0});
+    right->GetTransform()->SetLocalPosition({.5,0,0});
+    Check(right->GetComponent<IMeshRendererComponent>()->SetMaterial(0,{Guid,12}),
+          "Cannot assign group material");
+    std::string error;
+    auto* script=runtime.AddScriptComponent(left,"Observer",{Guid,1},0,error);
+    Check(script,"Cannot add mesh observer: "+error);
+    const auto view=View(scene);
+    Check(Render(viewport,view).VisibleObjects==2&&Pixel(viewport,-.5f)[0]>100&&Pixel(viewport,.5f)[1]>100,
+          "Scripted mesh lost its native bindings");
+    // Same reflected basis, distinct translations. Reusing the first mesh's
+    // normal must preserve both the second position and the new winding.
+    root->GetTransform()->SetLocalScale({-1,.75f,1});
+    const auto reflected=Render(viewport,view);
+    Check(!reflected.SceneSnapshotRebuilds&&reflected.VisibleObjects==2&&
+          Pixel(viewport,-.5f)[1]>100&&Pixel(viewport,.5f)[0]>100,"Reflected group lost a mesh or its position");
+    right->GetTransform()->SetLocalScale({0,1,1});
+    root->GetTransform()->SetLocalPosition({.125,0,0});
+    Check(Render(viewport,view).VisibleObjects==1&&Pixel(viewport,.625f)[0]>100&&
+          viewport.GetLastError().find("singular")!=std::string::npos,"Singular sibling reused a valid basis");
+    right->GetTransform()->SetLocalScale({-1,1,1});
+    Check(runtime.RemoveScriptComponent(left,script->GetScriptInstanceID(),error),error);
+    Check(Render(viewport,view).VisibleObjects==2&&Pixel(viewport,-.375f)[1]>100&&
+          Pixel(viewport,.625f)[0]>100&&viewport.GetLastError().empty(),"Mixed winding or script removal lost a draw");
+    Check(runtime.DestroyScene(scene),"Cannot retire moving group");
+}
+
 void CheckDormantMesh(IGRuntime& runtime,IRuntimeViewport& viewport) {
     auto* scene=runtime.CreateScene("Dormant mesh snapshots");
     Check(scene,"Cannot create dormant mesh scene");
@@ -373,8 +862,25 @@ void CheckDormantMesh(IGRuntime& runtime,IRuntimeViewport& viewport) {
             "Reactivated mesh did not survive its idle frame");
     }
 
+    // A valid retained slot has no transform consumers while dormant.
+    // The final parent and local transforms must both apply on activation.
+    object->SetActive(false);
+    Check(!Render(viewport,view).DrawCalls,"Cannot put a mesh to sleep");
+    parent->GetTransform()->SetLocalPosition({.25,0,0});
+    transform->SetLocalScale({0,1,1});
+    const auto dormant=Render(viewport,view);
+    Check(!dormant.DrawCalls&&!dormant.SceneSnapshotRebuilds&&viewport.GetLastError().empty(),
+          "Dormant movement rebuilt a valid slot or emitted a diagnostic");
+    transform->SetLocalScale({1,1,1});
+    transform->SetLocalPosition({.25,0,0});
+    Check(!Render(viewport,view).DrawCalls,"Dormant movement made a mesh visible");
+    object->SetActive(true);
+    Check(Render(viewport,view).DrawCalls==1&&Pixel(viewport,.5f)==reference&&Pixel(viewport)[0]<5,
+          "Dormant movement lost the final hierarchy on activation");
     // A dormant world transform can be finite in double but outside the
-    // GPU's float range. Neither extraction nor a camera rebase may narrow it.
+    // GPU's float range. Move the parent first to force the ancestor edit
+    // ahead of the child's deactivation in the same journal.
+    parent->GetTransform()->SetLocalPosition({});
     object->SetActive(false);
     transform->SetLocalPosition({1.e39,0,0});
     Check(object->SetLayer(0),"Cannot reset dormant layer");
@@ -390,6 +896,14 @@ void CheckDormantMesh(IGRuntime& runtime,IRuntimeViewport& viewport) {
     object->SetActive(true);
     Check(Render(viewport,view).DrawCalls==1&&Pixel(viewport)==reference,
         "Returning from an out-of-range transform lost the mesh");
+
+    transform->SetLocalPosition({1.e39,0,0});
+    for(unsigned retry=0;retry<2;++retry)
+        Check(!viewport.Render(view)&&viewport.GetLastError().find("GPU coordinate range")!=std::string::npos,
+              "Visible out-of-range transform was accepted or lost its error on retry");
+    transform->SetLocalPosition({});
+    Check(Render(viewport,view).DrawCalls==1&&Pixel(viewport)==reference&&viewport.GetLastError().empty(),
+          "A failed conversion poisoned the next valid frame");
 
     transform->SetLocalScale({0,1,1});
     Check(!Render(viewport,view).DrawCalls,"Singular mesh still rendered");
@@ -413,8 +927,10 @@ int main(int argc,char** argv){
         Check(argc>=2,"Pass Runtime binary directory");runtime=Export(argv[1]);Check(runtime,"Cannot load Runtime");
         viewport=runtime->CreateOffscreenRenderer(128,128,&provider,error);
         if(!viewport){delete runtime;std::cout<<"SKIP GPU unavailable: "<<error<<'\n';return 77;}
-        if(argc>=3&&(std::string_view(argv[2])=="--benchmark"||std::string_view(argv[2])=="--benchmark-layer")) {
-            MeasureSnapshotEdits(*runtime,*viewport,std::string_view(argv[2])=="--benchmark-layer");
+        const std::string_view mode=argc>=3?argv[2]:"";
+        if(mode=="--benchmark"||mode=="--benchmark-layer"||mode=="--benchmark-mixed-layer") {
+            if(mode=="--benchmark-mixed-layer")CheckMixedLayerChanges(*runtime,*viewport,nullptr,48);
+            else MeasureSnapshotEdits(*runtime,*viewport,mode=="--benchmark-layer");
             delete viewport;delete runtime;
             return 0;
         }
@@ -447,6 +963,12 @@ int main(int argc,char** argv){
         // Camera movement and target extent change the frustum, not the scene.
         view.Camera.Position={3,0,3};Check(TryMakeLookAt(view.Camera.Position,{3,0,0},{0,1,0},view.Camera.View),"Cannot move snapshot camera");
         stats=Render(*viewport,view);Check(!stats.SceneSnapshotRebuilds&&stats.DrawCalls==0,"Camera movement retained old visibility or rebuilt scene data");
+        view.Camera.Position={6,0,3};Check(TryMakeLookAt(view.Camera.Position,{6,0,0},{0,1,0},view.Camera.View),"Cannot track moving mesh");
+        parent->GetTransform()->SetLocalPosition({6,0,0});
+        stats=Render(*viewport,view);
+        Check(!stats.SceneSnapshotRebuilds&&stats.DrawCalls==1&&Pixel(*viewport)[0]>100,
+              "Camera and mesh movement reused the previous frustum");
+        parent->GetTransform()->SetLocalPosition({});
         view=View(scene);Render(*viewport,view);
         parent->GetTransform()->SetLocalPosition({.5f,0,0});
         parent->GetTransform()->SetLocalPosition({.75f,0,0});stats=Render(*viewport,view);
@@ -592,6 +1114,14 @@ int main(int argc,char** argv){
         parent->GetTransform()->SetLocalPosition({.65f,0,0});
         stats=Render(*second,view);Check(!stats.SceneSnapshotRebuilds&&Pixel(*second,.65f)[2]>20,"First reader lost incremental transforms");
         stats=Render(*viewport,view);Check(!stats.SceneSnapshotRebuilds&&Pixel(*viewport,.65f)[2]>20,"One viewport consumed another viewport's transform changes");
+        Check(parent->GetTransform()->SetLocalTRS({-.5,0,0},{0,0,2,0},{2,.75f,1}),"Cannot submit parent TRS");
+        for(auto* reader:{viewport,second}) {
+            const auto edited=Render(*reader,view);
+            Check(!edited.SceneSnapshotRebuilds&&!edited.LightSnapshotRebuilds&&
+                  Pixel(*reader,-.65f)[2]>20&&Pixel(*reader,.65f)[2]==0,
+                  "Viewport lost the combined parent transform or retained the old pose");
+        }
+        Check(parent->GetTransform()->SetLocalTRS({.65f,0,0},{},{1,1,1}),"Cannot restore parent TRS");
         parent->SetActive(false);
         Check(Render(*second,view).DrawCalls==0&&Render(*viewport,view).DrawCalls==0,
             "Shared transform slots survived a structural invalidation");
@@ -605,7 +1135,12 @@ int main(int argc,char** argv){
         parent->GetTransform()->SetLocalPosition({0,0,0});
         CheckMeshPreviews(*viewport,*second,*object,view);
         CheckMeshInsertion(*runtime,*viewport,*second);
+        CheckVegetationRebuilds(*runtime,*viewport,*second,provider);
+        CheckSkinCommandBatches(*runtime,*viewport,*second);
         CheckLayerChanges(*runtime,*viewport,*second);
+        CheckMixedLayerChanges(*runtime,*viewport,second,4);
+        CheckAnimatorLayers(*runtime,*viewport,*second);
+        CheckMixedParentLayers(*runtime,*viewport,*second);
         Render(*viewport,view);
         delete second;second=nullptr;
 
@@ -627,6 +1162,7 @@ int main(int argc,char** argv){
         object->AddComponent<IMeshRendererComponent>();Render(*viewport,view);
         Check(object->RemoveComponent<IMeshComponent>(),"Cannot remove cached mesh");stats=Render(*viewport,view);Rebuilt(stats,"Remove mesh");Check(stats.DrawCalls==0,"Removed mesh still produced cached draws");
 
+        CheckMovingMeshGroup(*runtime,*viewport);
         CheckDormantMesh(*runtime,*viewport);
         delete viewport;viewport=nullptr;delete runtime;runtime=nullptr;
         std::cout<<"PASS render snapshots: idle/camera/resize reuse, animation and physics poses, synchronous setters, hierarchy/layer/visibility, resource revisions, lights/environment, mesh preview and viewport isolation, scene transfers and component removal\n";return 0;

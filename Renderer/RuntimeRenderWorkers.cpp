@@ -43,45 +43,52 @@ struct RuntimeRenderWorkers::State {
 
     void Start() {
         for(std::size_t index=0;index<Count;++index)
-            Threads[index]=std::thread(&State::Work,this,index);
+            Threads[index]=std::thread(&State::Work,this);
+    }
+
+    // The caller participates in the same queue as the workers. A worker
+    // descheduled before taking a block has no outstanding claim and cannot
+    // hold up a completed batch. All claims and retirements are serialized
+    // by Mutex; a callback is the only code run with the lock released.
+    void Consume(std::unique_lock<std::mutex>& lock) noexcept {
+        while(Next<Blocks) {
+            const auto index=Next++;
+            const auto size=Items/Blocks;
+            const auto extra=Items%Blocks;
+            const auto begin=index*size+std::min(index,extra);
+            const auto end=begin+size+(index<extra?1u:0u);
+            const auto task=Task;
+            auto* context=Context;
+            lock.unlock();
+            task(context,begin,end);
+            lock.lock();
+            if(!--Remaining)WorkFinished.notify_one();
+        }
     }
 
     void Dispatch(std::size_t count,void* context,BlockTask task) noexcept {
         std::unique_lock lock(Mutex);
         Items=count;
-        Active=Remaining=std::min(count-1,static_cast<std::size_t>(Count));
+        Blocks=Remaining=std::min(count,static_cast<std::size_t>(Count)+1);
+        Next=0;
         Context=context;
         Task=task;
         ++Generation;
         WorkAvailable.notify_all();
-        // The caller owns the final block and can work while the pool processes the others.
-        const auto finalBlockSize=count/(Active+1);
-        lock.unlock();
-        task(context,count-finalBlockSize,count);
-        lock.lock();
+        Consume(lock);
         WorkFinished.wait(lock,[this] {return Remaining==0;});
         Context=nullptr;
         Task=nullptr;
     }
 
-    void Work(std::size_t index) noexcept {
+    void Work() noexcept {
         std::uint64_t seen=0;
         std::unique_lock lock(Mutex);
         for(;;) {
             WorkAvailable.wait(lock,[this,&seen] {return Stopping||seen!=Generation;});
             if(Stopping)return;
             seen=Generation;
-            if(index>=Active)continue;
-            const auto blockSize=Items/(Active+1);
-            const auto extra=Items%(Active+1);
-            const auto begin=index*blockSize+std::min(index,extra);
-            const auto end=begin+blockSize+(index<extra?1u:0u);
-            const auto task=Task;
-            auto* context=Context;
-            lock.unlock();
-            task(context,begin,end);
-            lock.lock();
-            if(--Remaining==0)WorkFinished.notify_one();
+            Consume(lock);
         }
     }
 
@@ -90,7 +97,7 @@ struct RuntimeRenderWorkers::State {
     std::mutex Mutex;
     std::condition_variable WorkAvailable,WorkFinished;
     std::uint64_t Generation=0;
-    std::size_t Items=0,Active=0,Remaining=0;
+    std::size_t Items=0,Blocks=0,Next=0,Remaining=0;
     void* Context=nullptr;
     BlockTask Task=nullptr;
     bool Stopping=false;
