@@ -83,8 +83,9 @@ private:
     void ConfigurationChanged();
     bool Ensure();
     void ClearPoses(bool retainClipPose=false);
-    bool ApplyClipPlayback(AnimationClipPlaybackState&);
-    GameObjectState* ResolvePoseNode(const GameObjectState&,const SkeletonData&,std::size_t) const;
+    bool ApplyClipPlayback(AnimationClipPlaybackState&,bool scheduled=false);
+    bool CanReusePoseIDs(const SkeletonData&) const;
+    GameObjectState* ResolvePoseNode(const GameObjectState&,const SkeletonData&,std::size_t,bool reuseIDs) const;
     void UpdateClipPlayback(float);
     bool ApplyPose();
     bool ApplyHumanIK(std::vector<TransformPose>&,bool callbacks);
@@ -100,7 +101,7 @@ private:
     bool StatePose(std::uint32_t,int,double,std::vector<TransformPose>&,
                    const std::vector<TransformPose>* base=nullptr,std::vector<float>* coverage=nullptr);
     bool InitializeLayers();
-    bool LayerPose(std::uint32_t,const std::vector<TransformPose>&,std::vector<TransformPose>&);
+    bool LayerPose(std::uint32_t,std::vector<TransformPose>&);
     bool UpdateLayer(std::uint32_t,float);
     double Duration(std::uint32_t,int);
     bool SetParameter(const std::string&,AnimatorParameterType,double);

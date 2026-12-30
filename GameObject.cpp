@@ -266,11 +266,32 @@ void NotifyComponentChanged(IGameObject* owner,IComponent* component,bool render
             state.Owner.Notify(state,SceneNodeEventType::ComponentChanged,component->GetTypeName(),0,rendererMaterialsOnly);
     }
 }
-void NotifyRuntimePropertiesChanged(GameObjectState* state,bool notifyObservers) {
+void NotifyRuntimePropertiesChanged(GameObjectState* state,bool notifyObservers,std::uint64_t* clipRenderRoot) {
     // The intrinsic Transform already holds its stable owner. Revalidate scene
     // membership on every write because the owner may be detached or retiring.
-    if(!state||!state->Owner.IsInScene(state))return;
-    state->SceneOwner->InvalidateRenderSnapshot(state->ID);
+    if(!state||!state->Owner.IsInScene(state)) {
+        if(clipRenderRoot)*clipRenderRoot=0;
+        return;
+    }
+    auto renderID=state->ID;
+    if(clipRenderRoot) {
+        // A transform journal entry covers its actual descendants. Append
+        // every revision so even an intervening reader sees the latest edit.
+        // Only adjacent writes to the same root coalesce in the history.
+        const auto bare=[](const GameObjectState& node) {
+            return node.BuiltinTransform&&node.Components.size()==1&&!node.Components.front().PendingRemove&&
+                !node.HasPropertyObservers;
+        };
+        if(!bare(*state))*clipRenderRoot=0;
+        else {
+            if(*clipRenderRoot) {
+                for(auto* parent=state->Parent;parent&&bare(*parent);parent=parent->Parent)
+                    if(parent->ID==*clipRenderRoot){renderID=parent->ID;break;}
+            }
+            *clipRenderRoot=renderID;
+        }
+    }
+    state->SceneOwner->InvalidateRenderSnapshot(renderID);
     if (!state->Owner.UICanvasObjects().empty() && FindUIScreenCanvasRoot(*state->Object))
         state->SceneOwner->InvalidateUI();
     if(notifyObservers&&state->HasPropertyObservers)

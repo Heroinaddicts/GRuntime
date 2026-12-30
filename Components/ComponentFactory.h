@@ -11,5 +11,5 @@ bool SetLocalTransform(ITransformComponent* transform, const Mat4d& matrix);
 void NotifyComponentChanged(IGameObject* owner,IComponent* component,bool rendererMaterialsOnly=false);
 // Live pose notifications are separate from authored scene mutations.
 class GameObjectState;
-void NotifyRuntimePropertiesChanged(GameObjectState* state,bool notifyObservers=true);
+void NotifyRuntimePropertiesChanged(GameObjectState* state,bool notifyObservers=true,std::uint64_t* clipRenderRoot=nullptr);
 }

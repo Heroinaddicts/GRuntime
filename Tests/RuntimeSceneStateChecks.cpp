@@ -92,6 +92,72 @@ ScriptValue NestedResources() {
     return structure;
 }
 
+void CheckRemap(IRuntimeSceneState& api,const std::vector<SceneComponentState>& items,
+                const SceneComponentState& skin) {
+    std::string error;
+    unsigned calls=0;
+    const SceneReferenceMapper identity=[&](SceneReferenceKind,ID id){++calls;return id;};
+    const auto unchanged=[&](const SceneComponentState& original,bool valid) {
+        auto value=original;
+        error="stale";
+        const bool ok=api.RemapSceneComponentReferences(value,identity,error);
+        Check(ok==valid&&error.empty()==valid&&!calls&&value.Type==original.Type&&
+              value.FileID==original.FileID&&value.Data==original.Data,
+              "Unexpected reference-free remap result for "+original.Type+": "+error);
+    };
+    // The script contains a root FileID of zero, a cleared slot and nested
+    // resources. None of these, or the component's own FileID, require mapping.
+    for(const auto index:{0,1,3,4})unchanged(items.at(index),true);
+    auto invalid=items[1];
+    Check(!api.RemapSceneComponentReferences(invalid,{},error)&&!error.empty()&&invalid.Data==items[1].Data,
+          "A component without targets still requires a mapper");
+    invalid.Data.pop_back();unchanged(invalid,false);
+    invalid=items[1];invalid.Data.push_back(0);unchanged(invalid,false);
+    invalid=items[1];invalid.Type=items[0].Type;unchanged(invalid,false);
+
+    // Mutate only the named fields in these captured BinaryValueLE1 fixtures.
+    const auto after=[](const SceneComponentState& value,std::string_view field) {
+        const auto& data=value.Data;
+        const auto start=std::search(data.begin(),data.end(),field.begin(),field.end());
+        Check(start!=data.end(),"Missing field in captured "+value.Type);
+        return static_cast<std::size_t>(start-data.begin())+field.size();
+    };
+    constexpr std::uint8_t signedTag=3,unsignedTag=4,realTag=5;
+    const auto meshKey=after(items[1],"Mesh")-4;
+    invalid=items[1];invalid.Data.at(meshKey)='X';unchanged(invalid,false);
+    invalid=items[1];std::copy_n("Type",4,invalid.Data.begin()+meshKey);unchanged(invalid,false);
+    const auto local=after(items[1],"LocalID");
+    Check(local+9<items[1].Data.size()&&items[1].Data[local]==unsignedTag,"Unexpected mesh LocalID encoding");
+    invalid=items[1];invalid.Data[local]=realTag;unchanged(invalid,false);
+    invalid=items[1];std::fill_n(invalid.Data.begin()+local+1,8,0);unchanged(invalid,false);
+    invalid=items[1];invalid.Data.at(after(invalid,mesh.Guid)-1)='g';unchanged(invalid,false);
+    auto signedMesh=items[1];
+    signedMesh.Data[local]=signedTag;
+    unchanged(signedMesh,true);
+    // The top-level object starts with a tag and a four-byte count. Move
+    // Type before Mesh. Re-encoding must restore order and retain signed LocalID.
+    auto unordered=signedMesh;
+    std::rotate(unordered.Data.begin()+5,unordered.Data.begin()+local+9,unordered.Data.end());
+    Check(api.RemapSceneComponentReferences(unordered,identity,error)&&error.empty()&&!calls&&
+          unordered.Data==signedMesh.Data,"Remap lost canonical object order or numeric type");
+
+    auto target=skin;
+    const auto animator=after(target,"AnimatorObjectFileID");
+    Check(target.Data.at(animator)==unsignedTag,"Unexpected skin target encoding");
+    target.Data[animator]=signedTag;
+    Check(api.RemapSceneComponentReferences(target,identity,error)&&calls==1&&target.Data==skin.Data,
+          "Identity remap skipped the target write");
+    auto bindings=items[2];
+    calls=0;
+    Check(!api.RemapSceneComponentReferences(bindings,[&](SceneReferenceKind,ID)->ID{++calls;return 99;},error)&&
+          calls==2&&!error.empty()&&bindings.Data==items[2].Data,"Collapsed Animator targets were not rejected atomically");
+    calls=0;
+    Check(!api.RemapSceneComponentReferences(bindings,[&](SceneReferenceKind,ID)->ID{
+        if(++calls==2)throw std::runtime_error("mapper failure");
+        return 99;
+    },error)&&calls==2&&error=="mapper failure"&&bindings.Data==items[2].Data,"Throwing mapper leaked a partial write");
+}
+
 void CheckReferences(IGRuntime& runtime,IRuntimeSceneState& api,const std::vector<SceneComponentState>& items) {
     std::string error;
     std::vector<ResourceReference> result{mesh};
@@ -189,7 +255,8 @@ void Run(IGRuntime& runtime,Provider& provider) {
     auto* bone=source->CreateGameObject("Bone",root);
     auto* model=root->AddComponent<IMeshComponent>();model->SetMesh(mesh);
     auto* animator=root->AddComponent<IAnimatorComponent>();
-    Check(animator->SetNodeBindings({{"Joint",bone->GetInstanceID()}}),"Cannot create Animator binding");
+    Check(animator->SetNodeBindings({{"Joint",bone->GetInstanceID()},{"Owner",root->GetInstanceID()}}),
+          "Cannot create Animator bindings");
     auto* skin=bone->AddComponent<ISkinnedMeshRendererComponent>();
     Check(skin->SetAnimatorObjectID(root->GetInstanceID()),"Cannot bind skin");
     auto* script=runtime.AddScriptComponent(root,"probe",mesh,7,error);
@@ -243,6 +310,7 @@ void Run(IGRuntime& runtime,Provider& provider) {
           "Missing required bone was silently cleared");
     Check(api.GetSceneComponentScriptType(components[3],type,error)&&type=="probe"&&
           api.RemapSceneComponentReferences(components[3],clear,error),error);
+    CheckRemap(api,components,nodes[2].Components.at(1));
     Check(runtime.DestroyScene(source),"Cannot release source");
     CheckReferences(runtime,api,components);
     Check(provider.Checks==2&&!provider.Loads,"Collection consulted the provider");

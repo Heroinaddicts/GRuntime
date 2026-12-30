@@ -71,9 +71,9 @@ bool AnimatorComponent::InitializeLayers(){
     }
     return true;
 }
-bool AnimatorComponent::LayerPose(std::uint32_t index,const std::vector<TransformPose>& lower,std::vector<TransformPose>& output){
+bool AnimatorComponent::LayerPose(std::uint32_t index,std::vector<TransformPose>& output){
     auto& layer=_Layers[index];const auto& definition=_ControllerData->Layers[index];
-    const auto& baseline=definition.BlendingMode==AnimatorLayerBlendingMode::Additive?layer.ReferencePose:lower;
+    const auto& baseline=definition.BlendingMode==AnimatorLayerBlendingMode::Additive?layer.ReferencePose:output;
     std::vector<TransformPose> sampled;std::vector<float> coverage;
     if(layer.Frozen){sampled=layer.FrozenPose;coverage=layer.FrozenCoverage;}
     else if(!StatePose(index,layer.Current,layer.Time,sampled,&baseline,&coverage))return false;
@@ -81,10 +81,12 @@ bool AnimatorComponent::LayerPose(std::uint32_t index,const std::vector<Transfor
         const float weight=layer.TransitionSeconds>0?std::clamp(layer.TransitionElapsed/layer.TransitionSeconds,0.f,1.f):1;
         AnimationSampling::BlendContributions(sampled,coverage,next,nextCoverage,weight);
     }
-    layer.Pose=sampled;layer.PoseCoverage=coverage;output=lower;
+    // Both endpoints have finished reading the lower layer. The blend is
+    // pointwise, so update it in place and keep the unblended fade snapshot.
     for(std::size_t i=0;i<output.size();++i){const float weight=layer.Weight*layer.MaskWeights[i]*coverage[i];if(weight==0)continue;
-        output[i]=definition.BlendingMode==AnimatorLayerBlendingMode::Additive?Additive(lower[i],sampled[i],layer.ReferencePose[i],weight):AnimationSampling::Blend(lower[i],sampled[i],weight);
+        output[i]=definition.BlendingMode==AnimatorLayerBlendingMode::Additive?Additive(output[i],sampled[i],layer.ReferencePose[i],weight):AnimationSampling::Blend(output[i],sampled[i],weight);
     }
+    layer.Pose=std::move(sampled);layer.PoseCoverage=std::move(coverage);
     return true;
 }
 bool AnimatorComponent::ApplyPose(){
@@ -96,15 +98,16 @@ bool AnimatorComponent::ApplyPose(){
     output.reserve(_SkeletonData->Nodes.size());
     for(const auto& node:_SkeletonData->Nodes)output.push_back(node.Transform);
     for(std::uint32_t index=0;index<_Layers.size();++index){if(_Layers[index].Weight==0)continue;
-        std::vector<TransformPose> next;if(!LayerPose(index,output,next))return false;output=std::move(next);
+        if(!LayerPose(index,output))return false;
     }
     if(!ApplyHumanIK(output,_DispatchIK))return false;
     if(_IKAborted||(_DispatchIK&&!_Playing))return true;
     std::vector<TransformComponent*> transforms;std::vector<Mat4d> matrices;transforms.reserve(output.size());matrices.reserve(output.size());
     const auto* animator=Owner().Find(_GameObject);
     if(!Owner().IsInScene(animator)){_Error="Animator is not attached to a live scene";return false;}
+    const bool reuseIDs=CanReusePoseIDs(*_SkeletonData);
     for(std::size_t i=0;i<output.size();++i){
-        auto* node=ResolvePoseNode(*animator,*_SkeletonData,i);
+        auto* node=ResolvePoseNode(*animator,*_SkeletonData,i,reuseIDs);
         if(!node){_Error="Animator binding was removed: "+_SkeletonData->Nodes[i].Path;ClearPoses();_Playing=false;return false;}
         auto* transform=node->BuiltinTransform;if(!transform){_Error="Animator requires Runtime Transform nodes";return false;}
         transforms.push_back(transform);matrices.push_back(RuntimeMath::ComposeTRSd(output[i].Position,output[i].Rotation,output[i].Scale));
@@ -113,7 +116,8 @@ bool AnimatorComponent::ApplyPose(){
     _AppliedGeneration=_Generation;_Pose=std::move(output);return true;
 }
 void AnimatorComponent::Evaluate(float delta){
-    if(!Owner().IsInScene(Owner().Find(_GameObject)))return;
+    // TickAnimationPhase has just resolved the live component. Both Ensure
+    // and ApplyClipPlayback recheck membership before accessing resources.
     _RootMotionDelta={};_MotionEventCount=0;_ConsumedTriggers.clear();
     if(_ClipPlayback.Active){UpdateClipPlayback(delta);return;}
     if(!Ensure()||!_Playing)return;

@@ -23,6 +23,7 @@ Instances and transforms
 Supported current execution format
 - Generic skeleton and Humanoid reference-axis retargeting, relative-time sampled TRS clips and shortest-arc quaternion interpolation. See HumanoidRuntime.txt for the human profile, IK and synchronization contracts.
 - Immutable resources are cached per Runtime. A Clip and Skeleton share one validated track-to-node index across all instances using that pair. Untracked nodes use the appropriate rest, reference or lower-layer pose. Clocks, transitions, sampled transforms and events remain per instance.
+- AnimationResources compares GUID and LocalID directly. Clip validation stores normalized frame rotations in the Runtime's private copy. Source assets, skeleton rest poses and extracted root trajectories remain unchanged.
 - Controller-global Float/Int/Bool/Trigger parameters and ordered layers. Unsynchronized layers own independent FSMs, times and crossfades; synchronized layers share their source graph and normalized phase, with optional motion overrides and Timing influence.
 - Each FSM checks AnyState then current-state conditions,
   looping ExitTime crossings, second-based crossfade, destination normalized offset and explicit self-transition setting.
@@ -73,7 +74,12 @@ Layer mixing and AvatarMask
 - Animation markers have no bone path, so bone/root masks do not suppress markers. An upper-body layer with RootMotionWeight=0 still emits its positive-weight clip events. State lifecycle notifications retain identity even when the layer weight is 0.
 - Layer playback APIs default to layer 0; invalid indices fail. Pause/Resume/Stop apply to the whole Animator, while Play/CrossFade/Seek and playback-state queries select one layer.
 
-Direct playback checks
+Sampling and direct playback checks
+- Configure Animation/Tests as a standalone CMake project and run CTest for Runtime.AnimationSampling. This checks resource identity, selective reload, sparse tracks, independent clocks, rotation endpoints, shared human rigs, reference-pose replacement and root stripping without a Runtime SDK or graphics device.
+- Each Runtime shares immutable bone indices, reference world poses and axes per validated Avatar. A changed animation resource invalidates derived layouts before any cached address can be reused. The sampled pose, retarget solution and IK goals remain local to each evaluation.
+- In frame timing, simulation/animator_visits counts live Animator evaluations, including paused instances. direct_clip_visits and animator_visits_with_avatar can overlap. An assigned Avatar does not imply retargeting on every sample.
+- The first simulation/events interval delivers animation records before LateUpdate. The second also includes weather, environment, scene_events and property_notifications. tail_animation_events measures only the second animation dispatch. Record counts describe queued batches before listener, lifetime and sequence checks.
+- Run RuntimeAnimationSamplingChecks --benchmark in Release to compare cache lookups, sampling and full overrides separately. The fixture uses 440 independent clocks, 48 bones each, six lookups per instance and 70 measured iterations after four warmups. Times are in milliseconds per batch and exclude scene traversal, pose writes and rendering.
 - Runtime.DirectClipPlayback checks shared sparse Clips, reordered Skeleton nodes, reimport and detached bindings. The regular regression test has no timing threshold.
 - Run RuntimeClipPlaybackChecks <Runtime SDK directory> --measure-crowd for an isolated workload of 500 independent Animators with 26 bones each and two shared Clips in reverse track order. The fixture warms up for 15 updates, then measures 100 Runtime updates at a fixed delta of 1/60 s. It reports elapsed milliseconds and a sum of animated world positions for comparing builds. Transform readback occurs outside the timed interval.
 

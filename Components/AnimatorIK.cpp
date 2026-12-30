@@ -41,14 +41,25 @@ AnimatorIKGoal AnimatorComponent::GetIKGoal(AvatarIKGoal goal)const{return goal<
 bool AnimatorComponent::SetLookAt(const AnimatorLookAt& value){if(!HumanMath::Finite(value.Position)||!Weight(value.Weight)||!Weight(value.BodyWeight)||!Weight(value.HeadWeight)||!Weight(value.EyesWeight)||!Weight(value.ClampWeight))return false;if(value.Weight>0){if(_Avatar.Guid.empty()){_Error="LookAt requires a Humanoid Avatar";return false;}if(!Ensure())return false;}_LookAt=value;if(!_DispatchIK&&!_Pose.empty()){if(!Ensure())return false;return ApplyPose();}return true;}
 void AnimatorComponent::ClearIKGoals(){for(auto& goal:_IKGoals)goal={};_LookAt={};if(!_DispatchIK&&!_Pose.empty()&&Ensure())ApplyPose();}
 bool AnimatorComponent::ApplyHumanIK(std::vector<TransformPose>& output,bool callbacks){
-    _IKAborted=false;if(!_AvatarData)return true;const auto indices=HumanMath::Indices(*_SkeletonData,*_AvatarData);
+    _IKAborted=false;if(!_AvatarData)return true;
     const HumanBone chains[4][3]={{HumanBone::LeftUpperLeg,HumanBone::LeftLowerLeg,HumanBone::LeftFoot},{HumanBone::RightUpperLeg,HumanBone::RightLowerLeg,HumanBone::RightFoot},{HumanBone::LeftUpperArm,HumanBone::LeftLowerArm,HumanBone::LeftHand},{HumanBone::RightUpperArm,HumanBone::RightLowerArm,HumanBone::RightHand}};
     for(std::uint32_t layer=0;layer<_Layers.size();++layer){if(!_ControllerData->Layers[layer].IKPass)continue;
         if(callbacks&&!Owner().DispatchAnimatorIK(*this,layer)){_IKAborted=true;return true;}
-        if(_LookAt.Weight>0){std::vector<TransformPose> reference;if(!World(*_SkeletonData,_AvatarData->ReferencePose,reference,_Error))return false;
-            for(const auto role:std::vector<std::pair<HumanBone,float>>{{HumanBone::Spine,_LookAt.BodyWeight},{HumanBone::Head,_LookAt.HeadWeight},{HumanBone::LeftEye,_LookAt.EyesWeight},{HumanBone::RightEye,_LookAt.EyesWeight}}){const int node=indices[unsigned(role.first)];if(node<0||role.second==0)continue;
+        if(_Generation!=Owner().GetAnimationResources().GetCachedGeneration()){_IKAborted=true;return true;}
+        bool active=_LookAt.Weight>0;
+        for(const auto& goal:_IKGoals)active|=goal.PositionWeight>0||goal.RotationWeight>0;
+        if(!active)continue;
+        // IK callbacks can replace the binding or the active animation. Borrow
+        // immutable rig data only after dispatch, for this layer's solve.
+        const auto* layout=Owner().GetAnimationResources().Layout(*_SkeletonData,*_AvatarData,_Error);
+        if(!layout)return false;
+        const auto& indices=layout->Nodes;
+        if(_LookAt.Weight>0){
+            const auto& reference=layout->ReferenceWorld;
+            const auto axis=layout->Axes[unsigned(HumanBone::Hips)];
+            const std::pair<HumanBone,float> roles[]={{HumanBone::Spine,_LookAt.BodyWeight},{HumanBone::Head,_LookAt.HeadWeight},{HumanBone::LeftEye,_LookAt.EyesWeight},{HumanBone::RightEye,_LookAt.EyesWeight}};
+            for(const auto role:roles){const int node=indices[unsigned(role.first)];if(node<0||role.second==0)continue;
                 std::vector<TransformPose> world;if(!World(*_SkeletonData,output,world,_Error))return false;
-                Quaternion axis;for(const auto& bone:_AvatarData->Bones)if(bone.Bone==HumanBone::Hips)axis=bone.Axis;
                 const auto forward=HumanMath::Rotate(HumanMath::Product(HumanMath::Product(world[node].Rotation,HumanMath::Inverse(reference[node].Rotation)),axis),{0,0,1});
                 Vector3 direction=_LookAt.Position-world[node].Position;if(!direction.TryNormalize(direction))continue;
                 Quaternion delta=HumanMath::Between(forward,direction);const float angle=2*std::acos(std::clamp(std::fabs(delta.W),0.f,1.f));const float limit=(1-_LookAt.ClampWeight)*3.14159265f;

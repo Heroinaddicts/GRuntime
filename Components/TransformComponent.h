@@ -5,7 +5,7 @@
 namespace GRuntime {
 class GameObjectState;
 class Runtime;
-class TransformComponent final : public BuiltinComponent<ITransformComponent> {
+class TransformComponent final : public BuiltinComponent<ITransformComponent>, public ILocalTransformWriter {
 public:
     explicit TransformComponent(IGameObject* owner);
     ~TransformComponent() override;
@@ -19,6 +19,7 @@ public:
     Mat4d GetLocalMatrix() const override;
     Mat4d GetWorldMatrix() const override;
     Mat4d GetPresentationWorldMatrix() const override;
+    bool TrySetLocalTRS(Vector3d position, Quaternion rotation, Vector3 scale) override;
     bool SetLocalMatrix(const Mat4d& value);
     // Evaluation changes the displayed pose, never the serialized authoring TRS.
     // Keep its actual rotation separately: signed/zero scale and root-motion
@@ -41,6 +42,8 @@ public:
     static bool GetCurrentWorldRotation(const IGameObject&,Mat4d& output,bool presentation);
 
 private:
+    friend class AnimatorComponent;
+    bool CommitEvaluatedPose(std::uint64_t animatorID,const Mat4d& matrix,Quaternion rotation,std::uint64_t* clipRenderRoot);
     static constexpr char TypeName[]="GRuntime.Transform";
     bool IsSceneRoot() const;
     void PrepareAuthoringChange();

@@ -146,10 +146,43 @@ static void CheckDistantRootMotion(GRuntime::IGRuntime& runtime) {
     }
     Check(runtime.DestroyScene(scene),"Cannot release distant root-motion scene");
 }
+static void CheckListenerReplacement(GRuntime::IGRuntime& runtime) {
+    auto* scene=runtime.CreateScene("Animation listener replacement");
+    auto c=Make(*scene);
+    Check(c.Animator->SetRootMotionMode(GRuntime::RootMotionMode::ApplyToObject)&&c.Animator->Play("Walk"),
+          c.Animator->GetLastError());
+    runtime.Update(0);
+    Listener first,replaced,last;
+    Check(runtime.RegisterListener(&first)&&runtime.RegisterListener(&replaced)&&runtime.RegisterListener(&last),
+          "Cannot register animation listeners");
+    bool registered=false,submitted=false;
+    first.EventAction=[&] {
+        runtime.UnregisterListener(&replaced);
+        registered=runtime.RegisterListener(&replaced);
+        throw std::runtime_error("Listener failed after replacing a subscription");
+    };
+    last.RootAction=[&] { submitted=c.Animator->ApplyRootMotionDelta({{.125f,0,0},{}}); };
+    runtime.Update(.8f);
+    Check(registered&&first.Events.size()==2&&last.Events.size()==2&&last.Events[0].Payload=="left"&&
+          last.Events[1].Payload=="right"&&replaced.Events.empty()&&!replaced.RootCalls&&
+          first.RootCalls==1&&last.RootCalls==1&&submitted&&Near(c.Object->GetTransform()->GetWorldMatrix()(0,3),10.125),
+          "Re-registration received an old batch, changed marker order or interrupted solved motion");
+    runtime.Update(.5f);
+    Check(replaced.Events.size()==1&&replaced.Events[0].LoopIndex==1&&replaced.RootCalls==1,
+          "Re-registered listener missed the next batch");
+    first.EventAction=[&] { c.Animator->Pause(); };
+    runtime.Update(.5f);
+    Check(!c.Animator->GetPlaybackState().Playing&&last.Events.size()==3&&replaced.Events.size()==1&&
+          first.RootCalls==2&&last.RootCalls==2&&replaced.RootCalls==1,
+          "Pause inside a marker callback did not cancel the remaining marker and root callbacks");
+    runtime.UnregisterListener(&first);runtime.UnregisterListener(&replaced);runtime.UnregisterListener(&last);
+    Check(runtime.DestroyScene(scene),"Cannot clean animation listener fixture");
+}
 int main(int argc,char** argv){
     if(argc!=2)return 2;auto* runtime=Export(argv[1]);if(!runtime)return 3;Resources resources;runtime->SetResourceProvider(&resources);
     try {
         CheckDistantRootMotion(*runtime);
+        CheckListenerReplacement(*runtime);
         auto* scene=runtime->CreateScene("Motion");auto c=Make(*scene);Listener listener;runtime->RegisterListener(&listener);
         Check(c.Animator->SetRootMotionMode(GRuntime::RootMotionMode::ApplyToObject),"Cannot enable root motion");
         Check(c.Animator->Play("Walk"),c.Animator->GetLastError());runtime->Update(0);listener.Changes=0;listener.Events.clear();

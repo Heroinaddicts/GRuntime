@@ -17,7 +17,7 @@ float ClipTime(double seconds,float duration,bool loop){
 }
 }
 
-bool AnimatorComponent::ApplyClipPlayback(AnimationClipPlaybackState& playback){
+bool AnimatorComponent::ApplyClipPlayback(AnimationClipPlaybackState& playback,bool scheduled){
     auto& runtime=Owner();
     if(!runtime.IsInScene(runtime.Find(_GameObject))){_Error="Animator is not attached to a live scene";return false;}
     // Resolve only the Clip and its skeleton profiles. A missing/invalid Controller
@@ -47,29 +47,42 @@ bool AnimatorComponent::ApplyClipPlayback(AnimationClipPlaybackState& playback){
     std::vector<Mat4d> matrices;
     const auto* animator=runtime.Find(_GameObject);
     if(!runtime.IsInScene(animator)){_Error="Animator is not attached to a live scene";return false;}
-    transforms.reserve(poses.size());applied.reserve(poses.size());matrices.reserve(poses.size());
+    // ResolvePoseNode reuses only the order of these IDs. Validate the live
+    // nodes and pose ownership on every sample, including paused playback.
+    const bool reuseIDs=CanReusePoseIDs(*skeleton);
+    const auto ownerID=animator->ID;
+    bool includesOwner=false;
+    transforms.reserve(poses.size());matrices.reserve(poses.size());
+    if(!reuseIDs)applied.reserve(poses.size());
     for(std::size_t i=0;i<poses.size();++i){
-        auto* node=ResolvePoseNode(*animator,*skeleton,i);
+        auto* node=ResolvePoseNode(*animator,*skeleton,i,reuseIDs);
         if(!node){_Error="Animator skeleton node is missing: "+skeleton->Nodes[i].Path;return false;}
         auto* transform=node->BuiltinTransform;
-        if(!transform||!transform->CanSetEvaluatedPose(animator->ID)){_Error="Skeleton pose is owned by another Animator";return false;}
-        const auto matrix=RuntimeMath::ComposeTRSd(poses[i].Position,poses[i].Rotation,poses[i].Scale);
-        if(!RuntimeMath::IsFinite(matrix)){_Error="Clip pose matrix is not finite";return false;}
-        transforms.push_back(transform);applied.push_back(node->ID);matrices.push_back(matrix);
+        if(!transform||!transform->CanSetEvaluatedPose(ownerID)){_Error="Skeleton pose is owned by another Animator";return false;}
+        // ComposeTRSd validates both TRS inputs and the resulting matrix.
+        matrices.push_back(RuntimeMath::ComposeTRSd(poses[i].Position,poses[i].Rotation,poses[i].Scale));
+        transforms.push_back(transform);
+        if(!reuseIDs)applied.push_back(node->ID);
+        if(node->ID==ownerID)includesOwner=true;
     }
     // Validation above is complete before mutating any bone, so a failed Clip
     // switch leaves the last valid pose and playback state intact.
-    if(_Applied!=applied){
+    if(!reuseIDs&&_Applied!=applied){
         const std::set<std::uint64_t> retained(applied.begin(),applied.end());
         for(auto id:_Applied)if(!retained.count(id)){
             auto* object=Owner().QueryGameObject(id);
             if(object)if(auto* transform=dynamic_cast<TransformComponent*>(object->GetTransform()))transform->ClearEvaluatedPose(_GameObject->GetInstanceID());
         }
     }
-    if(std::find(applied.begin(),applied.end(),_GameObject->GetInstanceID())==applied.end())
-        if(auto* transform=dynamic_cast<TransformComponent*>(_GameObject->GetTransform()))transform->ClearEvaluatedPose(_GameObject->GetInstanceID());
-    for(std::size_t i=0;i<transforms.size();++i)transforms[i]->SetEvaluatedPose(_GameObject->GetInstanceID(),matrices[i],poses[i].Rotation);
-    _Applied=std::move(applied);_AppliedGeneration=resources.GetCachedGeneration();_RootMotionDelta={};_Error.clear();return true;
+    if(!includesOwner&&animator->BuiltinTransform)animator->BuiltinTransform->ClearEvaluatedPose(ownerID);
+    // Only the scheduled, already bound clip can share a render root. Keep
+    // explicit operations, rebinding and any earlier cleanup independent.
+    std::uint64_t renderRoot=0;
+    auto* coverage=scheduled&&reuseIDs?&renderRoot:nullptr;
+    for(std::size_t i=0;i<transforms.size();++i)
+        if(!transforms[i]->CommitEvaluatedPose(ownerID,matrices[i],poses[i].Rotation,coverage))renderRoot=0;
+    if(!reuseIDs)_Applied=std::move(applied);
+    _AppliedGeneration=resources.GetCachedGeneration();_RootMotionDelta={};_Error.clear();return true;
 }
 
 bool AnimatorComponent::PlayClip(const ResourceReference& clip,float seconds,float speed,bool loop){
@@ -131,7 +144,7 @@ void AnimatorComponent::UpdateClipPlayback(float delta){
         next.Time=ClipTime(seconds,next.Duration,next.Loop);
         if(!next.Loop&&seconds>=next.Duration)next.Playing=false;
     }
-    if(ApplyClipPlayback(next)){
+    if(ApplyClipPlayback(next,true)){
         if(next.Time!=_ClipPlayback.Time||next.Playing!=_ClipPlayback.Playing)PlaybackChanged();
         _ClipPlayback=next;return;
     }

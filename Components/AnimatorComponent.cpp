@@ -78,17 +78,15 @@ GameObjectState* AnimatorComponent::ResolveBoundNode(const GameObjectState& anim
     auto* node=animator.Owner.Find(_Bindings[cursor++].ObjectID);
     return animator.Owner.IsInScene(node)&&node->SceneOwner==animator.SceneOwner?node:nullptr;
 }
-GameObjectState* AnimatorComponent::ResolvePoseNode(const GameObjectState& animator,const SkeletonData& skeleton,std::size_t index)const{
+bool AnimatorComponent::CanReusePoseIDs(const SkeletonData& skeleton)const{
     // Only reuse the order of IDs. Rebinding clears _Applied, reimport can
     // reorder the skeleton, and a live ID can move to another scene.
+    return _Applied.size()==skeleton.Nodes.size()&&_AppliedGeneration==Owner().GetAnimationResources().GetCachedGeneration();
+}
+GameObjectState* AnimatorComponent::ResolvePoseNode(const GameObjectState& animator,const SkeletonData& skeleton,std::size_t index,bool reuseIDs)const{
+    if(!reuseIDs)return ResolveBoundNode(animator,skeleton.Nodes[index].Path,index);
     auto& runtime=animator.Owner;
-    std::uint64_t id=0;
-    if(_Applied.size()==skeleton.Nodes.size()&&_AppliedGeneration==runtime.GetAnimationResources().GetCachedGeneration()){
-        id=_Applied[index];
-    }else{
-        return ResolveBoundNode(animator,skeleton.Nodes[index].Path,index);
-    }
-    auto* state=runtime.Find(id);
+    auto* state=runtime.Find(_Applied[index]);
     return runtime.IsInScene(state)&&state->SceneOwner==animator.SceneOwner?state:nullptr;
 }
 bool AnimatorComponent::Ensure(){

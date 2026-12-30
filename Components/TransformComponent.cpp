@@ -4,6 +4,7 @@
 #include "GameObject.h"
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <limits>
 #include <optional>
 #include <vector>
@@ -126,6 +127,11 @@ bool TransformComponent::GetCurrentWorldRotation(const IGameObject& object,Mat4d
 }
 
 bool TransformComponent::SetEvaluatedPose(std::uint64_t animatorID,const Mat4d& matrix,Quaternion rotation) {
+    return CommitEvaluatedPose(animatorID,matrix,rotation,nullptr);
+}
+
+bool TransformComponent::CommitEvaluatedPose(std::uint64_t animatorID,const Mat4d& matrix,Quaternion rotation,
+                                              std::uint64_t* clipRenderRoot) {
     Quaternion unit;
     if(!animatorID || IsSceneRoot() || (_HasPhysicsPose&&_PhysicsDynamic) || !RuntimeMath::IsFinite(matrix) ||
        (_PoseOwner && _PoseOwner!=animatorID) || !UnitRotation(rotation,unit)) return false;
@@ -133,8 +139,13 @@ bool TransformComponent::SetEvaluatedPose(std::uint64_t animatorID,const Mat4d& 
         unit.Z!=_EvaluatedRotation.Z || unit.W!=_EvaluatedRotation.W;
     for(unsigned index=0;index<16&&!changed;++index)changed=_EvaluatedMatrix.Data[index]!=matrix.Data[index];
     _EvaluatedMatrix=matrix;_EvaluatedRotation=unit;_PoseOwner=animatorID;
+    // A presentation reset can publish a separate transform change.
+    if(clipRenderRoot&&(_HasPresentationPhysicsWorld||_HasPhysicsPose)) {
+        *clipRenderRoot=0;
+        clipRenderRoot=nullptr;
+    }
     SetPresentationPhysicsPose(nullptr);
-    if(changed){InvalidateLocalMatrix();NotifyRuntimePropertiesChanged(_OwnerState);}
+    if(changed){InvalidateLocalMatrix();NotifyRuntimePropertiesChanged(_OwnerState,true,clipRenderRoot);}
     return true;
 }
 void TransformComponent::ClearEvaluatedPose(std::uint64_t animatorID) {if(_PoseOwner==animatorID){_PoseOwner=0;InvalidateLocalMatrix();NotifyRuntimePropertiesChanged(_OwnerState);}}
@@ -229,6 +240,29 @@ Mat4d TransformComponent::GetPresentationWorldMatrix() const {
     return _PresentationCache->World;
 }
 
+bool TransformComponent::TrySetLocalTRS(Vector3d position, Quaternion rotation, Vector3 scale) {
+    Quaternion unit;
+    if(IsSceneRoot()||!RuntimeMath::IsFinite(position)||!RuntimeMath::IsFinite(scale)||!UnitRotation(rotation,unit))
+        return false;
+
+    // Compare against the same pose as the individual setters before taking
+    // ownership from physics. Keep signed zeros in unchanged channels.
+    const auto current=GetLocalRotation();
+    const bool move=position!=GetLocalPosition();
+    const bool rotate=unit.X!=current.X||unit.Y!=current.Y||unit.Z!=current.Z||unit.W!=current.W;
+    const bool resize=scale.X!=_Scale.X||scale.Y!=_Scale.Y||scale.Z!=_Scale.Z;
+    if(!move&&!rotate&&!resize)return true;
+
+    PrepareAuthoringChange();
+    if(move)_Position=position;
+    if(rotate)_Rotation=unit;
+    if(resize)_Scale=scale;
+    InvalidateLocalMatrix();
+    ++_AuthoringRevision;
+    NotifyAuthoringChange();
+    return true;
+}
+
 bool TransformComponent::SetLocalMatrix(const Mat4d& value) {
     if (IsSceneRoot()) return false;
     Vector3d position; Vector3 scale;
@@ -254,10 +288,21 @@ void TransformComponent::PrepareAuthoringChange() {
     _HasPhysicsPose=false;
 }
 bool TransformComponent::SetPhysicsPose(const Mat4d& local,bool dynamic) {
-    Vector3d position; Vector3 scale;Quaternion rotation;
-    if(IsSceneRoot()||!RuntimeMath::TryDecomposeTRS(local,position,rotation,scale))return false;
+    if(IsSceneRoot())return false;
+    // Only a previously decomposed physics pose supplies a validated basis.
+    // Compare complete columns, including signed zeros and the affine bottom row.
+    const bool sameBasis=_HasPhysicsPose&&!std::memcmp(local.Data,_PhysicsMatrix.Data,12*sizeof(double));
+    Vector3d position;Quaternion rotation;
+    if(sameBasis) {
+        position={local(0,3),local(1,3),local(2,3)};
+        if(local(3,3)!=1.0||!RuntimeMath::IsFinite(position))return false;
+        rotation=_PhysicsRotation;
+    } else {
+        Vector3 scale;
+        if(!RuntimeMath::TryDecomposeTRS(local,position,rotation,scale))return false;
+    }
     bool changed=!_HasPhysicsPose||_PhysicsDynamic!=dynamic;
-    for(unsigned index=0;index<16&&!changed;++index)changed=_PhysicsMatrix.Data[index]!=local.Data[index];
+    for(unsigned index=sameBasis?12:0;index<16&&!changed;++index)changed=_PhysicsMatrix.Data[index]!=local.Data[index];
     _PhysicsPosition=position;_PhysicsRotation=rotation;_PhysicsMatrix=local;
     _HasPhysicsPose=true;_PhysicsDynamic=dynamic;
     if(changed){InvalidateLocalMatrix();NotifyRuntimePropertiesChanged(_OwnerState);}

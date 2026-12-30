@@ -33,8 +33,8 @@ namespace GRuntime {
     inline constexpr std::uint32_t SceneDocumentVersion = 2;
     struct AnimationNotification;
     struct RootMotionNotification;
-    class IRuntimeRenderer;
-    class IRuntimeViewport;
+    class GRUNTIME_PUBLIC_TYPE IRuntimeRenderer;
+    class GRUNTIME_PUBLIC_TYPE IRuntimeViewport;
     struct NativeWindow;
     class IRuntimeResourceProvider;
     struct MeshCollisionBakeInput;
@@ -319,6 +319,14 @@ namespace GRuntime {
         }
     };
 
+    // 可选的本地变换写入能力，生命周期与实现它的组件一致。
+    class GRUNTIME_PUBLIC_TYPE ILocalTransformWriter {
+    public:
+        virtual ~ILocalTransformWriter() = default;
+        // 所属对象线程一次提交本地 TRS。失败不写入，成功且未变时不通知。
+        virtual bool TrySetLocalTRS(Vector3d position, Quaternion rotation, Vector3 scale) = 0;
+    };
+
     class GRUNTIME_PUBLIC_TYPE ITransformComponent : public IComponent {
     public:
         virtual Vector3d GetLocalPosition() const = 0; // 米。
@@ -334,6 +342,11 @@ namespace GRuntime {
         // Display pose, including any interpolated Rigidbody ancestor. Physics
         // and gameplay queries continue to use GetWorldMatrix().
         virtual Mat4d GetPresentationWorldMatrix() const { return GetWorldMatrix(); }
+        // 未实现可选扩展时返回 false，不逐项写入。内置变换实际改变时只通知一次。
+        bool SetLocalTRS(Vector3d position, Quaternion rotation, Vector3 scale) {
+            auto* writer = dynamic_cast<ILocalTransformWriter*>(this);
+            return writer && writer->TrySetLocalTRS(position, rotation, scale);
+        }
     protected:
         using IComponent::IComponent;
     };

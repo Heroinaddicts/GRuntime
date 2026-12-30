@@ -79,11 +79,16 @@ void Runtime::TickComponentPhase(std::vector<FrameComponent>& batch,std::uint8_t
 }
 void Runtime::TickAnimationPhase(std::vector<FrameComponent>& batch,float delta) {
     RuntimeOperation operation(*this);
+    std::size_t visits=0,direct=0,withAvatar=0;
     for(auto& record:batch) {
         if(!record.Animation)continue;
         auto* component=ResolveFrameComponent(record);if(!component){record.Skipped=true;continue;}
         const auto constructionDepth=_ConstructionDepth;
-        try {static_cast<AnimatorComponent*>(component)->Evaluate(delta);}
+        auto* animator=static_cast<AnimatorComponent*>(component);
+        ++visits;
+        if(animator->_ClipPlayback.Active)++direct;
+        if(!animator->_Avatar.Guid.empty())++withAvatar;
+        try {animator->Evaluate(delta);}
         catch(const std::exception& exception) {
             record.Skipped=true;
             if(auto* node=Find(record.ObjectID))NotifyInitializationError(*node,*component,exception.what());
@@ -93,14 +98,24 @@ void Runtime::TickAnimationPhase(std::vector<FrameComponent>& batch,float delta)
         }
         RecoverCallbackConstruction(record,*component,constructionDepth);
     }
+    GAMESPROUT_FRAME_COUNT(Runtime, "simulation/animator_visits", visits);
+    GAMESPROUT_FRAME_COUNT(Runtime, "simulation/direct_clip_visits", direct);
+    GAMESPROUT_FRAME_COUNT(Runtime, "simulation/animator_visits_with_avatar", withAvatar);
 }
 void Runtime::FinishTickNotifications() {
     const auto throughEnvironmentEvent=_EnvironmentEventSequence;
     DispatchWeatherEvents();
     DispatchEnvironmentEvents(throughEnvironmentEvent);
-    DispatchEvents();
-    RefreshObservedScriptProperties();
-    DispatchObjectPropertyChanges();
+    GAMESPROUT_FRAME_COUNT(Runtime, "simulation/scene_event_records", _Events.size());
+    {
+        GAMESPROUT_FRAME_SCOPE(Runtime, "simulation/scene_events");
+        DispatchEvents();
+    }
+    {
+        GAMESPROUT_FRAME_SCOPE(Runtime, "simulation/property_notifications");
+        RefreshObservedScriptProperties();
+        DispatchObjectPropertyChanges();
+    }
 }
 void Runtime::AdvanceFrame(float deltaSeconds,std::uint32_t fixedStepCount,float fixedDeltaSeconds) {
     AdvanceFrameInternal(deltaSeconds,fixedStepCount,fixedDeltaSeconds,1.0f,true);
@@ -154,6 +169,7 @@ void Runtime::AdvanceFrameInternal(float deltaSeconds,std::uint32_t fixedStepCou
     // other LateUpdate consumers observe this frame's final animated pose.
     {
         GAMESPROUT_FRAME_SCOPE(Runtime, "simulation/events");
+        GAMESPROUT_FRAME_COUNT(Runtime, "simulation/animation_event_records", _AnimationEvents.size());
         DispatchAnimationEvents();
     }
     {
@@ -171,7 +187,11 @@ void Runtime::AdvanceFrameInternal(float deltaSeconds,std::uint32_t fixedStepCou
     // further fixed batch before the host renders; never drain recursively.
     {
         GAMESPROUT_FRAME_SCOPE(Runtime, "simulation/events");
-        DispatchAnimationEvents();
+        GAMESPROUT_FRAME_COUNT(Runtime, "simulation/tail_animation_event_records", _AnimationEvents.size());
+        {
+            GAMESPROUT_FRAME_SCOPE(Runtime, "simulation/tail_animation_events");
+            DispatchAnimationEvents();
+        }
         FinishTickNotifications();
     }
 }

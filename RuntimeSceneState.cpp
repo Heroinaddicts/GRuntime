@@ -174,8 +174,10 @@ bool Runtime::RemapSceneComponentReferences(SceneComponentState& state,const Sce
     try {
         auto components=ValidatedComponents({&state,1},"Component");
         auto& data=components[0];
+        bool mapperCalled=false;
         VisitAnimationTargets(data,[&](Json::Value& field){
             const auto id=field.asUInt64();if(!id)return;
+            mapperCalled=true;
             const auto mapped=mapper(SceneReferenceKind::ObjectID,id);
             if(!mapped)throw std::runtime_error("Missing required animation target "+std::to_string(id));
             field=Json::UInt64(mapped);
@@ -185,6 +187,7 @@ bool Runtime::RemapSceneComponentReferences(SceneComponentState& state,const Sce
             auto& slot=field["Value"];
             // Assigned scene root is the reserved FileID 0, distinct from null.
             if(!component&&!slot[key].asUInt64())return;
+            mapperCalled=true;
             const auto mapped=mapper(component?SceneReferenceKind::ComponentFileID:SceneReferenceKind::ObjectFileID,
                                      slot[key].asUInt64());
             if(mapped)slot[key]=Json::UInt64(mapped);
@@ -192,6 +195,9 @@ bool Runtime::RemapSceneComponentReferences(SceneComponentState& state,const Sce
         });
         SceneComponentState next{state.Type,state.FileID};
         if(!ObjectDocumentBinary::Encode(data,next.Data))throw std::runtime_error("Cannot encode remapped component");
+        // Decode accepts unsorted object members. Only identical encoded bytes
+        // carry the first validation through without changing order or number tags.
+        if(!mapperCalled&&next.Data==state.Data)return true;
         // Remapping may have collapsed two unique targets into one.
         ValidatedComponents({&next,1},"Component");
         state.Data.swap(next.Data);

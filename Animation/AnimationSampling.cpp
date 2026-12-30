@@ -9,13 +9,16 @@
 namespace GRuntime::AnimationSampling {
 namespace {
 bool Fail(std::string& error,const char* message){error=message;return false;}
-bool ValidPose(const TransformPose& p) {Quaternion q;return RuntimeMath::IsFinite(p.Position)&&RuntimeMath::IsFinite(p.Scale)&&p.Rotation.TryNormalize(q);}
+bool ValidPose(const TransformPose& p,Quaternion& rotation) {
+    return RuntimeMath::IsFinite(p.Position)&&RuntimeMath::IsFinite(p.Scale)&&p.Rotation.TryNormalize(rotation);
+}
 }
 bool Validate(const SkeletonData& data,std::string& error) {
     if(data.Nodes.empty()||data.Nodes.size()>100000)return Fail(error,"Skeleton node count is invalid");
     std::set<std::string> paths;
     for(std::size_t i=0;i<data.Nodes.size();++i){const auto& n=data.Nodes[i];
-        if(n.Path.empty()||!paths.insert(n.Path).second||!ValidPose(n.Transform)||n.Parent < -1 || n.Parent>=std::int64_t(data.Nodes.size()))return Fail(error,"Invalid skeleton node, path or transform");
+        Quaternion rotation;
+        if(n.Path.empty()||!paths.insert(n.Path).second||!ValidPose(n.Transform,rotation)||n.Parent < -1 || n.Parent>=std::int64_t(data.Nodes.size()))return Fail(error,"Invalid skeleton node, path or transform");
     }
     // Linear, iterative cycle check; deep imported skeletons never recurse or rescan ancestors.
     std::vector<std::uint8_t> colors(data.Nodes.size(),0);
@@ -27,12 +30,17 @@ bool Validate(const SkeletonData& data,std::string& error) {
     }
     return true;
 }
-bool Validate(const AnimationClipData& data,std::string& error) {
+bool PrepareClip(AnimationClipData& data,std::string& error) {
     if(!std::isfinite(data.Duration)||data.Duration<0||!std::isfinite(data.SampleRate)||data.SampleRate<=0||data.Tracks.empty()||data.Tracks.size()>100000||data.Frames.empty()||data.Frames.size()>1000001)return Fail(error,"AnimationClip dimensions are invalid");
     std::set<std::string> paths;for(const auto& path:data.Tracks)if(path.empty()||!paths.insert(path).second)return Fail(error,"AnimationClip has duplicate or empty track paths");
     float previous=-1;
-    for(const auto& frame:data.Frames){if(!std::isfinite(frame.Time)||frame.Time<0||frame.Time>data.Duration+1e-4f||frame.Time<=previous||frame.Poses.size()!=data.Tracks.size())return Fail(error,"AnimationClip frame layout or time is invalid");
-        for(const auto& pose:frame.Poses)if(!ValidPose(pose))return Fail(error,"AnimationClip contains an invalid pose");previous=frame.Time;
+    for(auto& frame:data.Frames){if(!std::isfinite(frame.Time)||frame.Time<0||frame.Time>data.Duration+1e-4f||frame.Time<=previous||frame.Poses.size()!=data.Tracks.size())return Fail(error,"AnimationClip frame layout or time is invalid");
+        for(auto& pose:frame.Poses) {
+            Quaternion rotation;
+            if(!ValidPose(pose,rotation))return Fail(error,"AnimationClip contains an invalid pose");
+            pose.Rotation=rotation;
+        }
+        previous=frame.Time;
     }
     if(data.Frames.front().Time!=0||std::fabs(data.Frames.back().Time-data.Duration)>1e-4f)return Fail(error,"AnimationClip samples must include both time endpoints");
     if(!data.RootMotion.empty()) {
@@ -81,14 +89,34 @@ bool Validate(const AnimatorControllerData& input,std::string& error) {
     }
     }return true;
 }
-TransformPose Blend(const TransformPose& a,const TransformPose& b,float weight) {
-    const float w=std::clamp(weight,0.f,1.f);TransformPose result;
-    result.Position=a.Position*(1-w)+b.Position*w;result.Scale=a.Scale*(1-w)+b.Scale*w;
-    Quaternion qa,qb;a.Rotation.TryNormalize(qa);b.Rotation.TryNormalize(qb);
+namespace {
+Quaternion UnitRotation(const Quaternion& q) {
+    // Identity rest poses and constant tracks need no rescaling. Keep the
+    // original component signs, including negative identity.
+    if(q.X==0&&q.Y==0&&q.Z==0&&std::fabs(q.W)==1)return q;
+    Quaternion unit;
+    q.TryNormalize(unit);
+    return unit;
+}
+TransformPose BlendUnit(const TransformPose& a,const TransformPose& b,Quaternion qa,Quaternion qb,float w) {
     float dot=qa.X*qb.X+qa.Y*qb.Y+qa.Z*qb.Z+qa.W*qb.W;if(dot<0){qb={-qb.X,-qb.Y,-qb.Z,-qb.W};dot=-dot;}
+    TransformPose result;
+    result.Position=a.Position*(1-w)+b.Position*w;result.Scale=a.Scale*(1-w)+b.Scale*w;
     float left=1-w,right=w;
-    if(dot<0.9995f){const float angle=std::acos(std::clamp(dot,-1.f,1.f)),inv=1/std::sin(angle);left=std::sin((1-w)*angle)*inv;right=std::sin(w*angle)*inv;}
-    Quaternion q{qa.X*left+qb.X*right,qa.Y*left+qb.Y*right,qa.Z*left+qb.Z*right,qa.W*left+qb.W*right};q.TryNormalize(result.Rotation);return result;
+    if(dot<0.9995f) {
+        const float angle=std::acos(std::clamp(dot,-1.f,1.f)),sine=std::sin(angle),inv=1/sine;
+        // Reuse sin(angle) at the endpoints, but preserve the rounding of
+        // sine * inv and normalization. The next layer may be 180 degrees away.
+        if(w==1)right=sine*inv;
+        else if(w==0)left=sine*inv;
+        else {left=std::sin((1-w)*angle)*inv;right=std::sin(w*angle)*inv;}
+    }
+    result.Rotation=UnitRotation({qa.X*left+qb.X*right,qa.Y*left+qb.Y*right,qa.Z*left+qb.Z*right,qa.W*left+qb.W*right});
+    return result;
+}
+}
+TransformPose Blend(const TransformPose& a,const TransformPose& b,float weight) {
+    return BlendUnit(a,b,UnitRotation(a.Rotation),UnitRotation(b.Rotation),std::clamp(weight,0.f,1.f));
 }
 void BlendContributions(std::vector<TransformPose>& poses,std::vector<float>& coverage,
     const std::vector<TransformPose>& other,const std::vector<float>& otherCoverage,float weight){
@@ -108,7 +136,7 @@ bool Sample(AnimationResources& resources,const AnimationClipData& clip,const Sk
     auto upper=std::upper_bound(clip.Frames.begin(),clip.Frames.end(),time,[](double value,const AnimationFrame& frame){return value<frame.Time;});
     const AnimationFrame& b=upper==clip.Frames.end()?clip.Frames.back():*upper;
     const AnimationFrame& a=upper==clip.Frames.begin()?b:*(upper-1);
-    const float factor=b.Time>a.Time?float((time-a.Time)/(b.Time-a.Time)):0;
+    const float factor=b.Time>a.Time?std::clamp(float((time-a.Time)/(b.Time-a.Time)),0.f,1.f):0.f;
     const auto count=skeleton.Nodes.size();
     output.resize(count);
     if(coverage)coverage->assign(count,0);
@@ -116,7 +144,9 @@ bool Sample(AnimationResources& resources,const AnimationClipData& clip,const Sk
         for(std::size_t i=0;i<count;++i)output[i]=skeleton.Nodes[i].Transform;
     for(std::size_t i=0;i<nodes->size();++i) {
         const auto node=(*nodes)[i];
-        output[node]=Blend(a.Poses[i],b.Poses[i],factor);
+        const auto& from=a.Poses[i];
+        const auto& to=b.Poses[i];
+        output[node]=BlendUnit(from,to,from.Rotation,to.Rotation,factor);
         if(coverage)(*coverage)[node]=1;
     }
     return true;
