@@ -1,4 +1,5 @@
 #include "../Renderer/RuntimeFrustum.h"
+#include "../Renderer/RuntimeLightFrustum.h"
 #include "Math/Projection.h"
 #include "Math/TransformMath.h"
 #include <iostream>
@@ -47,6 +48,18 @@ bool ReferenceIntersects(const Mat4& viewProjection,Vector3 minimum,Vector3 maxi
 int main(){
     try {
         Mat4 perspective;Check(TryMakePerspective(Pi*.5f,1,1,10,perspective),"Cannot build perspective fixture");
+        const LightFrustum lights(perspective);
+        Check(lights.Intersects({0,0,.1f},1.11f)&&!lights.Intersects({0,0,.1f},1.f),
+              "Light sphere crossing the eye and near plane was classified by centre");
+        Check(lights.Intersects({0,0,-11},1)&&!lights.Intersects({0,0,-11.1f},1),
+              "Light sphere tangent to the far plane was dropped");
+        Check(lights.Intersects({4.4f,0,-3},1)&&!lights.Intersects({4.5f,0,-3},1),
+              "Side plane must use the sphere support along its actual normal");
+        Mat4 tilted;Check(TryMakeOrthographic(4,1,0,20,tilted),"Cannot build tilted light fixture");
+        tilted(2,1)=.1f;
+        const LightFrustum mirror(tilted);
+        Check(mirror.Intersects({0,1,-1},.5f)&&!mirror.Intersects({0,1,-1},.4f),
+              "Oblique mirror near plane ignored the light sphere radius");
         Check(Visible(perspective,{0,0,-3}),"A centered box was culled");
         Check(!Visible(perspective,{0,0,3}),"A box behind the camera was retained");
         Check(!Visible(perspective,{0,0,-.2f},{.05f,.05f,.05f}),"Zero-to-one near plane was treated as minus-one-to-one");

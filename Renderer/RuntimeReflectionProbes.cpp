@@ -25,7 +25,7 @@ void Renderer::PrepareReflectionProbes(const FrameView& view,const EnvironmentLi
                 object.ReflectionProbeGeneration=_ReflectionProbeGeneration;
                 object.ReflectionProbeFrame=_Frame;
                 object.ReflectionProbeIndex=0;
-                const auto bounds=LocalLightObjectBounds(object,*draw.Mesh);
+                const auto bounds=DrawBounds(object,*draw.Mesh);
                 const auto layer=std::uint32_t{1}<<object.Layer;
                 const ReflectionProbeSettings* selected=nullptr;
                 bool selectedContainsCenter=false;

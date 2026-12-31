@@ -194,6 +194,26 @@ void Renderer::PredictMaterialTextures(Material& material) {
         material.TexturePredictionDeferred=_ResourceCache.RetryMaterialPredictions=true;
 }
 
+bool Renderer::ShadowMasksInFlight() const {
+    if(!_TexturePrefetchEnabled)return false;
+    const auto& cache=_ResourceCache;
+    // Publication in a sibling viewport, failure, cancellation, or a new
+    // revision must all make the next shadow pass resolve the material again.
+    // Inspect active requests without requeuing or synchronously loading any.
+    for(const auto& mask:_PendingShadowMasks) {
+        const ResourceKey key(mask);
+        if(_Textures.contains(key)||cache.TexturePrefetchFailures.contains(key))return false;
+        const auto revision=_Resources.GetResourceRevision(mask);
+        const auto same=[&](const auto& request) {
+            return request.Reference==mask&&request.Revision==revision&&!request.Source.ArtifactBytes;
+        };
+        if(cache.TextureReading&&same(*cache.TextureReading))continue;
+        if(cache.TextureUploading&&same(cache.TextureUploading->Request))continue;
+        if(!std::any_of(cache.TextureRequests.begin(),cache.TextureRequests.end(),same))return false;
+    }
+    return true;
+}
+
 void Renderer::BeginTexturePrefetchFrame(bool enabled) {
     auto& cache=_ResourceCache;
     if(_TexturePrefetchEnabled!=enabled)_PreparedKnown=false;

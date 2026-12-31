@@ -225,7 +225,6 @@ void Renderer::PrepareVegetationCells(const RenderFrustum::Frustum& frustum,Worl
                 if(draw.WindPadding==padding)continue;
                 draw.WindPadding=padding;
                 draw.CullBoxKnown=false;
-                draw.LocalLightGeneration=0;
                 draw.ReflectionProbeGeneration=0;
             }
             cell.BoundsWindStrength=_VegetationEffects.WindStrength;

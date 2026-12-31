@@ -81,6 +81,8 @@ struct RenderMeshPreview {
     std::shared_ptr<const MeshRenderData> Mesh;
 };
 
+enum class ClusterDebugView { None, LightCount, DepthSlice, HiZ, SceneDepth, Tile, LightBudget, ShadowAtlas, Overdraw };
+
 struct RenderView {
     IScene* Scene = nullptr;
     RenderCamera Camera;
@@ -132,6 +134,8 @@ struct RenderView {
     bool EnableReflectionProbes = true;
     // Borrowed during Render. Geometry is cached per renderer and revision.
     std::span<const RenderMeshPreview> MeshPreviews;
+    ClusterDebugView ClusterDebug = ClusterDebugView::None;
+    std::uint32_t DebugHiZLevel = 0; // Zero selects the first 2x2 reduction. Clamped to the last level.
 };
 
 struct SceneRaycastHit {
@@ -204,6 +208,42 @@ struct RenderStatistics {
     // Unique plants contributing a visible main-camera color section.
     // Multiple prefab parts and material sections count once per plant.
     std::uint32_t VisibleVegetationInstances = 0;
+    // Main view only. Color draw counts exclude the separate depth pass.
+    std::uint32_t LocalLightCount = 0, ClusterTilesX = 0, ClusterTilesY = 0, ClusterDepthSlices = 0;
+    // Derived reductions only. The full-resolution prepass D32 is the source.
+    std::uint32_t HiZLevels = 0, ClusterDispatches = 0, DepthPrepassDrawCalls = 0;
+    std::uint64_t ClusterMaskBytes = 0;
+    ClusterDebugView AppliedClusterDebug = ClusterDebugView::None;
+    // LocalLightCount counts the active scene lights before view culling.
+    std::uint32_t ClusterLightCount = 0; // Local lights submitted to this view's GPU grid.
+    std::uint64_t ClusterLightUploadBytes = 0; // Includes the light table header. Zero without upload.
+};
+
+enum class GpuTimingState { Disabled, Unsupported, Pending, Ready, Failed };
+
+// Segments counts measured native pass segments. A zero duration is valid
+// when Segments is nonzero. Unmarked work and presentation are not included.
+struct GpuPassTiming {
+    std::uint64_t Nanoseconds = 0;
+    std::uint32_t Segments = 0;
+};
+struct GpuFrameTiming {
+    std::uint64_t SampleId = 0; // Monotonic within this viewport, not a CPU frame number.
+    std::uint32_t Width = 0, Height = 0; // Output extent of the measured submission.
+    GpuPassTiming DirectionalShadow, SpotShadow, DepthPrepass, HiZ, LightCulling;
+    GpuPassTiming Forward, Reflection, Display, Diagnostics;
+};
+
+// Optional viewport extension, discovered by dynamic_cast. Owner thread
+// only, outside Render and Runtime callbacks. Disabled by default. Disabling
+// discards pending queries and the last sample. Sampling never waits for GPU.
+class GRUNTIME_PUBLIC_TYPE IRuntimeGpuTiming {
+public:
+    virtual ~IRuntimeGpuTiming() = default;
+    virtual void SetGpuTimingEnabled(bool enabled) = 0;
+    // Ready returns the most recent completed submission, possibly older than
+    // the displayed image. All other states clear out. Safe after the last draw.
+    virtual GpuTimingState PollGpuTiming(GpuFrameTiming& out) = 0;
 };
 
 class GRUNTIME_PUBLIC_TYPE IRuntimeRenderer {

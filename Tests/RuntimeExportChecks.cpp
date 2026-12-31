@@ -8,6 +8,8 @@ static_assert(GRuntime::RuntimeABIVersion >= 11, "Animator operation observation
 static_assert(GRuntime::ScriptModuleABIVersion >= 21, "Animator state layout requires module ABI 21");
 static_assert(GRuntime::RuntimeABIVersion >= 12 && GRuntime::ScriptModuleABIVersion >= 22,
     "RuntimeProjectSettings::SimulationHz must be initialized by both hosts and script modules");
+static_assert(GRuntime::RuntimeABIVersion >= 13 && GRuntime::ScriptModuleABIVersion >= 23,
+    "Hosts and script modules must agree on the ForwardPlus view, statistics and prepared Shader layouts");
 static_assert(std::is_same_v<decltype(&GRuntime::IGRuntime::RegisterAnimatorOperationObserver),
     bool (GRuntime::IGRuntime::*)(GRuntime::IRuntimeAnimatorOperationObserver*)>);
 

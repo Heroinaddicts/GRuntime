@@ -22,7 +22,8 @@ def generate(shadercross, source, output_header, entries, mapped_lit):
             # One source contains several entry points. Keep only resources used
             # by that entry; retaining a fragment binding in a vertex module
             # violates SDL's stage-specific descriptor conventions.
-            command = [shadercross, source, "-s", "HLSL", "-d", "SPIRV", "-t", stage, "-e", entry,
+            input_file = source.with_name("ClusterDebug.hlsl") if entry == "ClusterDebugFragment" else source
+            command = [shadercross, input_file, "-s", "HLSL", "-d", "SPIRV", "-t", stage, "-e", entry,
                        "-I", source.parent, "-c", "-o", spirv]
             if entry in mapped_lit:
                 # Append the surface maps to the active fragment bindings for this entry.
@@ -32,24 +33,42 @@ def generate(shadercross, source, output_header, entries, mapped_lit):
                             f"-DGAMESPROUT_ORM_SAMPLER_REGISTER=s{slot}",
                             f"-DGAMESPROUT_TRANSMISSION_TEXTURE_REGISTER=t{slot + 1}",
                             f"-DGAMESPROUT_TRANSMISSION_SAMPLER_REGISTER=s{slot + 1}"]
+            if entry == "FirstHiZ":
+                command += ["-DGSP_FIRST_LEVEL"]
+            lit_slots = {"LitFragment": 5, "LitEnvironmentFragment": 6, "LitSpatialFragment": 9}
+            if entry in mapped_lit or entry in lit_slots:
+                slot = mapped_lit[entry] + 2 if entry in mapped_lit else lit_slots[entry]
+                command += [f"-DGSP_LIGHT_REGISTER=t{slot}", f"-DGSP_MASK_REGISTER=t{slot + 1}"]
             run(command)
             reflection = root / (entry + ".json")
             run([shadercross, spirv, "-s", "SPIRV", "-d", "JSON", "-t", stage, "-e", entry, "-o", reflection])
             resources = json.loads(reflection.read_text())
+            if stage == "compute":
+                expect = {"CopyPrepass": (1, 0, 8, 8), "FirstHiZ": (1, 0, 8, 8),
+                          "BuildHiZ": (0, 1, 8, 8), "CullClusters": (0, 2, 32, 1)}
+                actual = tuple(resources[k] for k in ("samplers", "readonly_storage_buffers", "threadcount_x", "threadcount_y"))
+                if (actual != expect[entry] or resources["readwrite_storage_buffers"] != 1
+                        or resources["threadcount_z"] != 1 or resources["uniform_buffers"] != 1):
+                    raise RuntimeError(f"Unexpected compute layout: {entry} {resources}")
+                resources["storage_buffers"] = resources["readonly_storage_buffers"]
+            if entry in lit_slots and (resources["samplers"] != lit_slots[entry] or
+                                       resources["uniform_buffers"] != 4 or resources["storage_buffers"] != 2):
+                raise RuntimeError(f"Unexpected clustered Lit layout: {entry} {resources}")
             if entry == "SSAADepthResolveFragment" and (resources["samplers"] != 3 or
                                                        resources["uniform_buffers"] != 1):
                 raise RuntimeError("SSAA depth resolve needs scene, grading and depth samplers")
-            if entry == "MaskedShadowFragment" and (resources["samplers"] != 1 or
-                                                     resources["uniform_buffers"] != 1 or
-                                                     resources["storage_buffers"] != 0):
-                raise RuntimeError("Masked shadow pass needs the base sampler and coverage uniform")
+            if entry in ("MaskedShadowFragment", "OverdrawFragment", "ClusterDebugFragment"):
+                expected_storage = 3 if entry == "ClusterDebugFragment" else 0
+                if (resources["samplers"] != 1 or resources["uniform_buffers"] != 1
+                        or resources["storage_buffers"] != expected_storage):
+                    raise RuntimeError(f"Unexpected diagnostic or coverage layout: {entry} {resources}")
             if entry in ("MeshFragment", "TerrainPreviewFragment"):
                 expected_uniforms = 1 if entry == "TerrainPreviewFragment" else 0
                 if resources["samplers"] != 1 or resources["uniform_buffers"] != expected_uniforms:
                     raise RuntimeError("Unexpected preview material bindings: " + entry)
             if entry in mapped_lit and (resources["samplers"] != mapped_lit[entry] + 2
                                         or resources["uniform_buffers"] != 4
-                                        or resources["storage_buffers"] != 0):
+                                        or resources["storage_buffers"] != 2):
                 raise RuntimeError("Mapped Lit has an unexpected sampler or uniform layout: " + entry)
             declarations.append("inline constexpr unsigned " + entry + "Samplers = " + str(resources["samplers"]) + ";")
             declarations.append("inline constexpr unsigned " + entry + "Uniforms = " + str(resources["uniform_buffers"]) + ";")
@@ -67,7 +86,8 @@ def generate(shadercross, source, output_header, entries, mapped_lit):
                     data = output.read_bytes()
                     function = entry
                     if format == "MSL":
-                        match = re.search(r"\b" + stage + r"\s+\w+\s+(\w+)\s*\(", data.decode("utf-8"))
+                        keyword = "kernel" if stage == "compute" else stage
+                        match = re.search(r"\b" + keyword + r"\s+\w+\s+(\w+)\s*\(", data.decode("utf-8"))
                         if not match:
                             raise RuntimeError("Cannot find generated Metal entry for " + entry)
                         function = match.group(1)
@@ -105,7 +125,7 @@ def main():
                ("LitFragment", "fragment"), ("LitEnvironmentFragment", "fragment"), ("LitSpatialFragment", "fragment"),
                ("InstancedMeshVertex", "vertex"), ("InstancedMeshNoUVVertex", "vertex"),
                ("InstancedMeshNoColorVertex", "vertex"), ("InstancedMeshNoUVNoColorVertex", "vertex"), ("ShadowFragment", "fragment"),
-               ("MaskedShadowFragment", "fragment"),
+               ("MaskedShadowFragment", "fragment"), ("OverdrawFragment", "fragment"), ("ClusterDebugFragment", "fragment"),
                ("SkyVertex", "vertex"), ("SkyFragment", "fragment"),
                ("CubemapSkyFragment", "fragment"),
                ("WeatherSkyFragment", "fragment"), ("WeatherCubemapSkyFragment", "fragment"),
@@ -121,6 +141,8 @@ def main():
                *[(entry, "fragment") for entry in mapped_lit]]
     output = options.output or directory / "GeneratedShaders.h"
     generate(options.shadercross, directory / "Preview.hlsl", output, preview, mapped_lit)
+    generate(options.shadercross, directory / "ClusterCompute.hlsl", output.with_name("GeneratedClusterShaders.h"),
+             [(entry, "compute") for entry in ("CopyPrepass", "FirstHiZ", "BuildHiZ", "CullClusters")], {})
     generate(options.shadercross, directory / "SkyPanorama.hlsl", output.with_name("GeneratedSkyPanoramaShaders.h"), panorama, {})
 
 

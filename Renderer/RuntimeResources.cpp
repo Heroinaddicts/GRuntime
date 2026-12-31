@@ -27,7 +27,15 @@ std::uint32_t Read32(const std::uint8_t* bytes) {
     return std::uint32_t(bytes[0])|(std::uint32_t(bytes[1])<<8)|(std::uint32_t(bytes[2])<<16)|(std::uint32_t(bytes[3])<<24);
 }
 bool ValidateMesh(GRuntime::MeshRenderData& data,std::uint8_t& terrainChannels,std::string& error) {
-    if (!data.VertexCount || !data.VertexStride || !data.IndexCount || data.IndexCount%3 || data.Bytes.size()>512u*1024u*1024u ||
+    // Reject unsupported GRHI vertex bindings before uploading a mesh shared by multiple passes.
+    if (!data.VertexStride) {error="Mesh vertex stride must be nonzero";return false;}
+    if (data.VertexStride>2048) {
+        error="Mesh vertex stride "+std::to_string(data.VertexStride)+" exceeds 2048 bytes";return false;
+    }
+    if (data.VertexStride%4) {
+        error="Mesh vertex stride "+std::to_string(data.VertexStride)+" is not 4-byte aligned";return false;
+    }
+    if (!data.VertexCount || !data.IndexCount || data.IndexCount%3 || data.Bytes.size()>512u*1024u*1024u ||
         !Attribute(data.VertexStride,data.PositionOffset,12) || !Attribute(data.VertexStride,data.NormalOffset,12) ||
         (data.ColorOffset!=-1 && !Attribute(data.VertexStride,data.ColorOffset,16)) ||
         (data.UVOffset!=-1 && !Attribute(data.VertexStride,data.UVOffset,8)) ||
@@ -262,7 +270,9 @@ Renderer::Renderer(Runtime& runtime,GRHI::IDevice& device,IRuntimeResourceProvid
      _Shaders(_ResourceCache.Shaders),_White(_ResourceCache.White),_DefaultSampler(_ResourceCache.DefaultSampler),
      _Grid(_ResourceCache.Grid),_GridVertices(_ResourceCache.GridVertices) {}
 Renderer::~Renderer() {
+    _GpuTiming.reset();
     if(_HasPrefetchLease)BeginTexturePrefetchFrame(false);
+    _Clusters={};
     ClearResources();
     for(auto& entry:_Depths) delete entry.second.Texture;
     delete _ShadowAtlas;delete _DynamicShadowAtlas;delete _SpotShadowAtlas;delete _ShadowSampler;
@@ -283,7 +293,7 @@ void Renderer::ClearResources() {
     _PreparedDraws.clear();_SceneObjects.clear();_SceneObjectIndices.clear();_SceneLights.clear();_LightObjectIDs.clear();_LightTransformSources.clear();
     _MeshPreviews.clear();
     _VegetationCells.clear();
-    _LocalLights.clear();_HadLocalLighting=false;
+    _LocalLights.clear();
     _VisibleDrawScratch.clear();_OpaqueDrawOrder.clear();
     _VisibleOpaqueSlots.clear();_VisibleTransparentSlots.clear();_OpaqueDrawOrderKnown=false;
     _SkinnedDraws.clear();
@@ -571,7 +581,7 @@ void Renderer::ApplyMeshPreviews(std::span<const RenderMeshPreview> previews) {
         draw.Geometry=preview?&preview->Geometry:nullptr;
         draw.MeshPreview=preview?preview->Source.Mesh.get():nullptr;
         draw.CullBoxKnown=false;
-        draw.LocalLightGeneration=0;draw.ReflectionProbeGeneration=0;
+        draw.ReflectionProbeGeneration=0;
         _PreparedKnown=false;_OpaqueDrawOrderKnown=false;
         _ShadowValid=false;_SpotShadowValid=false;
     };
@@ -664,6 +674,19 @@ Renderer::TextureGPU* Renderer::Texture(const ResourceReference& reference,bool*
         } catch(const std::exception& exception) {entry.Error=exception.what();}
         catch(...) {entry.Error="Resource provider threw while loading texture";}
         if(!entry.Texture || !entry.Sampler) {delete entry.Texture;delete entry.Sampler;entry.Texture=nullptr;entry.Sampler=nullptr;}
+        // A synchronous view may resolve a file another view is waiting for.
+        // Invalidate its prepared draws before the next prepass, even if the
+        // async read is still outstanding. Never wait for that read here.
+        auto& cache=_ResourceCache;
+        if(cache.PrefetchViews) {
+            const auto pendingFile=[&](const auto& request) {
+                return !request.Source.ArtifactBytes&&request.Reference==reference;
+            };
+            if(std::erase_if(cache.TextureRequests,pendingFile)||
+               (cache.TextureReading&&pendingFile(*cache.TextureReading))||
+               (cache.TextureUploading&&pendingFile(cache.TextureUploading->Request)))
+                ++cache.TexturePrefetchRevision;
+        }
     }
     if(!entry.Texture) {Diagnostic("Texture "+reference.Guid+"_"+std::to_string(reference.LocalID)+": "+entry.Error);return nullptr;}
     return &entry;

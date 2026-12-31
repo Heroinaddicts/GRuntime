@@ -107,14 +107,20 @@ static void CheckInsertedSkin(GRuntime::IGRuntime& runtime,GRuntime::IRuntimeVie
         earlier->GetTransform()->SetLocalPosition({i%2?0.:.1,0,0});
         right.Root->GetTransform()->SetLocalPosition({i%2?.5:.6,0,0});
     }
+    const auto readSkinView=[&](IRuntimeViewport& target,const char* label) {
+        std::vector<std::uint8_t> pixels;
+        if(!target.Render(view))
+            throw std::runtime_error(std::string(label)+" skin render failed: "+target.GetLastError());
+        if(!target.ReadPixels(pixels,error))
+            throw std::runtime_error(std::string(label)+" skin readback failed: "+error);
+        return pixels;
+    };
     const auto compare=[&](float leftX,float rightX) {
         auto cold=viewport();
-        std::vector<std::uint8_t> expected;
-        Check(cold->Render(view)&&cold->ReadPixels(expected,error),error);
+        const auto expected=readSkinView(*cold,"Cold");
         Check(Pixel(expected,leftX)>100&&Pixel(expected,rightX)>100,"Cold reference missed an inserted skin");
         for(auto* target:{second.get(),&first}) {
-            std::vector<std::uint8_t> actual;
-            Check(target->Render(view)&&target->ReadPixels(actual,error),error);
+            const auto actual=readSkinView(*target,target==&first?"First retained":"Second retained");
             Check(!target->GetStatistics().SceneSnapshotRebuilds&&actual==expected,
                   "Inserted and retained skin palettes diverged from cold rendering");
             SceneRaycastHit hit;
@@ -176,6 +182,9 @@ static void CheckInsertedSkin(GRuntime::IGRuntime& runtime,GRuntime::IRuntimeVie
         }
     };
     insert(true);
+    // The second viewport has three palette-offset slots here. Inserting an
+    // inactive renderer moves the last skin to a fourth slot without changing
+    // its pose. Growing the offset buffer must keep the storage size aligned.
     insert(false);
     provider.ActiveJoint=oldJoint;
     provider.BoneCount=original;

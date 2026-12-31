@@ -1,4 +1,6 @@
 #include "RuntimeRenderer.h"
+#include "RuntimeLightFrustum.h"
+#include "../../Tools/FrameTiming.h"
 #include "Components/LightComponent.h"
 #include "GRuntime.h"
 #include "Scene.h"
@@ -30,7 +32,8 @@ bool SpotProjection(Vector3 position,Vector3 forward,float angle,float nearPlane
 }
 }
 
-bool Renderer::RenderSpotShadows(GRHI::ICommandBuffer& command,const FrameView& view,const Mat4& viewProjection) {
+bool Renderer::RenderSpotShadows(GRHI::ICommandBuffer& command,const FrameView& view,const Renderer* reflection) {
+    GAMESPROUT_FRAME_SCOPE(Runtime,"render/record_spot_shadows");
     const auto previousCount=_SpotShadowCount;
     _SpotShadowCount=0;
     const auto& settings=view.Scene->GetEnvironmentLighting().SpotShadows;
@@ -42,26 +45,60 @@ bool Renderer::RenderSpotShadows(GRHI::ICommandBuffer& command,const FrameView& 
     }
     if(_LocalLights.empty())return true;
 
-    struct Choice {std::size_t Index;double DistanceSquared;};
+    struct Choice {std::size_t Index;double DistanceSquared;bool MirrorOnly;};
     std::vector<Choice> choices;
-    const RenderFrustum::Frustum cameraFrustum(viewProjection);
+    const LightFrustum primaryFrustum(_PreparedViewProjection);
+    std::optional<LightFrustum> mirrorFrustum;
+    if(reflection)mirrorFrustum.emplace(reflection->_PreparedViewProjection);
+    // Both light snapshots retain scene indices. Each view tests its own
+    // camera-relative light and receiver coordinates, even after rebasing.
+    const auto eligible=[](const Renderer& owner,const LightFrustum& frustum,std::size_t index,double& distanceSquared) {
+        const auto& light=owner._LocalLights[index];
+        const auto& camera=owner._PreparedCamera;
+        if(!(light.CullingMask&camera.Projection.CullingMask))return false;
+        const auto delta=light.Position-camera.Position;
+        distanceSquared=double(delta.X)*delta.X+double(delta.Y)*delta.Y+double(delta.Z)*delta.Z;
+        const auto reach=double(light.Range)+light.Shadows.Distance;
+        if(distanceSquared>=reach*reach||!frustum.Intersects(light.Position,light.Range))return false;
+        Mat4 cone;
+        if(!SpotProjection(light.Position,light.Forward,light.OuterAngle,light.Shadows.NearPlane,light.Range,cone))return false;
+        const RenderFrustum::Frustum volume(cone);
+        const auto receives=[&](const PreparedDraw& draw,const DrawObject& object) {
+            if(!object.ReceiveShadows||!(light.CullingMask&(1u<<object.Layer)))return false;
+            if(draw.Shader) {
+                // Custom vertex displacement has no conservative mesh bound.
+                // The actual surface can enter the cone from outside the box.
+                const auto& blocks=draw.Shader->Data.Passes.front().Fragment.Uniforms;
+                return std::any_of(blocks.begin(),blocks.end(),[](const ShaderUniformBlock& block) {
+                    return block.Source==ShaderUniformSource::SpotShadow;
+                });
+            }
+            return draw.Material->ShadingModel==MaterialShadingModel::Lit&&
+                volume.Intersects(owner.DrawBounds(object,*draw.Mesh));
+        };
+        bool grouped=false;
+        for(const auto& draw:owner._PreparedDraws) {
+            if(draw.VegetationBatch){grouped=true;continue;}
+            if(receives(draw,*draw.Object))return true;
+        }
+        const auto& plants=owner._PlantPackets;
+        return grouped&&std::any_of(plants.Color.begin(),plants.Color.end(),[&](const auto& plant) {
+            return receives(plants.ColorSources[plant.Source],*plant.Object);
+        });
+    };
     for(std::size_t index=0;index<_LocalLights.size();++index) {
         const auto& light=_LocalLights[index];
-        if(!_VisibleLocalShadowReceivers[index]||light.Type!=LightType::Spot||!light.Shadows.Enabled||light.Shadows.Strength==0||
-            !(light.CullingMask&view.Camera.Projection.CullingMask))continue;
-        const auto delta=light.Position-view.Camera.Position;
-        const auto distanceSquared=double(delta.X)*delta.X+double(delta.Y)*delta.Y+double(delta.Z)*delta.Z;
-        const auto reach=double(light.Range)+light.Shadows.Distance;
-        if(distanceSquared>=reach*reach)continue;
-        Mat4 model;model(0,3)=light.Position.X;model(1,3)=light.Position.Y;model(2,3)=light.Position.Z;
-        const Vector3 extent{light.Range,light.Range,light.Range};
-        if(!cameraFrustum.Intersects(extent*-1,extent,model))continue;
-        choices.push_back({index,distanceSquared});
+        if(light.Type!=LightType::Spot||!light.Shadows.Enabled||light.Shadows.Strength==0)continue;
+        double distanceSquared=0;
+        const bool primary=eligible(*this,primaryFrustum,index,distanceSquared);
+        if(!primary&&(!reflection||!eligible(*reflection,*mirrorFrustum,index,distanceSquared)))continue;
+        choices.push_back({index,distanceSquared,!primary});
     }
     if(choices.empty())return true;
     const auto budget=std::min<std::size_t>(maxLights,MaxSpotShadows);
     const auto count=std::min(choices.size(),budget);
     std::partial_sort(choices.begin(),choices.begin()+count,choices.end(),[this](const Choice& a,const Choice& b) {
+        if(a.MirrorOnly!=b.MirrorOnly)return !a.MirrorOnly;
         const auto& x=_LocalLights[a.Index];const auto& y=_LocalLights[b.Index];
         if(x.Shadows.Priority!=y.Shadows.Priority)return x.Shadows.Priority>y.Shadows.Priority;
         if(a.DistanceSquared!=b.DistanceSquared)return a.DistanceSquared<b.DistanceSquared;
@@ -165,7 +202,7 @@ bool Renderer::RenderSpotShadows(GRHI::ICommandBuffer& command,const FrameView& 
             }
             if(object.Inactive||object.VegetationRangeCulled||object.ShadowMode==ShadowCastingMode::Off||!object.Geometry||
                 !(light.CullingMask&(1u<<object.Layer))||(object.Skinned&&!object.SkinPoseReady))continue;
-            if(!frustum.Intersects(LocalLightObjectBounds(object,*object.Geometry)))continue;
+            if(!frustum.Intersects(DrawBounds(object,*object.Geometry)))continue;
             const auto collectGeometry=[&](MeshGPU* geometry,std::uint8_t fade) {
                 for(const auto& section:geometry->Data.Sections) {
                     if(!section.IndexCount)continue;
@@ -208,6 +245,7 @@ bool Renderer::RenderSpotShadows(GRHI::ICommandBuffer& command,const FrameView& 
     description.ClearDepth=1;
     auto* pass=command.BeginRenderPass(description);
     if(!pass)return Fail(DeviceError("Begin depth-only spot shadow atlas"));
+    TagGpuPass(GpuStage::SpotShadow);
     SpotPassScope scope{command,pass};
     const auto startDraws=_Statistics.ShadowDrawCalls;
     for(std::size_t slot=0;slot<_SpotShadowCount;++slot) {

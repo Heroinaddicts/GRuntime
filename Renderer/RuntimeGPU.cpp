@@ -1,5 +1,6 @@
 #include "RuntimeRenderer.h"
 #include "RuntimeMainDepth.h"
+#include "../../Tools/FrameTiming.h"
 #include <algorithm>
 #include <vector>
 
@@ -73,6 +74,9 @@ bool Renderer::Initialize() {
 GRHI::IGraphicsPipeline* Renderer::Pipeline(const PipelineKey& key) {
     const auto found=_Pipelines.find(key);
     if(found!=_Pipelines.end()) return found->second;
+    // Only the cold path records CPU preparation. GPU pass timestamps
+    // cannot account for host/driver work before a pipeline is submitted.
+    GAMESPROUT_FRAME_SCOPE(Runtime,"render/prepare_builtin_pipeline");
     GRHI::VertexBindingDesc bindings[2];bindings[0].Binding=0;bindings[0].Stride=key.Grid?28:key.Stride;
     bindings[1].Binding=1;bindings[1].Stride=sizeof(std::uint32_t);bindings[1].Rate=GRHI::VertexInputRate::Instance;
     GRHI::VertexAttributeDesc attributes[12];
@@ -102,11 +106,14 @@ GRHI::IGraphicsPipeline* Renderer::Pipeline(const PipelineKey& key) {
     const std::size_t shader=key.Grid?static_cast<std::size_t>(PreviewShader::GridVertex):
         (key.Shadow&&!key.MaskedShadow?static_cast<std::size_t>(shadowVertex):static_cast<std::size_t>(meshVertex)+variant);
     if(!_Shaders[shader]) {
+        GAMESPROUT_FRAME_SCOPE(Runtime,"render/create_builtin_vertex");
         _Shaders[shader]=CreatePreviewShader(_Device,static_cast<PreviewShader>(shader));
         if(!_Shaders[shader]) {Fail(DeviceError("Create Runtime mesh vertex shader"));return nullptr;}
     }
     GRHI::GraphicsPipelineDesc description;
-    const std::size_t fragment=key.MaskedShadow?static_cast<std::size_t>(PreviewShader::MaskedShadowFragment):
+    const std::size_t fragment=key.Overdraw?static_cast<std::size_t>(PreviewShader::OverdrawFragment):
+        key.Prepass?static_cast<std::size_t>(key.MaskedShadow?PreviewShader::MaskedShadowFragment:PreviewShader::ShadowFragment):
+        key.MaskedShadow?static_cast<std::size_t>(PreviewShader::MaskedShadowFragment):
         key.Shadow?static_cast<std::size_t>(PreviewShader::ShadowFragment):
         key.Grid?static_cast<std::size_t>(PreviewShader::GridFragment):
         key.MappedLit?static_cast<std::size_t>(key.SpatialLighting?PreviewShader::LitMappedSpatialFragment:
@@ -116,11 +123,12 @@ GRHI::IGraphicsPipeline* Renderer::Pipeline(const PipelineKey& key) {
         key.Lit?static_cast<std::size_t>(PreviewShader::LitFragment):
         static_cast<std::size_t>(key.TerrainOverlay?PreviewShader::TerrainPreviewFragment:PreviewShader::MeshFragment);
     if(!_Shaders[fragment]) {
+        GAMESPROUT_FRAME_SCOPE(Runtime,"render/create_builtin_fragment");
         _Shaders[fragment]=CreatePreviewShader(_Device,static_cast<PreviewShader>(fragment));
         if(!_Shaders[fragment]) {Fail(DeviceError("Create Runtime mesh fragment shader"));return nullptr;}
     }
     description.VertexShader=_Shaders[shader];description.FragmentShader=_Shaders[fragment];
-    description.ColorFormat=key.Shadow?GRHI::TextureFormat::Unknown:key.Format;description.Primitive=key.Grid&&!key.DebugTriangles?GRHI::PrimitiveType::LineList:GRHI::PrimitiveType::TriangleList;
+    description.ColorFormat=(key.Shadow||key.Prepass)?GRHI::TextureFormat::Unknown:key.Format;description.Primitive=key.Grid&&!key.DebugTriangles?GRHI::PrimitiveType::LineList:GRHI::PrimitiveType::TriangleList;
     if((key.Grid&&!key.Shadow)||key.TerrainOverlay)description.Blend=GRHI::BlendMode::Alpha;
     description.Cull=key.Grid || key.DoubleSided?GRHI::CullMode::None:GRHI::CullMode::Back;
     description.Winding=key.Negative?GRHI::FrontFace::CounterClockwise:GRHI::FrontFace::Clockwise;
@@ -131,12 +139,23 @@ GRHI::IGraphicsPipeline* Renderer::Pipeline(const PipelineKey& key) {
     description.DepthFormat=GRHI::TextureFormat::D32_Float;description.DepthTest=key.DepthTest;description.DepthWrite=!key.Grid||clearsShadow;
     description.DepthCompare=clearsShadow?GRHI::CompareOp::Always:
         key.Shadow?GRHI::CompareOp::LessEqual:MainDepth::NearerEqual;
-    if(key.TerrainOverlay) {
+    if(!key.Grid&&!key.Shadow&&!key.Prepass&&!key.Overdraw) {
         description.DepthWrite=false;
         description.DepthCompare=GRHI::CompareOp::Equal;
     }
+    if(key.Overdraw)SetCoverageBlend(description);
+    GAMESPROUT_FRAME_COUNT(Runtime,"pipeline/vertex",shader);
+    GAMESPROUT_FRAME_COUNT(Runtime,"pipeline/fragment",fragment);
+    GAMESPROUT_FRAME_COUNT(Runtime,"pipeline/stride",key.Stride);
+    GAMESPROUT_FRAME_COUNT(Runtime,"pipeline/mapped",key.MappedLit);
+    GAMESPROUT_FRAME_COUNT(Runtime,"pipeline/prepass",key.Prepass);
+    GAMESPROUT_FRAME_COUNT(Runtime,"pipeline/instanced",key.Instanced);
+    GAMESPROUT_FRAME_COUNT(Runtime,"pipeline/terrain_overlay",key.TerrainOverlay);
     auto [position,inserted]=_Pipelines.emplace(key,nullptr);
-    position->second=_Device.CreateGraphicsPipeline(description);
+    {
+        GAMESPROUT_FRAME_SCOPE(Runtime,"render/create_builtin_pipeline");
+        position->second=_Device.CreateGraphicsPipeline(description);
+    }
     if(!position->second) {_Pipelines.erase(position);Fail(DeviceError("Create Runtime graphics pipeline"));return nullptr;}
     return position->second;
 }
@@ -145,7 +164,7 @@ GRHI::ITexture* Renderer::DepthTarget(std::uint32_t width,std::uint32_t height) 
     auto found=_Depths.find(key);
     if(found!=_Depths.end()) {found->second.LastUsed=_Frame;return found->second.Texture;}
     GRHI::TextureDesc description;description.Width=width;description.Height=height;
-    description.Format=GRHI::TextureFormat::D32_Float;description.Usage=GRHI::TextureUsage::DepthStencilTarget;
+    description.Format=GRHI::TextureFormat::D32_Float;description.Usage=GRHI::TextureUsage::DepthStencilTarget|GRHI::TextureUsage::Sampled;
     if(_Depths.size()>=4) {
         auto oldest=std::min_element(_Depths.begin(),_Depths.end(),[](const auto& left,const auto& right) {return left.second.LastUsed<right.second.LastUsed;});
         delete oldest->second.Texture;_Depths.erase(oldest);

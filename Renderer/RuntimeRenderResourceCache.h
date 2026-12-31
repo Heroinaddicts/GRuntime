@@ -30,6 +30,7 @@ public:
     std::map<Renderer::ResourceKey,Renderer::Material> Materials;
     std::map<Renderer::ResourceKey,Renderer::ShaderGPU> UserShaders;
     std::map<Renderer::ShaderPipelineKey,GRHI::IGraphicsPipeline*> ShaderPipelines;
+    std::unique_ptr<GRHI::IBuffer> ShaderDefaults;
     std::map<Renderer::PipelineKey,GRHI::IGraphicsPipeline*> Pipelines;
     GRHI::IShader* Shaders[CachedPreviewShaderCount]{};
     std::map<std::tuple<PreviewShader,GRHI::TextureFormat,GRHI::TextureFormat>,GRHI::IGraphicsPipeline*> FullscreenPipelines;

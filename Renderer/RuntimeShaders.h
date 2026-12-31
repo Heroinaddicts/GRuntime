@@ -10,7 +10,7 @@ enum class PreviewShader {MeshVertex,MeshNoUVVertex,MeshNoColorVertex,MeshNoUVNo
     InstancedSkinnedMeshNoUVNoColorVertex,InstancedSkinnedShadowVertex,
     LitMappedFragment,LitMappedEnvironmentFragment,LitMappedSpatialFragment,
     WeatherSkyFragment,WeatherCubemapSkyFragment,WeatherLightningVertex,WeatherLightningFragment,
-    PanoramaSkyFragment,WeatherPanoramaSkyFragment,TerrainPreviewFragment,UIVertex,UIFragment};
+    PanoramaSkyFragment,WeatherPanoramaSkyFragment,TerrainPreviewFragment,OverdrawFragment,ClusterDebugFragment,UIVertex,UIFragment};
 inline constexpr unsigned CachedPreviewShaderCount=static_cast<unsigned>(PreviewShader::UIVertex);
 GRHI::IShader* CreatePreviewShader(GRHI::IDevice& device,PreviewShader shader);
 }

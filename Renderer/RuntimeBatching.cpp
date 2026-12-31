@@ -84,11 +84,15 @@ namespace {
 bool ReserveInstanceBuffer(GRHI::IDevice& device,GRHI::IBuffer*& buffer,
     std::size_t bytes,GRHI::BufferUsage usage) {
     if(buffer&&buffer->GetSize()>=bytes)return true;
-    constexpr std::uint64_t maximum=std::numeric_limits<std::uint32_t>::max();
+    // Instance streams include uint storage buffers. Growing 12 bytes to
+    // 18 would violate the storage ABI, even for a 16-byte upload.
+    constexpr std::uint64_t word=sizeof(std::uint32_t);
+    constexpr std::uint64_t maximum=(std::numeric_limits<std::uint32_t>::max()/word)*word;
     if(bytes>maximum)return false;
     const std::uint64_t oldSize=buffer?buffer->GetSize():0;
+    const auto capacity=std::max<std::uint64_t>(bytes,std::min(maximum,oldSize+oldSize/2));
     GRHI::BufferDesc description;
-    description.Size=std::max<std::uint64_t>(bytes,std::min(maximum,oldSize+oldSize/2));
+    description.Size=((capacity+word-1)/word)*word;
     description.Usage=usage;
     description.InitializeToZero=false;
     auto* replacement=device.CreateBuffer(description);
@@ -103,6 +107,8 @@ void Renderer::InvalidateInstanceUploads() {
     _InstanceTransformsDirty=true;
     // A cancelled command no longer owns a valid delta journal. The next
     // extraction can also change dense object indices before the full retry.
+    // The per-view light table is recorded and submitted by this same command.
+    _Clusters.LightTable.clear();
     _ChangedInstanceTransforms.clear();
     _SkinPaletteLayoutDirty=true;
     _ColorInstances.Uploaded.clear();
@@ -143,7 +149,7 @@ bool Renderer::SameInstanceState(const PreparedDraw& draw,const PreparedDraw& ne
         next.Section.IndexCount==draw.Section.IndexCount&&next.Object->Negative==draw.Object->Negative&&
         next.Material==draw.Material&&next.Object->Layer==draw.Object->Layer&&
         (draw.Material->ShadingModel!=MaterialShadingModel::Lit||
-           (next.Object->ReceiveShadows==draw.Object->ReceiveShadows&&next.LocalLightIndices==draw.LocalLightIndices&&
+           (next.Object->ReceiveShadows==draw.Object->ReceiveShadows&&
             next.ReflectionProbeIndex==draw.ReflectionProbeIndex));
 }
 
@@ -331,7 +337,7 @@ bool Renderer::UploadResidentInstances(GRHI::ICommandBuffer& command) {
         if(_InstanceTransformsDirty)for(const auto& object:_SceneObjects)
             _InstanceTransforms[object.ResidentSlot()]=ResidentTransform(object);
         _InstanceTransformsDirty=true;
-        if(!ReserveInstanceBuffer(_Device,_InstanceTransformsBuffer,requiredBytes,GRHI::BufferUsage::VertexStorage))
+        if(!ReserveInstanceBuffer(_Device,_InstanceTransformsBuffer,requiredBytes,GRHI::BufferUsage::GraphicsStorageRead))
             return Fail(DeviceError("Allocate resident instance transform buffer"));
         const GRHI::BufferUpload upload{_InstanceTransformsBuffer,0,_InstanceTransforms.data(),requiredBytes,true};
         if(!command.UploadBuffers(&upload,1))return Fail(DeviceError("Upload resident instance transforms"));
@@ -544,8 +550,8 @@ bool Renderer::UploadSkinPalettes(GRHI::ICommandBuffer& command) {
     // Repack and retry the full palette if this upload cannot be recorded.
     _SkinPaletteLayoutDirty=true;
     const auto matrixBytes=_SkinPaletteMatrices.size()*sizeof(InstanceBoneMatrix);
-    if(!ReserveInstanceBuffer(_Device,_SkinPaletteOffsetsBuffer,offsetBytes,GRHI::BufferUsage::VertexStorage)||
-       !ReserveInstanceBuffer(_Device,_SkinPaletteBuffer,matrixBytes,GRHI::BufferUsage::VertexStorage))
+    if(!ReserveInstanceBuffer(_Device,_SkinPaletteOffsetsBuffer,offsetBytes,GRHI::BufferUsage::GraphicsStorageRead)||
+       !ReserveInstanceBuffer(_Device,_SkinPaletteBuffer,matrixBytes,GRHI::BufferUsage::GraphicsStorageRead))
         return Fail(DeviceError("Allocate skinned instance buffers"));
     // Limit stack use and batch the descriptions, never the number of
     // changes. A partial update must not cycle away untouched GPU data.
@@ -585,10 +591,10 @@ bool Renderer::UploadSkinPalettes(GRHI::ICommandBuffer& command) {
 
 bool Renderer::PrepareColorInstances(GRHI::ICommandBuffer& command,const FrameView& view) {
     if(!_ColorInstanceBatchesKnown||_ColorInstancingEnabled!=view.EnableGPUInstancing) {
-        // Probe and local-light choices are known only after the material sort.
+        // Probe choices are known only after the material sort.
         // Keep opaque vegetation with identical lighting together even when
         // adjacent authored plants alternate between lighting volumes.
-        if(!_VegetationCells.empty()&&(_HadLocalLighting||!_ReflectionProbeSettings.empty())) {
+        if(!_VegetationCells.empty()&&!_ReflectionProbeSettings.empty()) {
             for(std::size_t begin=0;begin<_PreparedDraws.size();) {
                 const auto& first=_PreparedDraws[begin];
                 if(!first.Object->Vegetation||first.Material->ShadingModel!=MaterialShadingModel::Lit){++begin;continue;}
@@ -602,7 +608,7 @@ bool Renderer::PrepareColorInstances(GRHI::ICommandBuffer& command,const FrameVi
                     ++end;
                 }
                 const auto byLighting=[](const PreparedDraw& a,const PreparedDraw& b) {
-                    return std::tie(a.LocalLightIndices,a.ReflectionProbeIndex)<std::tie(b.LocalLightIndices,b.ReflectionProbeIndex);
+                    return a.ReflectionProbeIndex<b.ReflectionProbeIndex;
                 };
                 auto range=_PreparedDraws.begin()+begin,last=_PreparedDraws.begin()+end;
                 if(!std::is_sorted(range,last,byLighting))std::stable_sort(range,last,byLighting);

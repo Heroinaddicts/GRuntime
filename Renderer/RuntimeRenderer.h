@@ -9,6 +9,8 @@
 #include "RuntimeFrustum.h"
 #include "RuntimeShadowDepth.h"
 #include "RuntimeMeshProjection.h"
+#include "RuntimeGpuTiming.h"
+#include "RuntimeShaderVertexInput.h"
 #include "GRHIApi.h"
 #include <map>
 #include <memory>
@@ -31,7 +33,8 @@ struct CachedRenderObjectTransform;
 struct TerrainVegetationData;
 namespace RuntimeShadowMath { struct CascadeSet; class CasterVisibility; }
 namespace RenderEnvironment { struct Uniform; }
-class Renderer : public IRuntimeViewport,public IVegetationLODView,public IVegetationEffectsView,public IPresentationControl {
+class Renderer : public IRuntimeViewport,public IVegetationLODView,public IVegetationEffectsView,
+                 public IPresentationControl,public IRuntimeGpuTiming {
 public:
     Renderer(Runtime& runtime,GRHI::IDevice& device,IRuntimeResourceProvider& resources);
     static Renderer* CreateWindowRenderer(Runtime&,GRHI::IDevice&,IRuntimeResourceProvider&,GRHI::ISurface*);
@@ -45,6 +48,8 @@ public:
     bool SupportsPresentationMode(PresentationMode mode) const override;
     PresentationMode GetPresentationMode() const override;
     bool SetPresentationMode(PresentationMode mode,std::string& error) override;
+    void SetGpuTimingEnabled(bool enabled) override;
+    GpuTimingState PollGpuTiming(GpuFrameTiming& out) override;
 
     const std::string& GetLastError() const override {return _Error;}
     const RenderStatistics& GetStatistics() const override {return _Statistics;}
@@ -98,8 +103,7 @@ private:
         }
         std::vector<std::uint32_t> Indices;
         GRHI::IBuffer* Buffer=nullptr;
-        GRHI::IBuffer* ShaderVertexBuffer=nullptr; // Canonical P/N/C/UV, only allocated for user shaders.
-        ~MeshGPU() {delete ShaderVertexBuffer;delete Buffer;}
+        ~MeshGPU() {delete Buffer;}
         std::array<std::unique_ptr<MeshGPU>,2> VegetationLODs;
         // An empty second entry means both derived meshes were byte-identical.
         MeshGPU* VegetationGeometry(unsigned level) {
@@ -187,8 +191,8 @@ private:
         // Published with the successful binding and cleared before the
         // shared cache releases its program or any dependent texture.
         ShaderGPU* BoundShader=nullptr;
-        std::vector<BoundUniform> VertexUniforms,FragmentUniforms;
-        std::vector<TextureGPU*> ShaderTextures;
+        std::vector<BoundUniform> VertexUniforms,FragmentUniforms,DepthUniforms;
+        std::vector<TextureGPU*> ShaderTextures,DepthTextures;
         TextureGPU* BaseColorTexture=nullptr;
         TextureGPU* NormalTexture=nullptr;
         bool BaseColorAttempted=false,NormalAttempted=false;
@@ -198,18 +202,18 @@ private:
     struct ShaderGPU {
         std::uint64_t ResourceRevision=0;
         ShaderRenderData Data;
-        GRHI::IShader* Vertex=nullptr;
-        GRHI::IShader* Fragment=nullptr;
+        std::unique_ptr<GRHI::IShader> Vertex,Fragment,DepthFragment;
         bool Loaded=false;
         std::string Error;
     };
     struct ShaderPipelineKey {
         std::string Guid;std::uint64_t LocalID=0;
         GRHI::TextureFormat Format=GRHI::TextureFormat::Unknown;
-        bool Negative=false,SkyOverlay=false;
+        bool Negative=false,DepthOnly=false,Overdraw=false;
+        ShaderVertexLayout Layout;
         bool operator<(const ShaderPipelineKey& other) const {
-            return std::tie(Guid,LocalID,Format,Negative,SkyOverlay)<
-                std::tie(other.Guid,other.LocalID,other.Format,other.Negative,other.SkyOverlay);
+            return std::tie(Guid,LocalID,Format,Negative,DepthOnly,Overdraw,Layout)<
+                std::tie(other.Guid,other.LocalID,other.Format,other.Negative,other.DepthOnly,other.Overdraw,other.Layout);
         }
     };
     struct PipelineKey {
@@ -222,14 +226,13 @@ private:
         bool SpatialLighting=false;
         bool MappedLit=false;
         bool TerrainOverlay=false;
-        bool MaskedShadow=false;
+        bool MaskedShadow=false,Prepass=false,Overdraw=false;
         bool operator<(const PipelineKey& other) const {
-            return std::tie(Format,Stride,Position,Normal,Color,UV,BoneIndices,BoneWeights,BoneIndexFormat,Grid,DoubleSided,Negative,DebugTriangles,DepthTest,Lit,Instanced,Shadow,EnvironmentReflections,SpatialLighting,MappedLit,TerrainOverlay,MaskedShadow)<
-                std::tie(other.Format,other.Stride,other.Position,other.Normal,other.Color,other.UV,other.BoneIndices,other.BoneWeights,other.BoneIndexFormat,other.Grid,other.DoubleSided,other.Negative,other.DebugTriangles,other.DepthTest,other.Lit,other.Instanced,other.Shadow,other.EnvironmentReflections,other.SpatialLighting,other.MappedLit,other.TerrainOverlay,other.MaskedShadow);
+            return std::tie(Format,Stride,Position,Normal,Color,UV,BoneIndices,BoneWeights,BoneIndexFormat,Grid,DoubleSided,Negative,DebugTriangles,DepthTest,Lit,Instanced,Shadow,EnvironmentReflections,SpatialLighting,MappedLit,TerrainOverlay,MaskedShadow,Prepass,Overdraw)<
+                std::tie(other.Format,other.Stride,other.Position,other.Normal,other.Color,other.UV,other.BoneIndices,other.BoneWeights,other.BoneIndexFormat,other.Grid,other.DoubleSided,other.Negative,other.DebugTriangles,other.DepthTest,other.Lit,other.Instanced,other.Shadow,other.EnvironmentReflections,other.SpatialLighting,other.MappedLit,other.TerrainOverlay,other.MaskedShadow,other.Prepass,other.Overdraw);
         }
     };
     struct Depth {GRHI::ITexture* Texture=nullptr;std::uint64_t LastUsed=0;};
-    static constexpr std::size_t MaxLocalLights=4;
     struct VegetationCell;
     struct VegetationPart {
         VegetationCell* Cell=nullptr;
@@ -336,10 +339,8 @@ private:
         bool ReceiveShadows=true;
         bool Negative=false;
         std::uint8_t Layer=0;
-        std::uint64_t LocalLightGeneration=0,LocalLightFrame=0;
         std::uint64_t ReflectionProbeFrame=0,ReflectionProbeGeneration=0;
         std::size_t ReflectionProbeIndex=0;
-        std::array<std::uint32_t,MaxLocalLights> LocalLightIndices{};
     };
     struct SkinnedDrawState {
         std::size_t ObjectIndex;
@@ -382,7 +383,6 @@ private:
         LightType Type;
         std::uint32_t CullingMask;
         float Range,InnerCosine,OuterCosine,OuterAngle;
-        double Luminance;
         LightShadowSettings Shadows;
         std::uint64_t ObjectID,ComponentID;
         WorldPoint WorldPosition;
@@ -401,24 +401,20 @@ private:
         Vector4 NormalTextureST;
         Vector4 StyleParameters; // Strength, light threshold, softness, saturation.
         Color StylizedShadowTint;
-        Vector4 LocalInfo; // X is the number of active slots.
-        Vector4 LocalPositions[MaxLocalLights]; // XYZ position, W range.
-        Vector4 LocalDirections[MaxLocalLights]; // XYZ spot forward, W outer cosine (-1 for Point).
-        Vector4 LocalParameters[MaxLocalLights]; // X inner cosine, Y one-based shadow slot or zero.
-        Color LocalRadiances[MaxLocalLights];
+        std::array<std::uint32_t,4> ClusterDraw;
         Vector4 PlanarReflection; // Strength, reciprocal main width/height, plane height.
         TerrainLayerUniform TerrainLayer;
         Vector4 Coverage; // Cutoff (-1 disabled), card mode, vertical camera tilt, leaf transmission.
         Vector4 VegetationAA;
     };
-    static_assert(sizeof(LitUniform)==576,"Lit material block must match HLSL packing");
+    static_assert(sizeof(LitUniform)==320,"Lit material block must match HLSL packing");
     struct MappedLitUniform {
         LitUniform Lighting;
         Vector4 ORMTextureST,TransmissionTextureST,SurfaceMapFlags;
         Color TransmissionTint;
         Vector4 ORMTextureRemapScale,ORMTextureRemapBias;
     };
-    static_assert(sizeof(MappedLitUniform)==672,"Mapped Lit material block must match HLSL packing");
+    static_assert(sizeof(MappedLitUniform)==416,"Mapped Lit material block must match HLSL packing");
     struct PreparedDraw;
     struct ShadowUniform {
         Mat4 WorldToShadow[4];
@@ -468,7 +464,6 @@ private:
         bool Transparent=false;
         double DistanceSquared=0;
         std::uint64_t SectionOrdinal=0;
-        std::array<std::uint32_t,MaxLocalLights> LocalLightIndices{}; // One-based indices, zero terminator.
         std::size_t ReflectionProbeIndex=0; // One-based authored index, zero selects the global sky.
         TextureGPU* ORMTexture=nullptr;
         TextureGPU* TransmissionTexture=nullptr;
@@ -499,6 +494,7 @@ private:
         std::uint32_t Count=1;
     };
     bool PrepareShadowMask(const DrawObject&,const MeshSection&,const MaterialRenderData&,const Material*&,bool& pending);
+    bool ShadowMasksInFlight() const;
     bool DrawShadow(GRHI::IRenderPass&,const ShadowBatch&,const Mat4&,const InstanceStream&,const FrameCamera&);
     static void AppendShadowBatch(const ShadowCandidate&,bool instancing,std::vector<ShadowBatch>&,
         std::vector<std::uint32_t>&);
@@ -581,11 +577,29 @@ private:
         GRHI::TextureFormat,const std::vector<DirectionalLight>&,const RenderEnvironment::Uniform&,const EnvironmentGPU*);
     bool DrawBuiltin(GRHI::IRenderPass&,const PreparedDraw&,const FrameView&,const MeshProjection&,
         GRHI::TextureFormat,const std::vector<DirectionalLight>&,const RenderEnvironment::Uniform&,const EnvironmentGPU*,
-        std::size_t firstInstance,std::uint32_t instanceCount);
+        std::size_t firstInstance,std::uint32_t instanceCount,bool depthOnly=false,bool overdraw=false);
     void InvalidateInstanceUploads();
     void ClearInstanceBuffers();
     bool ExtractLights(IScene*,std::vector<DirectionalLight>&);
-    void PrepareLocalLights();
+    struct ClusterResources {
+        std::unique_ptr<GRHI::IBuffer> Lights,Masks,Empty;
+        std::vector<std::unique_ptr<GRHI::IBuffer>> Levels;
+        std::unique_ptr<GRHI::IComputePipeline> First,Reduce,Cull;
+        std::unique_ptr<GRHI::ISampler> Nearest;
+        std::unique_ptr<GRHI::ITexture> Overdraw;
+        std::unique_ptr<GRHI::IBuffer> PrepassSnapshot;
+        std::unique_ptr<GRHI::IComputePipeline> CopyPrepass;
+        std::vector<std::uint32_t> SourceIndices;
+        // Initialized prefix of this view's Lights buffer, in GPU byte order.
+        std::vector<std::uint8_t> LightTable;
+        bool Active=false;
+    } _Clusters;
+    bool PrepareClusters(GRHI::ICommandBuffer&,const FrameView&,const MeshProjection&,GRHI::ITexture&,
+        const RenderEnvironment::Uniform&);
+    bool DrawClusterDebug(GRHI::IRenderPass&,const FrameView&,GRHI::ITexture&,GRHI::TextureFormat);
+    void BindClusterLights(GRHI::IRenderPass&,const DrawObject&,bool prepass,std::uint32_t slot) const;
+    void BindClusterBuffers(GRHI::IRenderPass&) const;
+    static std::array<std::uint32_t,4> ClusterDraw(const DrawObject&,bool prepass);
     void PrepareIndirectLighting(const EnvironmentLightingSettings&,RenderEnvironment::Uniform&);
     const IndirectAtlasGPU& IndirectAtlas(const std::vector<ResourceKey>&);
     bool UsesIndirectLighting(const PreparedDraw&) const;
@@ -595,8 +609,8 @@ private:
     bool BindSpatialEnvironment(GRHI::IRenderPass&,const PreparedDraw&,const EnvironmentLightingSettings&,
         const EnvironmentGPU*,RenderEnvironment::Uniform&);
     LitUniform MakeLitUniform(const FrameView&,const PreparedDraw&,const std::vector<DirectionalLight>&);
-    RenderFrustum::Box LocalLightObjectBounds(const DrawObject&,const MeshGPU&) const;
-    bool RenderSpotShadows(GRHI::ICommandBuffer&,const FrameView&,const Mat4& viewProjection);
+    RenderFrustum::Box DrawBounds(const DrawObject&,const MeshGPU&) const;
+    bool RenderSpotShadows(GRHI::ICommandBuffer&,const FrameView&,const Renderer* reflection=nullptr);
     // Keep this uniform layout equal to Preview.hlsl. Larger skins use vertex storage.
     static constexpr std::size_t SkinUniformBoneCount=128;
     struct SkinUniform { Mat4 Bones[SkinUniformBoneCount]; };
@@ -672,11 +686,11 @@ private:
     Material* MaterialData(const ResourceReference& reference);
     ShaderGPU* Shader(const ResourceReference& reference);
     bool PrepareShaderMaterial(Material& material,ShaderGPU& shader);
-    bool EnsureShaderVertices(MeshGPU& mesh,const ResourceReference& reference,const MeshRenderData* preview);
+    static void SetCoverageBlend(GRHI::GraphicsPipelineDesc&);
     GRHI::IGraphicsPipeline* ShaderPipeline(const ResourceReference&,ShaderGPU&,GRHI::TextureFormat,bool negative,
-        bool skyOverlay=false);
+        const ShaderVertexLayout&,bool depthOnly=false,bool overdraw=false);
     bool DrawShaderMaterial(GRHI::IRenderPass&,Material&,ShaderGPU&,MeshGPU&,const ResourceReference&,
-        const MeshSection&,const DrawObject&,const MeshProjection&,GRHI::TextureFormat);
+        const MeshSection&,const DrawObject&,const MeshProjection&,GRHI::TextureFormat,bool depthOnly=false,bool overdraw=false);
     GRHI::IGraphicsPipeline* Pipeline(const PipelineKey& key);
     GRHI::IBuffer* SkinVertexInput(PipelineKey&,const MeshGPU&) const;
     void PreparePackedSkinVertexStream(MeshGPU&);
@@ -871,9 +885,7 @@ private:
     std::unordered_map<std::uint64_t,SceneTransformBranch> _SceneTransformBranches;
     std::vector<DirectionalLight> _SceneLights;
     std::vector<LocalLight> _LocalLights;
-    std::vector<bool> _VisibleLocalShadowReceivers;
-    std::uint64_t _LocalLightGeneration=1;
-    bool _HadLocalLighting=false;
+    std::uint64_t _LightGeneration=1;
     struct ReflectionProbeBinding {const EnvironmentGPU* Resource=nullptr;bool Resolved=false;};
     std::vector<ReflectionProbeSettings> _ReflectionProbeSettings;
     std::vector<ReflectionProbeBinding> _ReflectionProbeBindings;
@@ -945,6 +957,9 @@ private:
     float _ShadowAspect=0;
     std::uint64_t _ShadowSceneID=0,_ShadowSceneRevision=0,_ShadowSkinPoseRevision=0;
     std::uint64_t _ShadowLightObjectID=0,_ShadowLightComponentID=0,_ShadowRefreshRevision=0;
+    // An incomplete atlas may only be shown for the exact same view and
+    // pending set. Never use its missing casters for incremental repairs.
+    std::vector<ResourceReference> _PendingShadowMasks;
     bool _ShadowValid=false,_ShadowRecorded=false,_ShadowNavigationApproximate=false,_DynamicShadowReceiverCulled=false;
     bool _ShadowHasBillboards=false,_PrimaryShadowReceiverCulled=false;
     GRHI::ITexture* _SpotShadowAtlas=nullptr;
@@ -1018,6 +1033,13 @@ private:
     std::string _UIDiagnostic;
     std::uint64_t _ResourceGeneration=0,_Frame=0;
     bool _Rendering=false;
+    bool _GpuTimingRequested=false;
+    std::unique_ptr<GpuTimingQueue> _GpuTiming;
+    void TagGpuPass(GpuStage stage) const noexcept {
+        // A capture records into its parent's command, never a second query.
+        const auto* owner=_PlanarShadowSource?_PlanarShadowSource:this;
+        if(owner->_GpuTiming)owner->_GpuTiming->Tag(_PlanarShadowSource?GpuStage::Reflection:stage);
+    }
     RenderStatistics _Statistics;
     RenderedCamera _RenderedCamera;
     bool _HasRenderedCamera=false;

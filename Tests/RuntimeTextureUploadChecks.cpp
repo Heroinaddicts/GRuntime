@@ -53,6 +53,7 @@ struct SerialDevice : IDevice {
     ISampler* CreateSampler(const SamplerDesc&) override {return nullptr;}
     IShader* CreateShader(const ShaderDesc&) override {return nullptr;}
     IGraphicsPipeline* CreateGraphicsPipeline(const GraphicsPipelineDesc&) override {return nullptr;}
+    IComputePipeline* CreateComputePipeline(const ComputePipelineDesc&) override {return nullptr;}
     ICommandBuffer* AcquireCommandBuffer() override {return nullptr;}
     bool Submit(ICommandBuffer*) override {return false;}
     bool Cancel(ICommandBuffer*) override {return false;}

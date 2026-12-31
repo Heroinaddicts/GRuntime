@@ -36,6 +36,14 @@ bool RenderOnce(GRuntime::IRuntimeViewport& viewport, const GRuntime::RenderView
 
 启用帧计时时查看 `render/preload_resources`。同批的 `render/preload_items` 和 `render/preload_failures` 统计去重后的请求与失败项。`render/preload_mesh_uploads`、`render/preload_lod_uploads`、`render/preload_texture_uploads` 统计新准备成功的原始网格、派生几何和纹理数量。`render/preload_material_loads` 和 `render/preload_shader_loads` 统计首次成功载入的材质与程序。相同修订下重复请求，新增加载和上传数应为零。可用 `Runtime.RenderPreloadQueue`、`Runtime.OffscreenSubmission` 和 `Runtime.SharedRenderResourcesGPU` 分别核对入队、设备失败及多视口像素。
 
+## 自定义材质的静态顶点输入
+
+网格首次载入时统一检查顶点与索引区间、各属性偏移和有限值。静态自定义材质的颜色、预深度及过绘制通道直接使用同一个已校验的网格缓冲，保留原始索引区间与区段起点。切换到自定义材质不再读取第二次网格，也不再重新排列或上传完整顶点。顶点步长、位置、法线、颜色和 UV 偏移参与管线缓存键。网格修订后按新布局选择管线，着色器修订后清除该着色器的所有布局变体。程序生成的天空几何不绑定网格输入。
+
+缺少颜色时使用白色 RGBA，缺少 UV 时使用零坐标。静态自定义材质每次绘制一个实例，首实例为零，因此第二个顶点槽只需一条按实例读取的 24 字节常量记录。记录在首次遇到缺失属性时创建，由同一 Runtime、设备和提供器下的所有视口共用，最后一个视口释放时销毁。仅使用内置材质或自定义完整顶点布局时不创建该缓冲。创建失败会报告设备错误，跳过依赖缺失输入的区段，下一次绘制重试。
+
+帧计时 `render/resolve_shader_vertices` 只覆盖创建该缺省记录的工作。`Runtime.ShaderVertexInput` 检查属性描述和缺省值。`Runtime.ShaderVertexGPU` 使用同一着色器检验六种布局的颜色、深度和过绘制，拒绝同一资源修订在同一缓存周期内重复读取，并检查跨视口复用、修订与释放。
+
 ## 多级纹理上传
 
 资源提供器可直接实现 `IRuntimeResourceProvider::ResolveTexturePrefetch`，通过 `TexturePrefetchSource` 提供不可变文件的绝对路径与布局。需要直接使用内存产物时，独立实现 `ITextureUploadSourceProvider`，通过 `ResolveTextureUploadSource` 返回 `TextureUploadSource`。它复用相同布局，`ArtifactBytes` 与文件路径必须且只能提供一种。运行时只在提供器所属线程解析来源，有扩展时只调用扩展。解析失败、描述无效或抛出异常时，所需纹理走同步 `LoadTexture`，不重复调用另一个解析入口。
@@ -47,6 +55,8 @@ bool RenderOnce(GRuntime::IRuntimeViewport& viewport, const GRuntime::RenderView
 `RenderView::EnableTexturePrefetch` 默认关闭。开启后，视锥外符合条件的材质只在对象原点距当前视口相机不超过 80 米时参与近邻预测。文件与内存来源使用相同的距离判断，共用缓存的视口各自判断。使用方需要提前准备更远的资源时，可用 `IRenderResourcePreloader` 提交明确的资源清单。可见性、LOD 和阴影裁剪独立于该距离。
 
 预测预取每帧仍以 8 MiB 为限，包含行内填充。剩余预算不足一整行时保留当前层和行号。显式预热接手续传时只上传尚未完成的行。设备报告失败后，运行时丢弃可能写入部分数据的目标，保留诊断。所需纹理可通过原同步路径在新目标上重试。整张纹理及采样器准备成功后才能共享。
+
+镂空材质等待文件纹理时，颜色、深度和阴影均跳过尚无有效遮罩的投射物。对单层方向光图集，只有上次提交成功、相机及场景等缓存条件完全相同、每张缺失遮罩仍处于同修订的排队、读取或上传状态时，才可重复显示已有图集。任一遮罩发布、失败、取消、换版或关闭预取后，下一帧重新收集投射物。分层更新、变换预览和跨相机复用均要求完整图集。此检查只在有未完成遮罩时执行。回归见 `Runtime.SharedRenderResourcesGPU`。
 
 `Runtime.TextureUpload` 对照串行结果检查多级、立方体、带填充的行、跨帧续传和越界拒绝。`Runtime.OffscreenSubmission` 检查预热与同步回退同时失败后丢弃目标和同修订重试。`Runtime.SharedRenderResourcesGPU` 通过来源查询次数、上传统计和读回像素核对混合来源下两个视口的 80 米预测边界、远处资源的显式预热和未完成上传的接续。
 
@@ -90,12 +100,53 @@ bool RenderOnce(GRuntime::IRuntimeViewport& viewport, const GRuntime::RenderView
 
 Windows 下可用 `RuntimeRenderSnapshotGPUChecks.exe <SDK目录> --benchmark --frame-timing=<绝对路径前缀>` 单独复测。场景包含 4096 个网格，32 个在视锥内。预热两帧后逐帧修改另一个节点上刚体的重力系数。把 `--benchmark` 换成 `--benchmark-layer` 可逐帧切换一个可见网格的图层。两种测试都连续 48 帧核对可见实例数，汇总变换上传字节数，并比较首尾像素。取计时文件最后 48 个 `render/extract_scene` 样本，避免计入首次提取和预热。
 
+### 每个视图的深度与局部光照
+
+主视图与平面反射分别使用各自的深度、可见批次、投影矩阵和相对原点。SSAA 使用实际场景附件的像素尺寸建网格。光源快照保存全部有效点光与聚光。局部光的空间变化不会拆分颜色实例批次。方向光沿用每层亮度优先的四盏上限。聚光阴影预算只限制图集，不限制直接光。
+
+主视图与有效镜像在准备好两侧接收面后共同分配聚光阴影图集。主视图所需的光源优先，剩余槽位分给仅在镜像中需要的光源。同一光源按场景源索引共享一个槽位，采样矩阵转到镜像坐标系。自定义顶点可能移出原始包围盒，启用接收阴影且声明 `SpotShadow` 块的可见材质在光源层匹配时保守地视为接收者。普通接收面仍检验光锥与绘制包围盒，投射物裁剪规则不变。
+
+1. 清空反向 D32 为零，预绘制内置实体和带 `DepthOnly` 的不透明材质。内置网格两次绘制共享顶点程序、索引、蒙皮、风和叶片覆盖。地形涂层沿用基底深度。预绘制表面着色时使用等深比较且不再写入深度。
+2. 计算通道从原始 D32 开始，逐级取 2×2 的最小值和最大值直到 1×1。奇数边复制末像素。`HiZLevels` 只统计派生级数，原始 D32 为输入，`DebugHiZLevel=0` 选中首次降采样。例如 128×128 的 D32 派生 7 级，0 级为 64×64，6 级为 1×1。每个 16×16 像素块从对应层取得最远和最近深度。背景零值保留远端，仍可使用最近深度。小于一个图块的视图使用归约终点。斜投影直接使用本视图裁剪矩阵的行构造平面。
+3. GPU 为每 32 盏灯写一组位图。前两组 XY 分别保存全深度和最远深度约束下的候选，随后是 64 个对数深度切片。片元将对应 XY 与 Z 求交，再检查图层、距离、锥角和接收阴影标记。透明及无预深度材质使用全深度 XY，避免因背后的几何被剔除。缓冲不足或录制失败会使本帧失败，下次绘制重新建立数据。
+4. 每个视图在上传前按可见着色批次的受光层、相机掩码和实际视锥与作用球的保守相交结果筛掉完全无关的光源，保留场景源索引与阴影槽位的对应关系。无候选且未启用诊断时跳过灯表上传、层级归约和分簇。需要局部光绑定的着色器使用只读零头。CPU 不读回灯表或深度。
+5. 主视图和镜像各自保存 GPU 灯表及其已初始化区间的字节副本。逐条核对表头和灯光记录，包括相对原点、网格参数、作用层和阴影槽号。连续变化合并为一段，每次上传最多 32 段，超过上限时把后续变化并入末段。只有写满整个缓冲时允许轮换存储。灯数缩小时由本次有效灯数约束计算，已初始化的尾部可供下次比对。扩容、资源失效、上传失败、取消或提交失败后，下次使用前重写有效区间。销毁视图释放本视图的缓冲和副本。复用灯表时仍按当前帧的几何与投影重新生成 Hi-Z 和灯光掩码。
+
+`RenderStatistics` 中的分簇统计只计主视图。颜色 `DrawCalls` 不含 `DepthPrepassDrawCalls`。`LocalLightCount` 统计场景全部活动局部灯，`ClusterLightCount` 统计实际进入本视图 GPU 网格的灯。`ClusterLightUploadBytes` 累计成功录制的实际灯表写入量，包含本次写入的表头和合并段内的间隙。首次全量为 `64 × (1 + ClusterLightCount)` 字节，仅改一条灯记录为 64 字节，未上传为零。无候选的诊断帧首次写 64 字节表头，内容不变时复用。`ClusterMaskBytes` 是当帧有效位图字节数，等于 `4 × (2 × ClusterTilesX × ClusterTilesY + 64) × ceil(ClusterLightCount / 32)`。`ClusterDispatches` 含层级归约、灯表计算及诊断时的预深度快照。`render/depth_prepass`、`render/cluster_lights` 和 `render/record_spot_shadows` 是 CPU 录制耗时。
+
+诊断模式单独呈现，`AppliedClusterDebug` 标明实际模式。`LightCount`、`LightBudget` 分别显示片元所在簇的候选数和占场景全部活动局部灯的比例，统计发生在逐材质过滤之前。`DepthSlice` 和 `Tile` 分别显示深度层与屏幕块。仅 `SceneDepth`、`DepthSlice`、`LightCount` 和 `LightBudget` 在颜色绘制前保留原尺寸 D32 预深度快照，与 `HiZ` 派生级共享深度来源。后续材质写深度不会改变这些诊断。正常绘制不复制深度。`SceneDepth` 和 `HiZ` 使用相同的反向深度灰度映射，超出范围的层级钳制到最后一级。`ShadowAtlas` 优先显示方向光图集，其次显示聚光图集，无可用图集时为黑色。诊断不能与线性原色捕获同时使用。
+
+`Overdraw` 在独立的 RGBA16F 附件上重放场景网格颜色批次，包括内置材质、地形涂层、自定义材质和透明表面。保留顶点变形、面剔除、遮罩、植被淡出及自定义片元丢弃，关闭深度读写。每个未丢弃的片元将目标 RGB 平方一次，与材质颜色和透明度无关。附件以 127/128 初始化，覆盖 n 次后为 `(127/128)^(2^n)`，按对数解码并取整。0 次显示黑色，1 至 8 次分档显示，8 次及以上显示红色。天空、UI、阴影及深度预通道不计入场景网格覆盖。
+
+### 按视口读取 GPU 时间戳
+
+窗口和离屏视口均可通过 `dynamic_cast<IRuntimeGpuTiming*>(viewport)` 查询独立扩展。只在视口拥有者线程、绘制和 Runtime 回调以外使用。默认关闭，不申请查询或读取设备。主动调用 `SetGpuTimingEnabled(true)` 后，下次有有效目标的绘制开始采集。官方 SDL SDK 没有时间戳提供方，返回 `Unsupported`。独立开发者采集构建才能提供对应设备的 GPU 结果。
+
+`PollGpuTiming(out)` 不等待 GPU，也不触发绘制。可在正常帧事件后或停绘后手动读取。状态为 `Ready` 时返回最近完成的整条命令样本。`SampleId` 是该视口提交时的序号，`Width` 和 `Height` 是当时输出尺寸。新帧尚未完成时，重复读取可能得到相同的旧序号。视口之间不能比较序号。关闭、不支持、尚无结果或测量失败分别返回 `Disabled`、`Unsupported`、`Pending`、`Failed`，并清空输出。
+
+每个视口最多保留四条待收查询。积压达到上限时跳过新的采集，绘制和提交照常进行。只在正常提交成功后排队。录制或提交失败、输出尺寸改变、离屏目标重建、关闭及销毁均丢弃旧结果。窗口暂时没有可用表面时不新建查询。采样失败不会覆盖绘制错误或让成功的绘制失败。
+
+| 字段 | 所计原生通道 |
+| --- | --- |
+| `DirectionalShadow`、`SpotShadow` | 方向光、聚光阴影图集的实际录制段。镜像共享的图集只记一次 |
+| `DepthPrepass`、`HiZ`、`LightCulling` | 主视图预深度、逐层归约与灯光剔除 |
+| `Forward` | 主视图颜色通道，包含在同一通道绘制的天空、网格或叠加层 |
+| `Reflection` | 镜像子视图的预深度、归约、剔灯和颜色通道，均只累计在此项 |
+| `Display` | 单独的 HDR 或 SSAA 合成、无三维场景的清屏或界面输出 |
+| `Diagnostics` | 原始预深度快照、过绘制计数和诊断显示通道 |
+
+`Segments` 是该阶段实际测得的原生段数，包含同槽多通道和设备拆批。零段表示无数据。有段时 `Nanoseconds` 为该阶段累计的 GPU 纳秒数，允许同一时间戳刻度下为零。未标记的复制、间隙、呈现和 CPU 工作不在这些阶段内，不能把各项相加当作整帧 GPU 时间。
+
 在开启 `GRUNTIME_BUILD_TESTS` 的桌面构建中运行以下测试。
 
 | CTest 用例 | 验证内容 |
 | --- | --- |
 | `Runtime.RenderSnapshotsGPU` | 多视口挂接、变换及绑定记录溢出、显隐、删除、非绘制组件、相机裁剪、跨掩码换层与隐藏槽恢复 |
-| `Runtime.PlanarReflectionGPU`、`Runtime.LightingGPU` | 主视图与反射视图的图层过滤、网格换层后的光源选择 |
+| `Runtime.FrustumMath` | 视锥六平面、相切和跨面光源球、镜像斜裁剪 |
+| `Runtime.PlanarReflectionGPU` | 反射与远原点、仅镜像所需的聚光阴影、主视图图集优先级 |
+| `Runtime.LightingGPU` | 0 至 1024 灯、静止复用、视锥重入、单条与交错更新、层掩码和上传字节、SSAA、奇数尺寸、同深度层带孔与完整表面的候选差异、透明写深度、位移接收面和阴影预算 |
+| `Runtime.GpuTiming` | CPU 模拟时间戳提供方，核对分段、末帧主动读取、队列饱和、乱序完成、尺寸和异常失效 |
+| `Runtime.OffscreenSubmission` | 预绘制、快照、层级归约与颜色的先后顺序，上传失败、计算取消、提交失败、读回拒绝与重试，窗口和离屏视口的计时扩展 |
 | `Runtime.SkinningGPU` | 隐藏时首次提取、骨骼更新、前插角色后的蒙皮和拾取 |
 | `Runtime.ShadowCascadeMath` | 从混合带与过滤边缘反推可遮挡的投影点，检查斜视、缩放、剪切、无效包围和光线方向 |
 | `Runtime.DirectionalShadowsGPU` | 离屏刚体与蒙皮对接收面的阴影、不可达级联的调用数、缓存像素、静态投影体挂接、显隐和光源掩码 |

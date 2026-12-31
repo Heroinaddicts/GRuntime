@@ -36,7 +36,7 @@ GameLogic 工厂通过接收 IGRuntime* 的构造函数创建 Script 和 Module 
 实例借用当前执行会话的 Runtime。脚本工厂在调用构造函数前绑定所属 GameObject。
 构造函数只绑定实例状态。脚本依赖同批装配结果的逻辑放在 OnInitialized，
 模块查找其他模块的逻辑放在 Initialize 或之后的阶段。
-GameLogic 的创建回调显式接收 Runtime 指针。当前 Runtime ABI 为 12，脚本模块 ABI 为 22，分别对应 GRuntimeExport.h 的 RuntimeABIVersion 和 RuntimeScriptApi.h 的 ScriptModuleABIVersion。
+GameLogic 的创建回调显式接收 Runtime 指针。当前 Runtime ABI 为 13，脚本模块 ABI 为 23，分别对应 GRuntimeExport.h 的 RuntimeABIVersion 和 RuntimeScriptApi.h 的 ScriptModuleABIVersion。
 RuntimeProjectSettings 新增 SimulationHz。即使结构体大小未变，旧调用方也不会初始化该字段。宿主、Runtime 和项目原生脚本模块须使用同一版 SDK 重新构建。
 
 脚本执行域与回调
@@ -240,6 +240,8 @@ UI 布局及渲染缓存由 Runtime 管理。GRHI 负责缓冲、纹理、混合
 包含 RuntimeRenderApi.h，调用 Runtime::CreateViewport(NativeWindow,provider,error) 或 CreateOffscreenRenderer(width,height,provider,error)。
 返回 IRuntimeViewport 由使用者 delete；借用 Runtime 与 provider，必须先销毁 viewport 再销毁这两个依赖。全部在宿主线程调用。
 Runtime 内部按需创建共享 Device，多个 viewport 各自持有自己的 Surface 或离屏目标。宿主 SDK 不暴露 GRHI 对象或头文件。
+动态 GRHI 在创建图形 API 前查询 C 导出 GetGRHIAbiVersion，返回值须匹配 GRHI::AbiVersion（当前 1）。缺少导出或版本不符时加载失败。
+此检查独立于 Runtime 和脚本 ABI。发布时配套更新动态库，不在脚本或游戏宿主中直接操作设备。
 窗口呈现使用独立可选扩展 auto* control = dynamic_cast<IPresentationControl*>(viewport)。返回的指针仅在 viewport 存活期间借用。
 在窗口线程、Render 和 Runtime 回调之外调用 control->SupportsPresentationMode(mode)，确认支持后用 control->SetPresentationMode(mode,error) 请求切换。
 每个窗口默认 PresentationMode::VSync。Mailbox 按刷新显示最近一帧，Immediate 可立即呈现且可能撕裂。两者的支持情况取决于当前窗口和后端。
@@ -283,6 +285,18 @@ Billboard 默认关闭，仅适用于已制作多方向侧面及顶部面片的�
 离线 SDL_shadercross 生成 SPIRV/MSL/DXIL 并嵌入发布 DLL；正常运行不依赖 ShaderCompiler/Slang/编译工具。
 RuntimeGenerateShaders 显式重新生成，或运行 GenerateShaders.py --shadercross 工具路径。
 默认从目标平台目录下的 ShaderTools/bin 选取 shadercross。可用 GAMESPROUT_SHADER_TOOLS_ROOT 指向独立工具包。如果构建机无法运行目标工具，用 GRUNTIME_HOST_SHADERCROSS 指定构建机可执行文件的完整路径。常规构建直接使用已生成的着色器。
+
+自定义网格图形程序
+ShaderRenderData.Passes 首位为 ForwardPlus。Blend=Opaque 且 DepthWrite=true 时必须启用 DepthTest、使用 DepthCompare=LessEqual 并追加匹配的 DepthOnly。关闭测试或改用其他比较方式时，单通道和双通道均拒绝。
+源声明、预处理包和直接提供给 Runtime 的数据遵守同一规则。Opaque 不写深度时仅使用首项。Alpha 和 PremultipliedAlpha 无论是否写深度都只使用首项，允许严格 Less。
+两个通道使用相同顶点程序、顶点常量布局、剔除、混合和深度状态。深度片元独立、无颜色输出，裁剪与颜色一致，只能使用同名同类型的材质子集，禁止访问分簇资源。
+目标包代码区按共享 VS、Color PS、可选 Depth PS 的顺序存放，每组按 Variants 顺序排列。DepthOnly 复用首项 Vertex。首片从 0 开始，后续 Offset 为上一片末尾向上对齐到 4 字节的结果，末片之后不得有多余字节。ShaderProgramCode.Bytes 只含该切片程序字节。
+图形资源使用 DataVersion 3、ShaderVersion 2。修订源程序后重新导入并为目标平台打包。用同版 SDK 重建 Runtime、宿主和原生脚本，不读取旧格式。
+ForwardPlus 片元可 #include "GameSprout/ClusteredLighting.hlsl" 并调用 GameSproutLocalLighting(float4 svPosition, float3 absoluteWorldPosition, float3 worldNormal)。
+依次传入片元 SV_Position、绝对世界位置和世界法线。返回点光与聚光的线性漫反射辐照度，包含可用聚光阴影，未除以 π。平行光和环境项单独处理。
+引擎按实际反射分配槽位。使用该函数时，材质采样对后接聚光图集采样对，再接灯数据和掩码两个只读存储缓冲，ShaderProgramData.StorageBufferCount 为 2。
+普通片元常量后依次追加 SpotShadow（464 字节）和 Cluster（16 字节），两者的 Members 均为空。片元合计最多 4 个常量块和 16 对采样。材质无需声明引擎绑定。
+其余无 Cluster 的程序 StorageBufferCount 为 0。顶点和深度片元均禁止读取分簇数据。
 自定义网格 Shader 使用 GameSproutDraw 时，顶点 b0/space1 必须是 256 字节，依次为四个列主序 float4x4：
 Model、ViewProjection、NormalMatrix 和 ObjectToClip，偏移为 0、64、128、192。缺少第四个矩阵时拒绝绘制并报告着色器错误。
 Model 和 ViewProjection 仍表示局部到绝对世界、绝对世界到裁剪空间，Frame.CameraPosition 为绝对世界点，供世界空间着色使用。
@@ -321,7 +335,7 @@ EnvironmentLightingSettings::ReflectionProbes 是场景拥有的 ReflectionProbe
 平面反射
 EnvironmentLightingSettings::PlanarReflection 提供一个世界 Y 高度的水平镜面。默认关闭。需要物体使用内置 Lit 材质并启用 MaterialRenderData::PlanarReflection。平面的 Height 单位是米，Strength 范围 0 到 1，控制保留多少镜面画面。表面法线、Metallic 和 Roughness 决定可见倒影强度与柔化。
 ResolutionScale 范围 0.125 到 1，按视口等比例缩小，默认 0.5。MaxResolution 为反射目标最大边长，默认 1024 像素，范围 128 到 4096。MaxDistance 单位是米，限制近处接收者和镜面取景范围。LayerMask 与相机可见层取交集，控制哪些对象进入倒影。
-RenderView::EnablePlanarReflections 可关闭视口的额外绘制。仅在上方视角存在可见接收者时生成倒影。反射相机裁剪水面以下几何，跳过参与平面反射的水面材质，复用主视口阴影图集。线性 FP16 倒影在主视口统一应用曝光和色调映射。RenderStatistics::PlanarReflectionDrawCalls、PlanarReflectionWidth 和 PlanarReflectionHeight 分别报告额外绘制和目标大小。
+RenderView::EnablePlanarReflections 可关闭视口的额外绘制。仅在上方视角存在可见接收者时生成倒影。反射相机裁剪水面以下几何，跳过参与平面反射的水面材质，共享主视图的阴影图集。聚光阴影优先满足主视图，仅在镜中可见的接收面使用剩余预算。线性 FP16 倒影在主视口统一应用曝光和色调映射。RenderStatistics::PlanarReflectionDrawCalls、PlanarReflectionWidth 和 PlanarReflectionHeight 分别报告额外绘制和目标大小。
 
 烘焙间接光体积
 将预烘制的 .irradiance 引用放入 IScene::SetEnvironmentLighting 的 IndirectLightVolumes。每个 BakedIndirectVolume 使用世界 AABB 的 Center 和 Size，单位为米。Intensity 接受 0 到 16，0 关闭该体积。BlendDistance 从盒内边界向内部渐变，0 使用硬边界。多个体积重叠时，较高 Priority 覆盖较低 Priority，边缘按各自距离混合。
@@ -339,18 +353,37 @@ ILightComponent::RequestShadowRefresh() 请求每个使用该方向光的视口�
 点光源和聚光灯
 ILightComponent::SetSettings 接受 LightType::Point 和 LightType::Spot。两者使用 Transform 世界位置、线性 HDR 颜色和相对强度，照度按距离平方衰减并在 Range 米处平滑归零。
 聚光灯沿 Transform 局部 +Z 朝向照射。SetSpotAngles 接受以度为单位的完整内锥角和外锥角，外锥角范围 1 到 179 度，内锥角范围 0 到外锥角。
-内置 Lit 按物体 Layer 和网格世界包围范围选择局部光源，每个绘制对象最多接收四个局部光源。使用同一组光源的实例仍可合批。
+GPU Clustered Forward+ 统一处理局部光。Depth Prepass 绘制写深度的不透明表面。Reverse-Z Hi-Z 每次按 2×2 同时归约两个 float32 平面，min 为最远端，max 为最近端。清屏样本的深度为 0。
+默认图块大小为 16×16 像素，每个图块有两套 XY 掩码。仅已预绘制的不透明颜色阶段按远近深度收紧图块，并利用六个朝内边界平面的非负线性组合保守剔除范围球够不到边角的灯。
+透明和其他未预绘制表面使用全深度 XY 掩码。两种路径均与当前片元所在的独立对数 Z 层掩码取交集，共 64 层。受光结果还取决于物体 Layer、距离和锥角。
+点光与聚光没有每物体数量上限。方向光按层独立处理，每层最多四盏。GPU 地址或资源不足时报告失败，不截断灯表。
+RenderStatistics.LocalLightCount 是全场活动点光源和聚光灯总数。ClusterLightCount 是主视图交给 GPU 分簇的候选灯数。
+按视图受光层及光源范围球与视锥是否相交筛选整幅视图的候选。平面反射独立筛选，其灯表统计不累加到主视图。
+ClusterLightUploadBytes 仅统计主视图本帧成功录制的灯表写入字节数。灯表驻留并按视图独立复用，首次或整表上传为 64 × (1 + ClusterLightCount) 字节。
+表头和每条灯记录均为 64 字节，仅变化时写入。相邻变化合并，最多 32 个写入区间，超过时最后一区间扩展至最后一处变化，计入中间未变的字节。
+每 32 盏候选灯分为一组，尾组只算有效成员。全为点光源时，首条记录的原填充位保存组内受光层掩码的交集，否则为 0。改变灯型或受光层时还可能重写组内首条记录。
+内置纯漫反射材质命中公共层时，对同一掩码按原顺序逐灯累加。分组不限制灯数，不增加每条记录的字节数。自定义入口 GameSproutLocalLighting 的三个参数不变。
+表头和有效记录不变时上传量为 0。有候选灯时仍按当前深度构建 Hi-Z 和掩码。候选顺序、相对原点、层或阴影槽变化都可能影响记录。
+无候选且未请求诊断时跳过上传、Hi-Z 和分簇。无候选的诊断帧首次建立空表写入 64 字节，表头不变时复用为 0。
+缓冲扩容或命令取消、提交失败导致驻留记录失效后，下次需要该表时重新上传整张有效表。录制字节数不代表已提交成功，宿主还要检查 Render 的返回值。
+ClusterTilesX、ClusterTilesY、ClusterDepthSlices 表示网格尺寸。ClusterMaskBytes 仅计有效掩码，每项按 ClusterLightCount 每 32 盏占一个 32 位字向上取整，不含 Hi-Z 存储。
+HiZLevels 只计派生级数。每级两个平面共用一次调度。DepthPrepassDrawCalls 单列预绘制次数，DrawCalls 不含深度预绘制。
+RenderView.ClusterDebug 默认 None。诊断要求 DrawScene 且关闭 CaptureLinearColor。Tile 显示屏幕图块，SceneDepth 显示 Depth Prepass 结束时生成 Hi-Z 所用的反向深度。
+DepthSlice 按该深度选层，LightCount 和 LightBudget 显示对应簇过滤前的候选数及其占全场活动局部灯的比例。后续透明通道写深度不改变这些诊断所用的深度。
+HiZ 只显示所选级的最小值平面。DebugHiZLevel 从 0 开始，对应第一次 2×2 归约，超范围取最后一级。
+仅 SceneDepth、DepthSlice、LightCount 和 LightBudget 需要预绘制深度快照。ClusterDispatches 计入这次调度。普通帧不执行这次复制。
+ShadowAtlas 优先显示方向光图集，其次聚光图集。Overdraw 在独立绘制中关闭深度测试，累计内置与自定义网格裁剪后的覆盖。成功后用 RenderStatistics.AppliedClusterDebug 核对实际模式。
 聚光灯的 Shadows 使用同一视口图集。Resolution 表示单灯瓦片边长。Distance 和 FadeStart 控制距相机的有效阴影范围，NearPlane 控制聚光灯投影的近裁剪面，必须小于 Range。
 读取 IScene::GetEnvironmentLighting() 中的 SpotShadows，修改后用 SetEnvironmentLighting 保存场景预算。MaxLights 范围 0 到 4，默认 2。MaxResolution 默认 1024，接受 256、512、1024、2048、4096。Editor 的环境照明与天空窗口提供这两项设置。
 宿主通过 RenderView::MaxSpotShadowLights 和 MaxSpotShadowResolution 限制当前视口预算，默认 4 盏与 4096 像素。实际预算取场景与宿主限制的较小值。数量或宿主分辨率设为 0 时关闭聚光灯阴影。
-有可见接收物的聚光灯按 Priority 和相机距离取得瓦片。相同灯具投影与投射物复用瓦片，RequestShadowRefresh 请求下一次绘制重建对应瓦片。
+主视图和有效平面反射共用聚光灯阴影预算。主视图候选先于仅镜像候选，同组内按 Priority 和距离分配瓦片。未获瓦片的灯仍提供直接光。相同灯具投影与投射物复用瓦片，RequestShadowRefresh 请求下一次绘制重建对应瓦片。
 点光源支持实时照明。实时阴影支持方向光和聚光灯。聚光灯的阴影瓦片不分级联与静态层。
 Editor 方向光 Inspector 的「实时阴影」提供缓存开关及高级设置。节点的 Static 菜单提供「Shadow Caster Static」。这些设置会保存进场景，手动重建按钮只发出一次视觉刷新请求。
 
 网格投射和接收阴影
 IMeshRendererComponent 和 ISkinnedMeshRendererComponent 提供 GetShadowCastingMode / SetShadowCastingMode 和 GetReceiveShadows / SetReceiveShadows。SkinnedMeshRenderer 访问同一对象的 MeshRenderer 设置，场景与 Prefab 只保存一份。
 投射默认 On，沿用材质的面剔除。Off 跳过投影绘制，TwoSided 在阴影通道绘制两面，ShadowsOnly 只保留投影并从相机绘制及视口拾取中移除。仍可通过 Hierarchy 选中对象。
-接收默认开启，关闭时内置 Lit 仍计算光照并跳过阴影采样。自定义 Shader 需要相应的投射与接收通道。Visible 控制整个网格渲染器，关闭后也停止投影。
+接收默认开启，关闭时内置 Lit 仍计算光照并跳过阴影采样。自定义 Shader 使用 GameSproutLocalLighting 时同样遵守聚光阴影接收设置。DepthOnly 只负责相机深度预绘制。Visible 控制整个网格渲染器，关闭后也停止投影。
 
 骨骼网格实例化
 动画和装备沿用现有 Mesh、MeshRenderer、SkinnedMeshRenderer 和 Animator。模型导入后可直接播放 Clip 或 Controller，并用 SetAnimatorObjectID 将共用骨架的装备绑定到同一个 Animator。

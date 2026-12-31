@@ -400,6 +400,7 @@ bool Renderer::DrawShadowAtlas(GRHI::ICommandBuffer& command,GRHI::ITexture& atl
     passDescription.ClearDepth=1;
     auto* pass=command.BeginRenderPass(passDescription);
     if(!pass)return Fail(DeviceError("Begin depth-only directional shadow pass"));
+    TagGpuPass(GpuStage::DirectionalShadow);
     ShadowPassScope passScope{command,pass};
     for(const auto& work:tiles) {
         pass->SetViewport(work.Viewport);
@@ -425,6 +426,7 @@ bool Renderer::RenderShadows(GRHI::ICommandBuffer& command,const FrameView& view
         _SceneLights[_ShadowLightIndex].Shadows.Distance<=view.Camera.Projection.NearPlane) {
         _ShadowUniform.Info={};
         _ShadowValid=false;
+        _PendingShadowMasks.clear();
         return true;
     }
 
@@ -475,6 +477,13 @@ bool Renderer::RenderShadows(GRHI::ICommandBuffer& command,const FrameView& view
     // A restricted primary atlas cannot seed a navigation, reflection or
     // preview repair. Those paths can sample outside the original view.
     const bool primaryCoverage=!_PrimaryShadowReceiverCulled||(filterPrimary&&sameView&&sameAspect);
+    if(!_PendingShadowMasks.empty()&&_ShadowValid) {
+        // Pending coverage is strictly frame-equivalent reuse. A missing
+        // billboard must not make a different camera eligible for reuse.
+        if(layered||!sameView||!sameAspect||!SameVector(_ShadowCamera.Position,view.Camera.Position)||
+            _ShadowSceneID!=sceneID||_ShadowSceneRevision!=sceneRevision||_ShadowSkinPoseRevision!=skinPoseRevision||
+            !ShadowMasksInFlight())_ShadowValid=false;
+    }
     const bool sameFitSettings=_ShadowValid&&primaryCoverage&&sameBillboardView&&sameLight&&!refreshRequested&&_ShadowSceneID==sceneID&&(sameAspect||navigationReuse)&&
         _ShadowSettings==settings&&_ShadowLightMask==light.CullingMask&&
         SameVector(_ShadowDirection,light.TowardsLight)&&_ShadowGridOrigin==light.GridOrigin&&
@@ -503,6 +512,7 @@ bool Renderer::RenderShadows(GRHI::ICommandBuffer& command,const FrameView& view
     }
 
     _ShadowValid=false;
+    _PendingShadowMasks.clear();
     if(_ShadowResolution!=settings.Resolution) {
         delete _ShadowAtlas;
         _ShadowAtlas=nullptr;
@@ -626,7 +636,14 @@ bool Renderer::RenderShadows(GRHI::ICommandBuffer& command,const FrameView& view
                 const auto* material=ShadowSectionMaterial(object,section);
                 if(!material)continue;
                 const Material* mask=nullptr;
-                if(!PrepareShadowMask(object,section,*material,mask,pendingMask)) {
+                bool loading=false;
+                if(!PrepareShadowMask(object,section,*material,mask,loading)) {
+                    pendingMask|=loading;
+                    if(loading&&!layered) {
+                        const auto& ref=material->BaseColorTexture;
+                        if(std::find(_PendingShadowMasks.begin(),_PendingShadowMasks.end(),ref)==_PendingShadowMasks.end())
+                            _PendingShadowMasks.push_back(ref);
+                    }
                     if(plant)completePlants=false;
                     continue;
                 }
@@ -993,7 +1010,9 @@ bool Renderer::RenderShadows(GRHI::ICommandBuffer& command,const FrameView& view
         }
     }
     _ShadowHasBillboards=hasBillboards;
-    _ShadowRecorded=!pendingMask;
+    // Only RenderFrame's successful submission promotes the recorded atlas.
+    // Layered updates continue to require a complete caster set.
+    _ShadowRecorded=!pendingMask||!_PendingShadowMasks.empty();
     return true;
 }
 }

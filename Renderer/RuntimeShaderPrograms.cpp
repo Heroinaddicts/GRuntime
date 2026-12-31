@@ -1,5 +1,6 @@
 #include "RuntimeRenderer.h"
 #include "RuntimeMainDepth.h"
+#include "../../Tools/FrameTiming.h"
 #include <algorithm>
 #include <cstring>
 #include <set>
@@ -19,6 +20,10 @@ std::uint32_t ValueSize(ShaderValueType type) {
     }
     return 0;
 }
+bool HasSpotAtlas(const ShaderProgramData& program) {
+    return std::any_of(program.Uniforms.begin(),program.Uniforms.end(),
+        [](const auto& block){return block.Source==ShaderUniformSource::SpotShadow;});
+}
 bool ProgramValid(const ShaderProgramData& data,ShaderProgramStage stage,std::string& error) {
     const auto fail=[&](const char* message){error=message;return false;};
     if(data.Stage!=stage||data.Codes.empty()||data.Codes.size()>8||data.Uniforms.size()>4||data.Textures.size()>16)
@@ -30,7 +35,7 @@ bool ProgramValid(const ShaderProgramData& data,ShaderProgramStage stage,std::st
         if(binding.Slot!=index||binding.Name.empty()||!names.insert(binding.Name).second)
             return fail("Shader texture slots must be dense and property names unique");
     }
-    bool hasFrame=false;
+    bool hasFrame=false,hasCluster=false;
     for(std::size_t index=0;index<data.Uniforms.size();++index) {
         const auto& block=data.Uniforms[index];
         if(block.Slot!=index||!block.Size||block.Size%16||block.Size>16384||block.Members.size()>512)
@@ -46,6 +51,18 @@ bool ProgramValid(const ShaderProgramData& data,ShaderProgramStage stage,std::st
             hasFrame=true;
             continue;
         }
+        if(block.Source==ShaderUniformSource::Cluster) {
+            if(stage!=ShaderProgramStage::Fragment||block.Size!=16||!block.Members.empty()||index+1!=data.Uniforms.size())
+                return fail("Cluster requires one final 16-byte fragment block");
+            hasCluster=true;
+            continue;
+        }
+        if(block.Source==ShaderUniformSource::SpotShadow) {
+            if(stage!=ShaderProgramStage::Fragment||block.Size!=464||!block.Members.empty()||
+                index+2!=data.Uniforms.size()||data.Uniforms.back().Source!=ShaderUniformSource::Cluster||data.Textures.size()>=16)
+                return fail("SpotShadow requires a 464-byte block before Cluster and a free texture slot");
+            continue;
+        }
         if(block.Source!=ShaderUniformSource::Material)return fail("Unknown Shader uniform source");
         names.clear();std::vector<bool> occupied(block.Size,false);
         for(const auto& member:block.Members) {
@@ -59,6 +76,8 @@ bool ProgramValid(const ShaderProgramData& data,ShaderProgramStage stage,std::st
             }
         }
     }
+    if(data.StorageBufferCount!=(hasCluster?2u:0u))
+        return fail("Cluster requires exactly two fragment storage buffers, other programs require none");
     std::set<std::pair<ShaderProgramFormat,ShaderProgramPlatform>> formats;
     for(const auto& code:data.Codes) {
         if(code.EntryPoint.empty()||code.EntryPoint.size()>256||code.EntryPoint.find('\0')!=std::string::npos||
@@ -70,6 +89,50 @@ bool ProgramValid(const ShaderProgramData& data,ShaderProgramStage stage,std::st
         if(code.Format==ShaderProgramFormat::MSL&&code.Bytes.back()!=0)return fail("MSL code must include its terminating NUL");
         if(code.Format==ShaderProgramFormat::SPIRV&&(code.Bytes.size()<20||code.Bytes.size()%4))
             return fail("SPIR-V bytecode is not a complete aligned module");
+    }
+    return true;
+}
+bool ValidatePasses(const ShaderRenderData& data,std::string& error) {
+    const auto fail=[&](const char* message){error=message;return false;};
+    if(data.Passes.empty()||data.Passes.size()>2||data.Passes[0].Name.empty()||data.Passes[0].LightMode!="ForwardPlus")
+        return fail("Shader requires ForwardPlus as its first pass");
+    const auto& color=data.Passes.front();
+    if(static_cast<unsigned>(color.Cull)>2||static_cast<unsigned>(color.Blend)>2||static_cast<unsigned>(color.DepthCompare)>7)
+        return fail("Invalid Shader render state");
+    if(!ProgramValid(color.Vertex,ShaderProgramStage::Vertex,error)||
+       !ProgramValid(color.Fragment,ShaderProgramStage::Fragment,error))return false;
+    const bool opaqueWriter=color.Blend==ShaderBlendMode::Opaque&&color.DepthWrite;
+    // Equal in the second pass cannot identify the first of two coplanar
+    // fragments. Replaying strict Less would incorrectly shade both.
+    if(opaqueWriter&&color.DepthCompare==ShaderDepthCompare::Less)
+        return fail("Opaque depth-writing ForwardPlus cannot use strict Less, use LessEqual with DepthOnly");
+    // All opaque writers must participate in the prepass. A one-pass writer
+    // could overwrite a nearer surface's depth before its Equal color test.
+    if(!opaqueWriter)return data.Passes.size()==1||fail("Unexpected DepthOnly pass on a non-prepass surface");
+    if(!color.DepthTest||color.DepthCompare!=ShaderDepthCompare::LessEqual)
+        return fail("Opaque depth-writing ForwardPlus requires DepthTest and LessEqual");
+    if(data.Passes.size()!=2)return fail("Opaque depth-writing ForwardPlus requires a DepthOnly pass");
+    const auto& depth=data.Passes[1];
+    if(depth.Name.empty()||depth.LightMode!="DepthOnly"||depth.Blend!=ShaderBlendMode::Opaque||
+       !depth.DepthTest||!depth.DepthWrite||depth.DepthCompare!=color.DepthCompare||depth.Cull!=color.Cull)
+        return fail("DepthOnly must match ForwardPlus depth and culling state");
+    // Force the same position and vertex animation in both raster passes.
+    if(depth.Vertex.Stage!=ShaderProgramStage::Vertex||!depth.Vertex.Textures.empty()||depth.Vertex.StorageBufferCount||
+       depth.Vertex.Codes!=color.Vertex.Codes||depth.Vertex.Uniforms!=color.Vertex.Uniforms)
+        return fail("DepthOnly must reuse the ForwardPlus vertex program");
+    if(!ProgramValid(depth.Fragment,ShaderProgramStage::Fragment,error))return false;
+    if(depth.Fragment.StorageBufferCount)return fail("DepthOnly cannot read a cluster before it has been built");
+    for(const auto& texture:depth.Fragment.Textures) {
+        if(std::none_of(color.Fragment.Textures.begin(),color.Fragment.Textures.end(),
+            [&](const auto& candidate){return candidate.Name==texture.Name;}))
+            return fail("DepthOnly cannot introduce material textures");
+    }
+    for(const auto& block:depth.Fragment.Uniforms)for(const auto& member:block.Members) {
+        bool found=false;
+        for(const auto& source:color.Fragment.Uniforms)
+            for(const auto& candidate:source.Members)
+                if(member.Name==candidate.Name&&member.Type==candidate.Type)found=true;
+        if(!found)return fail("DepthOnly must use ForwardPlus material properties with matching types");
     }
     return true;
 }
@@ -99,12 +162,15 @@ GRHI::IShader* CreateProgram(GRHI::IDevice& device,const ShaderProgramData& prog
         case ShaderProgramFormat::Metallib:code.Format=GRHI::ShaderCodeFormat::Metallib;break;
         }
         code.Data=source.Bytes.data();code.DataSize=source.Bytes.size();code.EntryPoint=source.EntryPoint.c_str();
-        code.SamplerCount=static_cast<std::uint32_t>(program.Textures.size());
+        code.SamplerCount=static_cast<std::uint32_t>(program.Textures.size())+(HasSpotAtlas(program)?1u:0u);
+        code.StorageBufferCount=program.StorageBufferCount;
         code.UniformBufferCount=static_cast<std::uint32_t>(program.Uniforms.size());codes.push_back(code);
     }
     GRHI::ShaderDesc description;
     description.Stage=program.Stage==ShaderProgramStage::Vertex?GRHI::ShaderStage::Vertex:GRHI::ShaderStage::Fragment;
-    description.Codes=codes.data();description.CodeCount=codes.size();return device.CreateShader(description);
+    description.Codes=codes.data();description.CodeCount=codes.size();
+    GAMESPROUT_FRAME_SCOPE(Runtime,"render/create_material_shader");
+    return device.CreateShader(description);
 }
 }
 
@@ -114,55 +180,67 @@ Renderer::ShaderGPU* Renderer::Shader(const ResourceReference& reference) {
     if(inserted) {
         try {
             entry.ResourceRevision=_Resources.GetResourceRevision(reference);
-            if(_Resources.LoadShader(reference,entry.Data,entry.Error)) {
-                if(entry.Data.Passes.size()!=1||entry.Data.Passes[0].Name.empty()||entry.Data.Passes[0].LightMode!="Forward")
-                    entry.Error="Runtime currently requires exactly one Forward Shader pass";
-                else {
-                    const auto& pass=entry.Data.Passes[0];
-                    if(static_cast<unsigned>(pass.Cull)>2||static_cast<unsigned>(pass.Blend)>2||static_cast<unsigned>(pass.DepthCompare)>7)
-                        entry.Error="Invalid Shader render state";
-                    else if(ProgramValid(pass.Vertex,ShaderProgramStage::Vertex,entry.Error)&&ProgramValid(pass.Fragment,ShaderProgramStage::Fragment,entry.Error)) {
-                        entry.Vertex=CreateProgram(_Device,pass.Vertex);
-                        if(entry.Vertex)entry.Fragment=CreateProgram(_Device,pass.Fragment);
-                        if(entry.Vertex&&entry.Fragment)entry.Loaded=true;
-                        else entry.Error=DeviceError("Create prepared user Shader program");
-                    }
-                }
+            if(_Resources.LoadShader(reference,entry.Data,entry.Error)&&ValidatePasses(entry.Data,entry.Error)) {
+                const auto& pass=entry.Data.Passes.front();
+                entry.Vertex.reset(CreateProgram(_Device,pass.Vertex));
+                if(entry.Vertex)entry.Fragment.reset(CreateProgram(_Device,pass.Fragment));
+                const bool prepass=entry.Data.Passes.size()==2;
+                if(prepass&&entry.Fragment)entry.DepthFragment.reset(CreateProgram(_Device,entry.Data.Passes[1].Fragment));
+                entry.Loaded=entry.Vertex&&entry.Fragment&&(!prepass||entry.DepthFragment);
+                if(!entry.Loaded)entry.Error=DeviceError("Create prepared user Shader program");
             }
         }catch(const std::exception& failure){entry.Error=failure.what();}
         catch(...){entry.Error="Resource provider threw while loading Shader";}
-        if(!entry.Loaded){delete entry.Vertex;delete entry.Fragment;entry.Vertex=nullptr;entry.Fragment=nullptr;}
+        if(!entry.Loaded){entry.Vertex.reset();entry.Fragment.reset();entry.DepthFragment.reset();}
     }
     if(!entry.Loaded){Diagnostic("Shader "+reference.Guid+"_"+std::to_string(reference.LocalID)+": "+entry.Error);return nullptr;}
     return &entry;
 }
 
+void Renderer::SetCoverageBlend(GRHI::GraphicsPipelineDesc& desc) {
+    // Preserve vertex deformation, culling and arbitrary fragment discard.
+    // Each surviving sample squares the target independently of shader RGB
+    // and alpha. The diagnostic pass decodes this monotonically decreasing value.
+    desc.DepthFormat=GRHI::TextureFormat::Unknown;
+    desc.DepthTest=desc.DepthWrite=false;
+    desc.Blend=GRHI::BlendMode::Custom;
+    desc.SourceColorFactor=GRHI::BlendFactor::Zero;
+    desc.DestinationColorFactor=GRHI::BlendFactor::DestinationColor;
+    desc.SourceAlphaFactor=GRHI::BlendFactor::Zero;
+    desc.DestinationAlphaFactor=GRHI::BlendFactor::One;
+}
+
 GRHI::IGraphicsPipeline* Renderer::ShaderPipeline(const ResourceReference& reference,ShaderGPU& shader,
-    GRHI::TextureFormat format,bool negative,bool skyOverlay) {
-    ShaderPipelineKey key{reference.Guid,reference.LocalID,format,negative,skyOverlay};
+    GRHI::TextureFormat format,bool negative,const ShaderVertexLayout& layout,bool depthOnly,bool overdraw) {
+    if(depthOnly)format=GRHI::TextureFormat::Unknown;
+    ShaderPipelineKey key{reference.Guid,reference.LocalID,format,negative,depthOnly,overdraw,layout};
     if(const auto found=_ShaderPipelines.find(key);found!=_ShaderPipelines.end())return found->second;
-    const auto& pass=shader.Data.Passes[0];
-    const GRHI::VertexBindingDesc binding{0,48};
-    const GRHI::VertexAttributeDesc attributes[]={{0,0,GRHI::VertexFormat::Float3,0},{1,0,GRHI::VertexFormat::Float3,12},
-        {2,0,GRHI::VertexFormat::Float4,24},{3,0,GRHI::VertexFormat::Float2,40}};
+    const auto& pass=shader.Data.Passes[depthOnly?1:0];
+    ShaderVertexInput input;
     GRHI::GraphicsPipelineDesc description;
-    description.VertexShader=shader.Vertex;description.FragmentShader=shader.Fragment;description.ColorFormat=format;
-    description.VertexBindings=&binding;description.VertexBindingCount=1;description.VertexAttributes=attributes;description.VertexAttributeCount=4;
+    description.VertexShader=shader.Vertex.get();
+    description.FragmentShader=depthOnly?shader.DepthFragment.get():shader.Fragment.get();
+    description.ColorFormat=format;
+    input.Describe(layout,description);
     switch(pass.Cull){case ShaderCullMode::Off:description.Cull=GRHI::CullMode::None;break;case ShaderCullMode::Front:description.Cull=GRHI::CullMode::Front;break;case ShaderCullMode::Back:description.Cull=GRHI::CullMode::Back;break;}
     switch(pass.Blend){case ShaderBlendMode::Opaque:description.Blend=GRHI::BlendMode::Opaque;break;case ShaderBlendMode::Alpha:description.Blend=GRHI::BlendMode::Alpha;break;case ShaderBlendMode::PremultipliedAlpha:description.Blend=GRHI::BlendMode::PremultipliedAlpha;break;}
     description.Winding=negative?GRHI::FrontFace::CounterClockwise:GRHI::FrontFace::Clockwise;
     description.DepthFormat=GRHI::TextureFormat::D32_Float;description.DepthTest=pass.DepthTest;description.DepthWrite=pass.DepthWrite;
     description.DepthCompare=MainDepth::Compare(pass.DepthCompare);
-    if(skyOverlay) {
+    if(!depthOnly&&shader.DepthFragment) {
+        description.DepthWrite=false;
+        description.DepthCompare=GRHI::CompareOp::Equal;
+    }
+    if(overdraw)SetCoverageBlend(description);
+    if(!layout.Stride) {
         auto*& vertex=_Shaders[static_cast<unsigned>(PreviewShader::SkyVertex)];
         if(!vertex)vertex=CreatePreviewShader(_Device,PreviewShader::SkyVertex);
         if(!vertex){Diagnostic(DeviceError("Create environment overlay sky vertex"));return nullptr;}
         description.VertexShader=vertex;
-        description.VertexBindings=nullptr;description.VertexBindingCount=0;
-        description.VertexAttributes=nullptr;description.VertexAttributeCount=0;
         description.Cull=GRHI::CullMode::None;
         description.DepthTest=description.DepthWrite=false;
     }
+    GAMESPROUT_FRAME_SCOPE(Runtime,"render/create_material_pipeline");
     auto* pipeline=_Device.CreateGraphicsPipeline(description);
     if(!pipeline){Diagnostic(DeviceError("Create user Shader graphics pipeline"));return nullptr;}
     try {_ShaderPipelines.emplace(std::move(key),pipeline);}catch(...){delete pipeline;throw;}

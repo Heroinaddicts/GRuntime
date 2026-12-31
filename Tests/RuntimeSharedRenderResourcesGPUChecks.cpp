@@ -86,7 +86,7 @@ public:
     bool LoadShader(const ResourceReference&,ShaderRenderData& data,std::string& error)override {
         ++ShaderLoads;data={};error.clear();if(MissingShader){error="Missing Shader fixture";return false;}
         data.Name="Shared shader fixture";ShaderPassData pass;
-        if(ShaderDepthNever)pass.DepthCompare=ShaderDepthCompare::Never;
+        if(ShaderDepthNever){pass.DepthCompare=ShaderDepthCompare::Never;pass.DepthWrite=false;}
         ShaderUniformBlock block;block.Size=224;
         for(unsigned index=0;index<14;++index)block.Members.push_back({"Vector"+std::to_string(index),ShaderValueType::Float4,index*16});
         pass.Vertex.Uniforms.push_back(std::move(block));pass.Fragment.Textures.push_back({"Base",0});
@@ -95,8 +95,16 @@ public:
         Code(Program,ShaderProgramFormat::MSL,ShaderProgramPlatform::Apple,EmbeddedShaders::Name##MSL,EmbeddedShaders::Name##MSLEntry); \
         Code(Program,ShaderProgramFormat::DXIL,ShaderProgramPlatform::Direct3D12,EmbeddedShaders::Name##DXIL,EmbeddedShaders::Name##DXILEntry)
         ADD(MeshNoColorVertex,pass.Vertex);ADD(MeshFragment,pass.Fragment);
+        data.Passes.push_back(std::move(pass));
+        if(!ShaderDepthNever) {
+            ShaderPassData depth;
+            depth.Name=depth.LightMode="DepthOnly";
+            depth.Vertex=data.Passes.front().Vertex;
+            ADD(ShadowFragment,depth.Fragment);
+            data.Passes.push_back(std::move(depth));
+        }
 #undef ADD
-        data.Passes.push_back(std::move(pass));return true;
+        return true;
     }
     std::array<unsigned,4> Loads()const{return {MeshLoads,TextureLoads,MaterialLoads,ShaderLoads};}
 };
@@ -108,6 +116,22 @@ public:
         ++FileQueries;
         if(reference!=TextureRef||FileSource.ArtifactPath.empty())return false;
         source=FileSource;
+        return true;
+    }
+};
+class MaskProvider final:public FileProvider {
+public:
+    ResourceReference LastFileRequest;
+    bool ResolveTexturePrefetch(const ResourceReference& ref,TexturePrefetchSource& source)override {
+        if(ref!=TextureRef&&ref!=FileTextureRef)return false;
+        LastFileRequest=ref;
+        return FileProvider::ResolveTexturePrefetch(TextureRef,source);
+    }
+    bool LoadMaterial(const ResourceReference& ref,MaterialRenderData& data,std::string& error)override {
+        if(!Provider::LoadMaterial(ref,data,error))return false;
+        data.ShadingModel=MaterialShadingModel::Lit;
+        data.AlphaClip=true;
+        data.DoubleSided=true;
         return true;
     }
 };
@@ -136,6 +160,143 @@ void Red(const std::array<unsigned,4>& value){Check(value[0]>100&&value[1]==0&&v
 void Blue(const std::array<unsigned,4>& value){Check(value[2]>100&&value[0]==0&&value[1]==0,"Expected blue shared texture");}
 void Green(const std::array<unsigned,4>& value){Check(value[1]>100&&value[0]==0&&value[2]==0,"Expected green shared texture");}
 void Black(const std::array<unsigned,4>& value){Check(value[0]==0&&value[1]==0&&value[2]==0,"Missing/hidden resource rendered stale cached pixels");}
+void CheckPendingShadows(IGRuntime& runtime,RenderView view,const TexturePrefetchSource& source) {
+    MaskProvider masks;
+    masks.FileSource=source;
+    view.Scene=runtime.CreateScene("Asynchronous shadow coverage");
+    auto* card=view.Scene->CreateGameObject("Cutout");
+    card->AddComponent<IMeshComponent>()->SetMesh(MeshRef);
+    Check(card->AddComponent<IMeshRendererComponent>()->SetMaterials({MaterialRef}),"Bind cutout");
+    auto* sun=view.Scene->CreateGameObject("Sun");
+    auto* light=sun->AddComponent<ILightComponent>();
+    Check(light&&sun->GetTransform()->SetLocalRotation({0,1,0,0}),"Aim cutout light");
+    auto settings=light->GetShadows();
+    settings.Enabled=true;settings.Soft=false;settings.Resolution=512;settings.Distance=20;
+    settings.CascadeCount=1;settings.CacheStaticCasters=false;
+    Check(light->SetShadows(settings),"Enable cutout shadows");
+    std::string error;
+    std::unique_ptr<IRuntimeViewport> target(runtime.CreateOffscreenRenderer(64,64,&masks,error));
+    Check(bool(target),error);
+    const auto render=[&]() {
+        Check(target->Render(view),target->GetLastError());
+        return target->GetStatistics();
+    };
+    const auto initial=render();
+    Check(initial.TexturePrefetchPending&&initial.ShadowMapUpdates==1&&!initial.ShadowDrawCalls&&
+          !initial.DrawCalls,"Pending cutout must not create a solid shadow or a visible card");
+    // The file exceeds the frame budget. Its first transfer cannot finish it.
+    const auto waiting=render();
+    Check(waiting.TexturePrefetchPending&&!waiting.ShadowMapUpdates&&!waiting.ShadowDrawCalls&&
+          !waiting.DrawCalls,"Unchanged in-flight cutout needlessly rebuilt its shadow atlas");
+    for(unsigned i=0;i<400&&target->GetStatistics().TexturePrefetchPending;++i) {
+        const auto step=render();
+        if(step.TexturePrefetchPending) {
+            Check(!step.ShadowMapUpdates&&!step.ShadowDrawCalls,"Rebuilt before cutout publication");
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+    const auto ready=target->GetStatistics();
+    Check(!ready.TexturePrefetchPending&&ready.ShadowMapUpdates==1&&ready.ShadowDrawCalls==1&&
+          ready.DrawCalls==1&&masks.FileQueries==1&&!masks.TextureLoads,
+          "Published cutout did not enter depth, color and shadows together");
+    Check(!render().ShadowMapUpdates,"Completed cutout atlas did not settle");
+    ++masks.Revision;
+    Check(render().TexturePrefetchPending,"Expected a new cutout after invalidation");
+    card->GetTransform()->SetLocalPosition({.125,0,0});
+    const auto moved=render();
+    Check(moved.TexturePrefetchPending&&moved.ShadowMapUpdates==1&&!moved.ShadowDrawCalls,
+          "An incomplete atlas survived a scene change");
+    view.EnableTexturePrefetch=false;
+    const auto required=render();
+    Check(required.ShadowMapUpdates==1&&required.ShadowDrawCalls==1&&masks.TextureLoads==1,
+          "Disabling prefetch reused the partial atlas");
+    target.reset();
+    Check(runtime.DestroyScene(view.Scene),"Release cutout scene");
+}
+void CheckPendingSurface(IGRuntime& runtime,RenderView view,const TexturePrefetchSource& source) {
+    class Surface final:public FileProvider {
+    public:
+        bool LoadMaterial(const ResourceReference& ref,MaterialRenderData& data,std::string&) override {
+            data={};data.ShadingModel=MaterialShadingModel::Lit;data.DoubleSided=true;
+            data.Metallic=.65f;data.Roughness=.65f;data.EnvironmentReflections=false;
+            data.SpecularHighlights=false;
+            if(ref==FileMaterialRef)data.Textures.push_back({"ORMTexture",TextureRef});
+            return true;
+        }
+    } maps;
+    maps.FileSource=source;
+    view.Scene=runtime.CreateScene("Surface map publication");
+    view.EnableTexturePrefetch=true;
+    auto* card=view.Scene->CreateGameObject("Lit quad");
+    card->AddComponent<IMeshComponent>()->SetMesh(MeshRef);
+    auto* material=card->AddComponent<IMeshRendererComponent>();
+    Check(material->SetMaterials({MaterialRef}),"Bind plain Lit material");
+    auto* sun=view.Scene->CreateGameObject("Sun");
+    Check(sun->GetTransform()->SetLocalRotation({0,1,0,0})&&sun->AddComponent<ILightComponent>(),
+          "Aim surface test light");
+    std::string error;
+    std::unique_ptr<IRuntimeViewport> target(runtime.CreateOffscreenRenderer(64,64,&maps,error));
+    Check(bool(target),error);
+    const auto plain=Pixel(*target,view);
+    Check(!target->GetStatistics().TexturePrefetchPending&&!maps.FileQueries,"Unmapped material requested a texture");
+    Check(material->SetMaterial(0,FileMaterialRef),"Bind textured Lit material");
+    const auto waiting=Pixel(*target,view);
+    Check(target->GetStatistics().TexturePrefetchPending&&plain==waiting,
+          "A pending ORM map changed the surface's authored scalar parameters");
+    for(unsigned i=0;i<400&&target->GetStatistics().TexturePrefetchPending;++i) {
+        Check(target->Render(view),target->GetLastError());
+        if(target->GetStatistics().TexturePrefetchPending)std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    Check(!target->GetStatistics().TexturePrefetchPending&&Pixel(*target,view)!=plain&&
+          maps.FileQueries==1&&!maps.TextureLoads&&target->GetStatistics().DepthPrepassDrawCalls==1,
+          "Published ORM did not replace the scalar parameters on the existing surface");
+    target.reset();
+    Check(runtime.DestroyScene(view.Scene),"Release surface scene");
+}
+void CheckSiblingPublication(IGRuntime& runtime,RenderView view,const TexturePrefetchSource& source) {
+    // Start two distinct visible reads. Only the first can be in flight and
+    // even its first upload spans multiple frames. A sibling can therefore
+    // publish the queued texture without relying on a slow filesystem.
+    MaskProvider masks;
+    masks.FileSource=source;
+    std::string error;
+    std::unique_ptr<IRuntimeViewport> a(runtime.CreateOffscreenRenderer(64,64,&masks,error));
+    std::unique_ptr<IRuntimeViewport> b(runtime.CreateOffscreenRenderer(64,64,&masks,error));
+    Check(a&&b,error);
+    const auto add=[](IScene* scene,const ResourceReference& material) {
+        auto* node=scene->CreateGameObject("Cutout");
+        node->AddComponent<IMeshComponent>()->SetMesh(MeshRef);
+        Check(node->AddComponent<IMeshRendererComponent>()->SetMaterials({material}),"Bind shared cutout");
+    };
+    view.Scene=runtime.CreateScene("Queued coverage");
+    view.EnableTexturePrefetch=true;
+    add(view.Scene,MaterialRef);
+    add(view.Scene,FileMaterialRef);
+    auto* sun=view.Scene->CreateGameObject("Sun");
+    auto* light=sun->AddComponent<ILightComponent>();
+    Check(light&&sun->GetTransform()->SetLocalRotation({0,1,0,0}),"Aim shared cutout light");
+    auto settings=light->GetShadows();
+    settings.Enabled=true;settings.Soft=false;settings.Resolution=512;settings.Distance=20;
+    settings.CascadeCount=1;settings.CacheStaticCasters=false;
+    Check(light->SetShadows(settings),"Enable shared cutout shadows");
+    Check(a->Render(view),a->GetLastError());
+    Check(!a->GetStatistics().DrawCalls&&!a->GetStatistics().ShadowDrawCalls&&
+          a->GetStatistics().TexturePrefetchPending&&masks.FileQueries==2,"Expected two pending cutouts");
+    RenderView sibling=view;
+    sibling.EnableTexturePrefetch=false;
+    sibling.Scene=runtime.CreateScene("Synchronous publication");
+    add(sibling.Scene,masks.LastFileRequest==FileTextureRef?FileMaterialRef:MaterialRef);
+    Check(b->Render(sibling),b->GetLastError());
+    Check(b->GetStatistics().DrawCalls==1&&masks.TextureLoads==1,"Second view did not publish a cutout");
+    Check(a->Render(view),a->GetLastError());
+    const auto& stats=a->GetStatistics();
+    Check(stats.TexturePrefetchPending&&stats.ShadowDrawCalls==1&&stats.ShadowMapUpdates==1,
+          "The newly available mask did not update the first view's atlas");
+    Check(stats.DepthPrepassDrawCalls==1&&stats.DrawCalls==1&&masks.TextureLoads==1,
+          "A sibling published a shadow before the matching depth and color");
+    b.reset();a.reset();
+    Check(runtime.DestroyScene(view.Scene)&&runtime.DestroyScene(sibling.Scene),"Release shared cutout scenes");
+}
 void CheckPreloads(IGRuntime& runtime,Provider& warm,IRuntimeViewport& unrelated,const RenderView& visible) {
     using Kind=RenderPreloadKind;
     using Item=RenderPreloadItem;
@@ -445,6 +606,9 @@ int main(int argc,char** argv) {
         delete first;first=nullptr;delete second;second=nullptr;
 
         const auto fileSource=prefetched.PrefetchSource;
+        CheckPendingShadows(*runtime,prefetchView,fileSource);
+        CheckPendingSurface(*runtime,prefetchView,fileSource);
+        CheckSiblingPublication(*runtime,prefetchView,fileSource);
         constexpr std::uint64_t budget=8u*1024u*1024u;
         const auto publishMemory=[&] {
             auto bytes=std::make_shared<std::vector<std::uint8_t>>(fileSource.ArtifactSize);

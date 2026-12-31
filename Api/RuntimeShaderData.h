@@ -8,15 +8,14 @@
 namespace GRuntime {
 
 // Prepared, platform-neutral descriptions. Runtime never compiles source HLSL.
-// First graphics contract: one Forward pass, canonical float P/N/C/UV inputs at
-// locations 0/1/2/3, fragment Texture2D/sampler pairs, scalar/vector material
-// constants. Skinned user-Shader variants and arbitrary pipeline injection are
-// separate capabilities, not silently substituted with the preview Shader.
+// Pass 0 is ForwardPlus. Opaque depth writers require DepthTest, LessEqual
+// and a matching DepthOnly pass at index 1. Both use the same vertex
+// program, canonical float P/N/C/UV at 0/1/2/3 and identical coverage.
 enum class ShaderProgramStage : std::uint8_t { Vertex, Fragment };
 enum class ShaderProgramFormat : std::uint8_t { SPIRV, MSL, DXIL, Metallib };
 enum class ShaderProgramPlatform : std::uint8_t { Vulkan, Direct3D12, Apple, MacOS, IOS, IOSSimulator };
 enum class ShaderValueType : std::uint8_t { Float, Int, UInt, Float2, Float3, Float4 };
-enum class ShaderUniformSource : std::uint8_t { Draw, Material, Frame };
+enum class ShaderUniformSource : std::uint8_t { Draw, Material, Frame, Cluster, SpotShadow };
 enum class ShaderCullMode : std::uint8_t { Off, Front, Back };
 enum class ShaderBlendMode : std::uint8_t { Opaque, Alpha, PremultipliedAlpha };
 // Authored distance comparisons: Less = closer, Greater = farther. Runtime
@@ -27,6 +26,7 @@ struct ShaderUniformMember {
     std::string Name;
     ShaderValueType Type=ShaderValueType::Float;
     std::uint32_t Offset=0;
+    bool operator==(const ShaderUniformMember&) const = default;
 };
 struct ShaderUniformBlock {
     std::uint32_t Slot=0,Size=0;
@@ -38,8 +38,13 @@ struct ShaderUniformBlock {
     // Frame is the named GameSproutFrame block in either stage: Time,
     // CameraPosition, MainLightDirection, MainLightColor (four float4 values,
     // offsets 0/16/32/48, 64 bytes). Engine blocks retain no material Members.
+    // Cluster is the final ForwardPlus fragment block, one uint4 of draw
+    // flags paired with two view-owned, read-only storage buffers.
+    // SpotShadow is optional immediately before Cluster. It owns a 464 B
+    // camera + projection block and the sampler after all material textures.
     ShaderUniformSource Source=ShaderUniformSource::Material;
     std::vector<ShaderUniformMember> Members;
+    bool operator==(const ShaderUniformBlock&) const = default;
 };
 struct ShaderTextureBinding {
     std::string Name; // Matches a Texture material property; null uses white.
@@ -50,15 +55,17 @@ struct ShaderProgramCode {
     ShaderProgramPlatform Platform=ShaderProgramPlatform::Vulkan;
     std::string EntryPoint;
     std::vector<std::uint8_t> Bytes; // MSL includes its terminating NUL.
+    bool operator==(const ShaderProgramCode&) const = default;
 };
 struct ShaderProgramData {
     ShaderProgramStage Stage=ShaderProgramStage::Vertex;
     std::vector<ShaderProgramCode> Codes;
     std::vector<ShaderUniformBlock> Uniforms;
     std::vector<ShaderTextureBinding> Textures;
+    std::uint32_t StorageBufferCount=0;
 };
 struct ShaderPassData {
-    std::string Name="Forward",LightMode="Forward";
+    std::string Name="ForwardPlus",LightMode="ForwardPlus";
     ShaderProgramData Vertex;
     ShaderProgramData Fragment{ShaderProgramStage::Fragment,{},{},{}};
     ShaderCullMode Cull=ShaderCullMode::Back;

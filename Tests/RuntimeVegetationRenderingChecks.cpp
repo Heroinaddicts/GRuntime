@@ -954,14 +954,33 @@ void CheckRendering(IGRuntime& runtime,IRuntimeViewport& viewport,Resources& res
               warm.Stats.ShadowDrawCalls==cold.Stats.ShadowDrawCalls,"Retained plant batches diverged from a cold view");
     };
     compareView(.05);compareView(2);compareView(0);
-    // Only one of four parts intersects this point light. A representative
-    // cannot supply lighting choices for every instance in a retained batch.
+    // Only one of four parts intersects this point light. The fragment's
+    // cluster must change its lighting without splitting a retained batch.
     auto point=light;point.Type=LightType::Point;point.Range=.75f;
     sunNode->GetTransform()->SetLocalPosition({-.8,.6,1.7});
     Check(sun->SetSettings(point),"Select one part with a point light");
     const auto local=Render(viewport,view);
-    Check(local.Stats.InstancedInstances==6&&local.Stats.VisibleVegetationInstances==2,
-          "Local light did not split singletons from retained three-instance batches");
+    Check(local.Stats.InstancedInstances==8&&local.Stats.VisibleVegetationInstances==2&&
+          local.Stats.LocalLightCount==1&&local.Stats.DepthPrepassDrawCalls==full.Stats.DepthPrepassDrawCalls,
+          "A local light split retained plant batches or changed depth coverage");
+    const auto litPart=[](const auto& frame) {
+        unsigned quadrants=0,redPixels=0,greenPixels=0;
+        for(unsigned y=0;y<128;++y)for(unsigned x=0;x<128;++x) {
+            const unsigned offset=4*(128*y+x);
+            const auto r=frame.Pixels[offset],g=frame.Pixels[offset+1];
+            if(r<=16&&g<=16)continue;
+            quadrants|=1u<<((x/64)+2*(y/64));
+            redPixels+=r>g+16;greenPixels+=g>r+16;
+        }
+        Check(std::has_single_bit(quadrants)&&redPixels>50&&greenPixels>50,
+            "A clustered point light failed to isolate both sections of a single planted part");
+        return quadrants;
+    };
+    const auto firstPart=litPart(local);
+    sunNode->GetTransform()->SetLocalPosition({.8,-.6,1.7});
+    const auto movedLight=Render(viewport,view);
+    Check(movedLight.Stats.InstancedInstances==8&&litPart(movedLight)!=firstPart,
+          "Moving a point light reused stale vegetation lighting or changed batching");
     sunNode->GetTransform()->SetLocalPosition({0,0,0});
     Check(sun->SetSettings(light),"Restore directional light");
     const auto restored=Render(viewport,view);

@@ -1,5 +1,6 @@
 #include "GRuntimeExport.h"
 #include "RuntimeRenderApi.h"
+#include "RuntimeClusterLightingChecks.h"
 #include <array>
 #include <cmath>
 #include <cstring>
@@ -16,7 +17,7 @@ class Provider final:public IRuntimeResourceProvider {
 public:
     std::uint64_t Revision=1;
     MaterialRenderData Material;
-    bool SRGB=true,NormalSRGB=false,Skin=false,UV=true,VertexColor=false;
+    bool SRGB=true,NormalSRGB=false,Skin=false,UV=true,VertexColor=false,CoverageHole=false;
     std::array<std::uint8_t,4> Pixel{255,255,255,255},NormalPixel{128,128,255,255};
     Provider(){Material.ShadingModel=MaterialShadingModel::Lit;Material.Roughness=1;}
     std::uint64_t GetRevision() const override{return Revision;}
@@ -36,6 +37,12 @@ public:
     }
     bool LoadTexture(const ResourceReference& reference,TextureRenderData& data,std::string&) override {
         data={};data.Width=data.Height=1;data.SRGB=reference.LocalID==4?NormalSRGB:SRGB;
+        if(CoverageHole&&reference.LocalID==3) {
+            data.Width=16;data.Pixels.resize(16*4);
+            std::memset(data.Pixels.data(),255,data.Pixels.size());
+            for(unsigned x=6;x<10;++x)data.Pixels[4*x+3]=0;
+            return true;
+        }
         const auto& pixel=reference.LocalID==4?NormalPixel:Pixel;data.Pixels.assign(pixel.begin(),pixel.end());return true;
     }
     bool LoadMaterial(const ResourceReference&,MaterialRenderData& data,std::string&) override{data=Material;return true;}
@@ -43,6 +50,63 @@ public:
 std::array<int,4> Center(IRuntimeViewport& renderer){std::vector<std::uint8_t> bytes;std::string error;Check(renderer.ReadPixels(bytes,error),error);
     const auto& size=renderer.GetStatistics();const auto offset=(std::size_t(size.Height/2)*size.Width+size.Width/2)*4;
     return{bytes[offset],bytes[offset+1],bytes[offset+2],bytes[offset+3]};}
+
+void CheckOverdraw(IGRuntime& runtime,IRuntimeViewport& viewport,Provider& provider) {
+    auto* scene=runtime.CreateScene("Overlapping alpha-tested surfaces");
+    Check(scene,"Cannot create coverage fixture");
+    provider.Skin=false;provider.VertexColor=false;provider.UV=true;provider.SRGB=false;
+    provider.Material={};provider.Material.ShadingModel=MaterialShadingModel::Lit;
+    provider.Material.BaseColorTexture={"0123456789abcdef0123456789abcdef",3};
+    provider.Material.AlphaClip=true;provider.Material.AlphaCutoff=.5f;
+    provider.Material.EnableGPUInstancing=true;
+    ++provider.Revision;
+    RenderView view;view.Scene=scene;view.DrawGrid=false;view.ClusterDebug=ClusterDebugView::Overdraw;
+    view.Camera.Position={0,0,3};
+    view.Camera.Projection.Projection=CameraProjection::Orthographic;view.Camera.Projection.OrthographicHeight=2;
+    Check(TryMakeLookAt(view.Camera.Position,{0,0,0},{0,1,0},view.Camera.View),"Coverage camera failed");
+    // Each row is an expected readback in linear RGBA8. Distinct depths
+    // ensure that accidentally re-enabling depth testing loses samples.
+    constexpr int colors[][3]={{0,0,0},{64,128,191},{128,255,128},{191,255,64},{255,255,0},
+                              {255,191,0},{255,128,0},{255,64,0},{255,0,0}};
+    const auto render=[&] {
+        Check(viewport.Render(view),viewport.GetLastError());
+        Check(viewport.GetStatistics().AppliedClusterDebug==ClusterDebugView::Overdraw,
+              "Coverage view was not presented");
+        return Center(viewport);
+    };
+    for(unsigned hits=0;hits<=12;++hits) {
+        if(hits) {
+            auto* node=scene->CreateGameObject("Layer");
+            node->GetTransform()->SetLocalPosition({0,0,1.0-.1*hits});
+            node->AddComponent<IMeshComponent>()->SetMesh({"0123456789abcdef0123456789abcdef",1});
+            Check(node->AddComponent<IMeshRendererComponent>()->SetMaterials({{"0123456789abcdef0123456789abcdef",2}}),
+                  "Cannot assign coverage material");
+        }
+        const auto pixel=render();
+        const auto& wanted=colors[hits<8?hits:8];
+        for(unsigned c=0;c<3;++c)Check(std::abs(pixel[c]-wanted[c])<=1,
+            "Wrong overdraw color after "+std::to_string(hits)+" covered surfaces, channel "+std::to_string(c)+
+            " read "+std::to_string(pixel[c]));
+        if(hits>1)Check(viewport.GetStatistics().InstancedInstances==hits,"Coverage lost a color instance");
+    }
+    // An alpha hole must skip the blend entirely. A nearby opaque sample
+    // still saturates, both for a single instanced draw and separate draws.
+    provider.CoverageHole=true;++provider.Revision;
+    for(bool instanced:{true,false}) {
+        view.EnableGPUInstancing=instanced;
+        const auto hole=render();
+        Check(!hole[0]&&!hole[1]&&!hole[2],"Alpha-clipped fragments contributed to overdraw");
+        std::string error;
+        std::vector<std::uint8_t> bytes;
+        Check(viewport.ReadPixels(bytes,error)&&bytes.size()==128*128*4,error);
+        const auto side=(64*128+80)*4;
+        Check(bytes[side]>253&&bytes[side+1]<2&&bytes[side+2]<2,"Coverage missing beside alpha hole");
+    }
+    view.ClusterDebug=ClusterDebugView::None;view.ClearColor={0,0,0,1};
+    Check(viewport.Render(view)&&Center(viewport)[0]==0&&
+          viewport.GetStatistics().AppliedClusterDebug==ClusterDebugView::None,
+          "Coverage state leaked into the ordinary color pass");
+}
 }
 int main(int argc,char** argv){
     IGRuntime* runtime=nullptr;IRuntimeViewport* viewport=nullptr;Provider provider;std::string error;
@@ -58,6 +122,10 @@ int main(int argc,char** argv){
         Check(TryMakeLookAt(view.Camera.Position,{0,0,0},{0,1,0},view.Camera.View),"Camera failed");
         const auto render=[&]{Check(viewport->Render(view),viewport->GetLastError());return Center(*viewport);};
         auto pixel=render();Check(pixel[0]==0&&pixel[1]==0&&pixel[2]==0,"Lit invented a preview/ambient light");
+        const auto unlit=viewport->GetStatistics();
+        Check(unlit.DepthPrepassDrawCalls==1&&!unlit.ClusterDispatches&&!unlit.ClusterMaskBytes&&
+              !unlit.LocalLightCount&&!unlit.HiZLevels&&!unlit.ClusterTilesX&&!unlit.ClusterTilesY,
+              "The unlit scene skipped depth coverage or built an unused cluster grid");
         auto* sunObject=scene->CreateGameObject("Sun");
         // The surface normal points +Z. Unity lights emit along local +Z, so
         // rotate this source toward -Z to illuminate the camera-facing side.
@@ -146,6 +214,85 @@ int main(int argc,char** argv){
         auto localSettings=local->GetSettings();localSettings.Type=LightType::Point;localSettings.Range=4;localSettings.Intensity=.3f;
         Check(local->SetSettings(localSettings),"Cannot create Point light fixture");
         const int nearPoint=render()[0];Check(nearPoint>60,"Point light did not reach a receiver facing it");
+        // A single source and the same energy split over three mask words
+        // must be indistinguishable. In particular, bit 31 is not a sentinel.
+        std::vector<ILightComponent*> distributed;
+        auto fraction=localSettings;fraction.Intensity/=65;
+        Check(local->SetSettings(fraction),"Cannot distribute point energy");
+        for(int i=1;i<65;++i) {
+            auto* node=scene->CreateGameObject("Distributed light");
+            node->GetTransform()->SetLocalPosition({0,0,1});
+            auto* part=node->AddComponent<ILightComponent>();
+            Check(part&&part->SetSettings(fraction),"Cannot add distributed light");
+            distributed.push_back(part);
+        }
+        Check(std::abs(render()[0]-nearPoint)<=1,"Local light accumulation truncated a mask word");
+        const auto grid=viewport->GetStatistics();
+        Check(grid.LocalLightCount==65&&grid.ClusterLightCount==65&&grid.ClusterLightUploadBytes==66*64&&
+              grid.ClusterDepthSlices==64&&grid.ClusterTilesX==8&&grid.ClusterTilesY==8&&
+              grid.HiZLevels==7&&grid.ClusterDispatches==8&&grid.ClusterMaskBytes==(2*8*8+64)*3*4&&
+              grid.DepthPrepassDrawCalls==1&&grid.DrawCalls==1,"Unexpected cluster, reduction or prepass coverage");
+        // Leave a single contributor in the last word, with every earlier
+        // overlapping source masked away. Switch the receiver layer in place.
+        local->SetCullingMask(1);for(auto* part:distributed)part->SetCullingMask(1);
+        auto* last=distributed.back();
+        last->SetIntensity(localSettings.Intensity);last->SetCullingMask(1u<<31);
+        Check(object->SetLayer(31)&&std::abs(render()[0]-nearPoint)<=1,"A high-bit layer lost the final light");
+        Check(object->SetLayer(0),"Cannot restore receiver layer");
+        for(auto* part:distributed)part->SetEnabled(false);
+        Check(local->SetSettings(localSettings)&&render()[0]==nearPoint,"A stale mask survived light removal");
+        const auto originalProjection=view.Camera.Projection;
+        view.Camera.Projection.Projection=CameraProjection::Perspective;
+        Check(viewport->Resize(129,97,error),error);
+        Check(std::abs(render()[0]-nearPoint)<=2&&viewport->GetStatistics().ClusterTilesX==9&&
+              viewport->GetStatistics().ClusterTilesY==7&&viewport->GetStatistics().HiZLevels==8,
+              "Perspective lighting or trailing odd pixel lost after resize");
+        for(auto mode:{ClusterDebugView::LightCount,ClusterDebugView::DepthSlice,ClusterDebugView::HiZ,
+                       ClusterDebugView::SceneDepth,ClusterDebugView::Tile,ClusterDebugView::LightBudget,
+                       ClusterDebugView::ShadowAtlas,ClusterDebugView::Overdraw}) {
+            view.ClusterDebug=mode;
+            const auto sample=render();
+            Check(viewport->GetStatistics().AppliedClusterDebug==mode,"Debug mode silently drew ordinary color");
+            if(mode==ClusterDebugView::ShadowAtlas)
+                Check(!sample[0]&&!sample[1]&&!sample[2],"An absent shadow atlas retained old depth");
+            else Check(sample[0]||sample[1]||sample[2],"Missing cluster diagnostic at the lit point");
+        }
+        view.ClusterDebug=ClusterDebugView::HiZ;view.DebugHiZLevel=~0u;
+        Check(render()[0]==0,"Coarsest reverse-Z level did not retain background");
+        // Exactly one real pixel contributes to the trailing tile. Any
+        // zero padding or dropped edge texel loses this depth.
+        view.Camera.Projection=originalProjection;
+        view.Camera.Projection.NearPlane=0;
+        const double edgeX=view.Camera.View(0,0)*128./97.,edgeY=-view.Camera.View(1,1)*96./97.;
+        object->GetTransform()->SetLocalPosition({edgeX,edgeY,0});
+        localObject->GetTransform()->SetLocalPosition({edgeX,edgeY,1});
+        const auto edge=[&](ClusterDebugView mode) {
+            view.ClusterDebug=mode;
+            Check(viewport->Render(view),viewport->GetLastError());
+            std::vector<std::uint8_t> rgba;
+            Check(viewport->ReadPixels(rgba,error)&&rgba.size()==129*97*4,error);
+            return rgba[rgba.size()-4];
+        };
+        view.DebugHiZLevel=3; // 16x16, including the single-pixel trailing tile.
+        const auto edgeDepth=edge(ClusterDebugView::SceneDepth);
+        Check(edgeDepth>0&&edge(ClusterDebugView::HiZ)==edgeDepth&&
+              std::abs(int(edge(ClusterDebugView::None))-nearPoint)<=2,
+              "Last partial tile lost its opaque depth or local light");
+        view.DebugHiZLevel=0;
+        view.Camera.Projection=originalProjection;
+        object->GetTransform()->SetLocalPosition({0,0,0});
+        localObject->GetTransform()->SetLocalPosition({0,0,1});
+        Check(viewport->Resize(128,128,error),error);
+        auto project=runtime->GetProjectSettings();
+        for(auto mode:{AntiAliasingMode::SSAA2x,AntiAliasingMode::SSAA4x,AntiAliasingMode::Off}) {
+            project.AntiAliasing=mode;
+            Check(runtime->SetProjectSettings(project,error),error);
+            Check(std::abs(render()[0]-nearPoint)<=2,"SSAA changed local illumination");
+            const auto& stats=viewport->GetStatistics();
+            Check(stats.ClusterTilesX==(mode==AntiAliasingMode::Off?8u:16u)&&
+                  stats.ClusterTilesY==(mode==AntiAliasingMode::SSAA4x?16u:8u)&&
+                  stats.AppliedClusterDebug==ClusterDebugView::None,"Grid did not match the actual scene attachment");
+        }
         localObject->GetTransform()->SetLocalPosition({0,0,2});
         const int farPoint=render()[0];Check(farPoint>6&&farPoint<nearPoint/3,"Point light did not fade with distance");
         Check(local->SetRange(.5f)&&render()[0]==0,"Point lit geometry beyond its range");
@@ -189,7 +336,10 @@ int main(int argc,char** argv){
         auto* bone=scene->CreateGameObject("Bone",object);Check(animator->SetNodeBindings({{"Bone",bone->GetInstanceID()}}),"Skin node binding failed");
         auto* skin=object->AddComponent<ISkinnedMeshRendererComponent>();Check(skin->SetAnimatorObjectID(object->GetInstanceID()),"Skin owner failed");
         Check(render()[0]>55,"Lit skinned vertex shader did not render");bone->GetTransform()->SetLocalPosition({1.5f,0,0});Check(render()[0]==0,"Lit vertex stage ignored skin palette");
-        delete viewport;viewport=nullptr;delete runtime;runtime=nullptr;
+        CheckOverdraw(*runtime,*viewport,provider);
+        delete viewport;viewport=nullptr;
+        ClusterChecks::Run(*runtime);
+        delete runtime;runtime=nullptr;
         std::cout<<"PASS Lit GPU: directional and local attenuation, spot shadow atlas, emission, GGX, sRGB, derivative normals, optional layouts, multiple lights, skinning\n";return 0;
     }catch(const std::exception& failure){std::cerr<<"FAIL "<<failure.what()<<'\n';delete viewport;delete runtime;return 1;}
 }

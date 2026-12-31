@@ -50,6 +50,7 @@ public:
             data.PlanarReflection=true;
             data.Metallic=1;
         } else {
+            if(reference.LocalID==8)data.DoubleSided=true;
             data.EmissionColor=reference.LocalID==4?Color{.75f,0,0,1}:
                 reference.LocalID==5?Color{0,.75f,0,1}:Color{0,0,.75f,1};
         }
@@ -72,6 +73,68 @@ std::array<std::uint8_t,3> ProjectPixel(const std::vector<std::uint8_t>& image,c
     Check(x>=0&&x<camera.Width&&y>=0&&y<camera.Height,"Test point outside viewport");
     const auto offset=(std::size_t(y)*camera.Width+x)*4;
     return {image[offset],image[offset+1],image[offset+2]};
+}
+
+void CheckReflectedSpot(IGRuntime& runtime,IRuntimeViewport& viewport) {
+    auto* scene=runtime.CreateScene("Mirror-only spot receiver");
+    EnvironmentLightingSettings lighting;
+    lighting.PlanarReflection.Enabled=true;
+    Check(scene->SetEnvironmentLighting(lighting),"Cannot enable mirror-only fixture");
+    CreateMesh(*scene,"Mirror",1,3,{});
+    auto* card=CreateMesh(*scene,"Reflected red",2,4,{0,1,0});
+    Check(card->SetLayer(2),"Cannot set reflected layer");
+    auto* blocker=CreateMesh(*scene,"Shadow only",2,8,{0,1,-.3f});
+    blocker->GetTransform()->SetLocalScale({.25,.25,.25});
+    auto* caster=blocker->GetComponent<IMeshRendererComponent>();
+    caster->SetReceiveShadows(false);
+    Check(blocker->SetLayer(2)&&caster->SetShadowCastingMode(ShadowCastingMode::ShadowsOnly),
+          "Cannot set mirror-only blocker");
+    auto* lamp=scene->CreateGameObject("Mirror-only spot");
+    lamp->GetTransform()->SetLocalPosition({0,1,-.6});
+    LightSettings spot;
+    spot.Type=LightType::Spot;spot.Range=.85f;spot.Intensity=.4f;spot.Color={0,0,1,1};
+    spot.CullingMask=1u<<2;spot.Shadows.Enabled=true;spot.Shadows.Soft=false;
+    spot.Shadows.Distance=20;spot.Shadows.Priority=200;
+    Check(lamp->AddComponent<ILightComponent>()->SetSettings(spot),"Cannot create reflected spot");
+    RenderView view;view.Scene=scene;view.DrawGrid=false;view.ClearColor={0,0,0,1};
+    view.Camera.Position={0,2,-6};view.MaxSpotShadowResolution=256;
+    view.Camera.Projection.Projection=CameraProjection::Orthographic;
+    view.Camera.Projection.OrthographicHeight=.9f;
+    // Aim at the virtual card. Its actual centre lies 1.79 m above this
+    // strip, and even the nearest point of the lamp sphere is outside it.
+    Check(TryMakeLookAt(view.Camera.Position,{0,-1,0},{0,1,0},view.Camera.View),"Cannot aim at the mirror");
+    const auto sample=[&](unsigned budget) {
+        view.MaxSpotShadowLights=budget;
+        Check(viewport.Render(view),viewport.GetLastError());
+        std::vector<std::uint8_t> pixels;std::string error;RenderedCamera camera;
+        Check(viewport.ReadPixels(pixels,error)&&viewport.GetRenderedCamera(camera),error);
+        return ProjectPixel(pixels,camera,{0,-1,0});
+    };
+    const auto lit=sample(0);
+    Check(lit[0]>70&&lit[2]>30&&viewport.GetStatistics().LocalLightCount==1&&
+          !viewport.GetStatistics().ClusterLightCount&&!viewport.GetStatistics().ClusterLightUploadBytes,
+          "Primary view inherited the reflected grid or the reflected spot is missing");
+    const auto shadow=sample(1);
+    Check(shadow[2]<lit[2]/3&&viewport.GetStatistics().SpotShadowLights==1&&
+          viewport.GetStatistics().SpotShadowDrawCalls>0,"Mirror-only receiver did not get its shadow");
+    Check(sample(1)==shadow&&!viewport.GetStatistics().SpotShadowTilesUpdated,"Unchanged mirror atlas was redrawn");
+    auto* primary=CreateMesh(*scene,"Primary receiver",2,5,{.35f,.5f,-3});
+    primary->GetTransform()->SetLocalScale({.1f,.1f,.1f});
+    Check(primary->SetLayer(4),"Cannot set primary receiver layer");
+    auto* primaryLamp=scene->CreateGameObject("Primary low-priority spot");
+    primaryLamp->GetTransform()->SetLocalPosition({.35,.5,-3.6});
+    spot.CullingMask=1u<<4;spot.Shadows.Priority=0;
+    Check(primaryLamp->AddComponent<ILightComponent>()->SetSettings(spot),"Cannot create primary spot");
+    Check(sample(1)==lit&&viewport.GetStatistics().SpotShadowLights==1&&
+          viewport.GetStatistics().ClusterLightCount==1,"Reflected spot displaced the primary view from a shared slot");
+    Check(sample(1)==lit&&!viewport.GetStatistics().ClusterLightUploadBytes,
+          "A stationary reflection must not overwrite the primary light table");
+    Check(sample(2)==shadow&&viewport.GetStatistics().SpotShadowLights==2,"Second slot did not restore reflected shadow");
+    primaryLamp->SetActive(false);
+    view.Camera.Projection.OrthographicHeight=5;
+    Check(sample(1)[2]<lit[2]/3&&viewport.GetStatistics().ClusterLightCount==1,
+          "Receiver entering both views lost the shared atlas mapping");
+    Check(runtime.DestroyScene(scene),"Cannot release reflected shadow fixture");
 }
 }
 
@@ -121,6 +184,19 @@ int main(int argc,char** argv) {
             "Water did not reflect geometry in the correct horizontal position");
         for(std::size_t offset=2;offset<image.size();offset+=4)
             Check(image[offset]==0,"A submerged object escaped the reflection clip plane");
+        auto* source=scene->CreateGameObject("Reflected local source");
+        source->GetTransform()->SetLocalPosition({-1,1,-1});
+        auto* local=source->AddComponent<ILightComponent>();
+        auto point=local->GetSettings();
+        point.Type=LightType::Point;point.Color={0,0,1,1};point.Range=1.8f;point.Intensity=1;
+        point.CullingMask=1u<<2;
+        Check(local->SetSettings(point),"Cannot light the reflected layer");
+        const auto illuminated=render();
+        Check(ProjectPixel(illuminated,camera,{-1,-1,0})[2]>25&&ProjectPixel(illuminated,camera,{1,-1,0})[2]<8,
+              "Oblique capture lost the local light or ignored its layer");
+        Test::CheckTranslatedFrame(*viewport,view,"clustered planar lighting");
+        local->SetEnabled(false);
+        Check(render()==image,"Disabled local light remained in the reflection");
         UIDebugDrawList hud;
         hud.Triangles.push_back({{8,8},{32,8},{20,32},{0,0,.75f,1}});
         view.UIScreenDebugDraw=&hud;
@@ -208,6 +284,7 @@ int main(int argc,char** argv) {
         floor->SetActive(false);
         render();
         Check(!viewport->GetStatistics().PlanarReflectionWidth,"An invisible receiver still rendered a planar view");
+        CheckReflectedSpot(*runtime,*viewport);
         std::cout<<"PASS planar reflection GPU: mirror alignment, HDR, layer filtering, near-plane clip, orthographic projection, streaming re-entry and visibility\n";
         return 0;
     } catch(const std::exception& failure) {

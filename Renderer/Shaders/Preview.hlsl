@@ -356,6 +356,12 @@ void ClipLitSurface(MeshOutput input, float alpha, float3 cameraPosition, float4
     }
 }
 #include "MaskedShadows.hlsl"
+// The coverage blend ignores source color. Preserve all built-in discards.
+float4 OverdrawFragment(MeshOutput input) : SV_Target0
+{
+    MaskedShadowFragment(input);
+    return 0.0;
+}
 cbuffer PreviewLayerUniform : register(b0, space3)
 {
     float4 PreviewLayerTint;
@@ -404,7 +410,7 @@ float4 UIFragment(UIOutput input) : SV_Target0
     return BaseTexture.Sample(BaseSampler, input.UV) * input.Color;
 }
 
-// Built-in Lit. Runtime supplies scene-derived, per-object matching lights.
+// Built-in Lit. Local light visibility is computed on the GPU per view.
 // Colors and output are linear. An sRGB render target applies the output transfer
 // function; a linear offscreen target intentionally returns linear UNorm pixels.
 cbuffer LitUniform : register(b0, space3)
@@ -417,11 +423,7 @@ cbuffer LitUniform : register(b0, space3)
     float4 NormalTextureST;
     float4 StyleParameters; // Strength, light threshold, transition softness, saturation.
     float4 StylizedShadowTint;
-    float4 LocalLightInfo;
-    float4 LocalLightPositions[4];
-    float4 LocalLightDirections[4];
-    float4 LocalLightParameters[4];
-    float4 LocalLightRadiances[4];
+    uint4 GSPClusterDraw;
     float4 PlanarReflection;
     float4 LitLayerTint;
     float4 LitLayerMask;
@@ -487,6 +489,12 @@ Texture2D<float> ShadowTexture : register(t2, space2);
 SamplerState ShadowSampler : register(s2, space2);
 Texture2D<float> DynamicShadowTexture : register(t3, space2);
 SamplerState DynamicShadowSampler : register(s3, space2);
+#define GSP_CLUSTER_BUILTIN
+#ifndef GSP_LIGHT_REGISTER
+#define GSP_LIGHT_REGISTER t11
+#define GSP_MASK_REGISTER t12
+#endif
+#include "../../Api/Shaders/ClusterLighting.hlsl"
 #include "LocalLighting.hlsl"
 #include "PlanarReflection.hlsl"
 
@@ -801,6 +809,11 @@ float4 EvaluateLit(MeshOutput input, bool useReflections, bool useSpatialLightin
     float alpha = max(perceptualRoughness * perceptualRoughness, 0.0025);
     float alphaSquared = alpha * alpha;
     float3 normal = SurfaceNormal(input);
+    // Zero-weight terrain overlays contribute to neither blend channel.
+    // Finish the surface derivatives first. Stylized light bands below
+    // still need their neighbours for fwidth, even at zero paint weight.
+    [branch] if (LitLayerTint.w != 0.0 && base.a == 0.0 && StyleParameters.x <= 0.0)
+        return 0.0;
     float3 view = SafeDirection(CameraPosition.xyz - input.WorldPosition, normal);
     float nDotV = max(saturate(dot(normal, view)), 0.0001);
     float3 f0 = lerp(float3(0.04, 0.04, 0.04), albedo, metallic);
@@ -839,32 +852,68 @@ float4 EvaluateLit(MeshOutput input, bool useReflections, bool useSpatialLightin
         AccumulateDirectLight(light, LightRadiances[index].rgb, shadow, 1.0, nDotL, normal, view, nDotV,
             alphaSquared, f0, diffuse, color, stylizedDirect, stylizedIllumination);
     }
-    [loop] for (int index = 0; index < int(LocalLightInfo.x); ++index)
+    GSPClusterAddress address = GSPClusterAt(input.Position);
+    bool diffuseOnly = CameraPosition.w < 0.5 && StyleParameters.x <= 0.0 && LitCoverage.w == 0.0;
+    // Fetch adjacent words together without changing the accumulation order.
+    // GSPClusterMask returns zero for an absent high word in the last pair.
+    [loop] for (uint first = 0u; first < address.Words; first += 2u)
     {
-        float3 delta = LocalLightPositions[index].xyz - input.WorldPosition;
-        float distanceSquared = dot(delta, delta);
-        float3 light = SafeDirection(delta, normal);
-        float nDotL = saturate(dot(normal, light));
-        float viewThrough = saturate(dot(-light, view));
-        float backlight = LitCoverage.w * saturate(dot(-viewerSideNormal, light)) * viewThrough * viewThrough;
-        if (max(nDotL, backlight) <= 0.0) continue;
-        float attenuation = LocalLightAttenuation(delta, distanceSquared, LocalLightPositions[index].w);
-        float outer = LocalLightDirections[index].w;
-        if (outer >= 0.0)
+        uint2 masks = uint2(GSPClusterMask(address, first), GSPClusterMask(address, first + 1u));
+        if ((masks.x | masks.y) == 0u) continue;
+        [unroll] for (uint lane = 0u; lane < 2u; ++lane)
         {
-            float cosine = dot(-light, LocalLightDirections[index].xyz);
-            float width = LocalLightParameters[index].x - outer;
-            float cone = width > 0.0 ? saturate((cosine - outer) / width) : step(outer, cosine);
-            attenuation *= cone * cone;
+            uint word = first + lane;
+            uint bits = masks[lane];
+            if (bits == 0u) continue;
+            // The same mask and light order apply. For an entire word of
+            // matching diffuse point lights we need only position and radiance,
+            // and no divergent BRDF, cone, layer or shadow tests per light.
+            [branch] if (diffuseOnly && GSPPointWordMatchesLayer(word))
+            {
+                [loop] while (bits != 0u)
+                {
+                    GSPClusterLight pointLight = GSPGetClusterLight(32u * word + uint(firstbitlow(bits)));
+                    bits &= bits - 1u;
+                    float3 delta = pointLight.PositionRange.xyz - input.WorldPosition;
+                    float d2 = dot(delta, delta);
+                    float3 toLight = delta * rsqrt(max(d2, 1e-12));
+                    float cosine = d2 > 1e-12 ? saturate(dot(normal, toLight)) : saturate(dot(normal, normal));
+                    float attenuation = LocalLightAttenuation(delta, d2, pointLight.PositionRange.w);
+                    color += diffuse * (pointLight.Radiance.rgb * attenuation) * cosine;
+                }
+                continue;
+            }
+            [loop] while (bits != 0u)
+            {
+                GSPClusterLight local = GSPGetClusterLight(32u * word + uint(firstbitlow(bits)));
+                bits &= bits - 1u;
+                if (!GSPMatchesLayer(local)) continue;
+                float3 delta = local.PositionRange.xyz - input.WorldPosition;
+                float distanceSquared = dot(delta, delta);
+                float3 light = SafeDirection(delta, normal);
+                float nDotL = saturate(dot(normal, light));
+                float viewThrough = saturate(dot(-light, view));
+                float backlight = LitCoverage.w * saturate(dot(-viewerSideNormal, light)) * viewThrough * viewThrough;
+                if (max(nDotL, backlight) <= 0.0) continue;
+                float attenuation = LocalLightAttenuation(delta, distanceSquared, local.PositionRange.w);
+                float outer = local.DirectionOuter.w;
+                if (outer >= 0.0)
+                {
+                    float cosine = dot(-light, local.DirectionOuter.xyz);
+                    float width = local.InnerCosine - outer;
+                    float cone = width > 0.0 ? saturate((cosine - outer) / width) : step(outer, cosine);
+                    attenuation *= cone * cone;
+                }
+                if (attenuation <= 0.0) continue;
+                int shadowSlot = int(local.ShadowSlot) - 1;
+                float3 shadowNormal = backlight > 0.0 ? -viewerSideNormal : geometricNormal;
+                float shadow = shadowSlot >= 0 ? SpotShadow(shadowSlot, input.WorldPosition, shadowNormal) : 1.0;
+                transmittedColor += albedo * local.Radiance.rgb * (attenuation * backlight * shadow);
+                if (nDotL <= 0.0) continue;
+                AccumulateDirectLight(light, local.Radiance.rgb * attenuation, shadow, saturate(attenuation), nDotL, normal, view, nDotV,
+                    alphaSquared, f0, diffuse, color, stylizedDirect, stylizedIllumination);
+            }
         }
-        if (attenuation <= 0.0) continue;
-        int shadowSlot = int(LocalLightParameters[index].y) - 1;
-        float3 shadowNormal = backlight > 0.0 ? -viewerSideNormal : geometricNormal;
-        float shadow = shadowSlot >= 0 ? SpotShadow(shadowSlot, input.WorldPosition, shadowNormal) : 1.0;
-        transmittedColor += albedo * LocalLightRadiances[index].rgb * (attenuation * backlight * shadow);
-        if (nDotL <= 0.0) continue;
-        AccumulateDirectLight(light, LocalLightRadiances[index].rgb * attenuation, shadow, saturate(attenuation), nDotL, normal, view, nDotV,
-            alphaSquared, f0, diffuse, color, stylizedDirect, stylizedIllumination);
     }
     if (WeatherFlashRadiance.w > 0.5)
     {

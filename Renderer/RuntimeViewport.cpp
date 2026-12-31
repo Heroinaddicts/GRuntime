@@ -158,6 +158,7 @@ bool Renderer::Resize(std::uint32_t width,std::uint32_t height,std::string& erro
         next=_Device.CreateTexture(description);
         if(!next){error=_Device.GetLastError();return false;}
     }
+    if(_GpuTiming)_GpuTiming->Reset();
     delete _ColorTarget;_ColorTarget=next;_Statistics={};_RenderedCamera={};
     _HasRenderedCamera=false;_PixelsReady=false;_LinearCaptureReady=false;return true;
 }

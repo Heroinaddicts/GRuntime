@@ -193,7 +193,6 @@ void Renderer::RebaseDraw(DrawObject& draw) {
     const auto point=_Space.Point(draw.WorldModel.Translation());
     draw.Model(0,3)=point.X;draw.Model(1,3)=point.Y;draw.Model(2,3)=point.Z;
     draw.CullBoxKnown=false;
-    draw.LocalLightGeneration=0;
     draw.ReflectionProbeGeneration=0;
 }
 
@@ -218,7 +217,6 @@ void Renderer::SetDrawTransform(DrawObject& object,const RenderObjectTransform& 
     object.WorldModel=transform.Model;
     object.Normal=transform.Normal;
     object.Negative=transform.Negative;
-    object.LocalLightGeneration=0;
     object.ReflectionProbeGeneration=0;
     object.CullBoxKnown=false;
 }
@@ -273,7 +271,6 @@ bool Renderer::UpdateDrawMesh(DrawObject& draw,const IGameObject& node) {
     draw.SkinOutsideFrustum=false;
     draw.SkinMatrices.clear();
     BindResidentSkin(draw,_Meshes);
-    draw.LocalLightGeneration=0;
     draw.ReflectionProbeGeneration=0;
     _PreparedKnown=false;
     if(_VegetationCells.empty())_OpaqueDrawOrderKnown=false;

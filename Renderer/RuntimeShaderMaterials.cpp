@@ -1,8 +1,6 @@
 #include "RuntimeRenderer.h"
-#include "RuntimeMath.h"
-#include "Resources/BuiltinMeshes.h"
+#include "RuntimeRenderResourceCache.h"
 #include <algorithm>
-#include <bit>
 #include <cmath>
 #include <cstring>
 #include <set>
@@ -56,13 +54,6 @@ bool PackEnvironmentValue(std::uint8_t* target,ShaderValueType type,const Enviro
     }
     return false;
 }
-float ReadFloat(const std::uint8_t* data) {
-    const std::uint32_t bits=std::uint32_t(data[0])|(std::uint32_t(data[1])<<8)|(std::uint32_t(data[2])<<16)|(std::uint32_t(data[3])<<24);
-    return std::bit_cast<float>(bits);
-}
-bool AttributeValid(const MeshRenderData& data,std::int32_t offset,std::uint32_t size) {
-    return offset>=0&&std::uint32_t(offset)<=data.VertexStride&&size<=data.VertexStride-std::uint32_t(offset);
-}
 }
 
 namespace GRuntime {
@@ -112,54 +103,31 @@ bool Renderer::PrepareShaderMaterial(Material& material,ShaderGPU& shader) {
         }
         material.ShaderTextures.push_back(texture);
     }
+    if(shader.DepthFragment) {
+        const auto& depth=shader.Data.Passes[1].Fragment;
+        if(!pack(depth,material.DepthUniforms))return fail(material.Error);
+        // The depth compiler may eliminate textures or assign different
+        // slots. Share resolved textures by property identity, never by slot.
+        for(const auto& binding:depth.Textures) {
+            const auto source=std::find_if(pass.Fragment.Textures.begin(),pass.Fragment.Textures.end(),
+                [&](const auto& value){return value.Name==binding.Name;});
+            if(source==pass.Fragment.Textures.end())return fail("Unknown DepthOnly texture: "+binding.Name);
+            material.DepthTextures.push_back(material.ShaderTextures[source->Slot]);
+        }
+    }
     material.BoundShader=&shader;return true;
 }
 
-bool Renderer::EnsureShaderVertices(MeshGPU& mesh,const ResourceReference& reference,const MeshRenderData* preview) {
-    if(mesh.ShaderVertexBuffer)return true;
-    // Reload prepared bytes once on first custom-Shader use, rather than keep a
-    // second CPU mesh or allocate a second GPU buffer for every preview mesh.
-    MeshRenderData prepared;std::string error;
-    if(!preview) {
-        const bool loaded=IsBuiltinResource(reference)?BuiltinMeshes::Load(reference,prepared,error):
-            _Resources.LoadMesh(reference,prepared,error);
-        if(!loaded){Diagnostic("User Shader mesh: "+error);return false;}
-    }
-    const auto& source=preview?*preview:prepared;
-    if(source.VertexCount!=mesh.Data.VertexCount||source.VertexStride!=mesh.Data.VertexStride||
-        source.PositionOffset!=mesh.Data.PositionOffset||source.NormalOffset!=mesh.Data.NormalOffset||
-        source.ColorOffset!=mesh.Data.ColorOffset||source.UVOffset!=mesh.Data.UVOffset||
-        !source.VertexCount||!source.VertexStride||source.Bytes.size()>512u*1024u*1024u||
-        std::uint64_t(source.VertexCount)*source.VertexStride>source.Bytes.size()||
-        !AttributeValid(source,source.PositionOffset,12)||!AttributeValid(source,source.NormalOffset,12)||
-        (source.ColorOffset!=-1&&!AttributeValid(source,source.ColorOffset,16))||
-        (source.UVOffset!=-1&&!AttributeValid(source,source.UVOffset,8))) {
-        Diagnostic("Prepared mesh layout changed without a resource revision");return false;
-    }
-    struct Vertex {Vector3 Position,Normal;Color Tint;Vector2 UV;};
-    static_assert(sizeof(Vertex)==48);
-    std::vector<Vertex> vertices;vertices.reserve(source.VertexCount);
-    for(std::uint32_t index=0;index<source.VertexCount;++index) {
-        const auto* bytes=source.Bytes.data()+std::uint64_t(index)*source.VertexStride;Vertex vertex;
-        const auto vector=[&](std::uint32_t offset){return Vector3{ReadFloat(bytes+offset),ReadFloat(bytes+offset+4),ReadFloat(bytes+offset+8)};};
-        vertex.Position=vector(source.PositionOffset);vertex.Normal=vector(source.NormalOffset);
-        if(source.ColorOffset>=0){const auto* color=bytes+source.ColorOffset;vertex.Tint={ReadFloat(color),ReadFloat(color+4),ReadFloat(color+8),ReadFloat(color+12)};}
-        if(source.UVOffset>=0)vertex.UV={ReadFloat(bytes+source.UVOffset),ReadFloat(bytes+source.UVOffset+4)};
-        if(!RuntimeMath::IsFinite(vertex.Position)||!RuntimeMath::IsFinite(vertex.Normal)||!RuntimeMath::IsFinite(vertex.Tint)||
-            !std::isfinite(vertex.UV.X)||!std::isfinite(vertex.UV.Y)){Diagnostic("User Shader mesh has nonfinite vertex data");return false;}
-        vertices.push_back(vertex);
-    }
-    GRHI::BufferDesc description;description.Size=vertices.size()*sizeof(Vertex);description.Usage=GRHI::BufferUsage::Vertex;
-    const GRHI::BufferInitialData initial{vertices.data(),description.Size};
-    mesh.ShaderVertexBuffer=_Device.CreateBuffer(description,&initial);
-    if(!mesh.ShaderVertexBuffer){Diagnostic(DeviceError("Create canonical user Shader vertex buffer"));return false;}
-    return true;
-}
-
 bool Renderer::DrawShaderMaterial(GRHI::IRenderPass& target,Material& material,ShaderGPU& shader,MeshGPU& mesh,
-    const ResourceReference& shaderReference,const MeshSection& section,const DrawObject& object,const MeshProjection& projection,GRHI::TextureFormat format) {
-    auto* pipeline=ShaderPipeline(shaderReference,shader,format,object.Negative);if(!pipeline)return false;
-    target.SetPipeline(pipeline);target.SetVertexBuffer(0,mesh.ShaderVertexBuffer);
+    const ResourceReference& shaderReference,const MeshSection& section,const DrawObject& object,const MeshProjection& projection,
+    GRHI::TextureFormat format,bool depthOnly,bool overdraw) {
+    if(depthOnly&&!shader.DepthFragment)return Fail("Missing DepthOnly program in depth submission");
+    const ShaderVertexLayout layout(mesh.Data);
+    if(!mesh.Buffer||!layout.Stride||(layout.NeedsDefaults()&&!_ResourceCache.ShaderDefaults))
+        return Fail("Missing resident user Shader vertex input");
+    auto* pipeline=ShaderPipeline(shaderReference,shader,format,object.Negative,layout,depthOnly,overdraw);if(!pipeline)return false;
+    target.SetPipeline(pipeline);target.SetVertexBuffer(0,mesh.Buffer);
+    if(layout.NeedsDefaults())target.SetVertexBuffer(1,_ResourceCache.ShaderDefaults.get());
     target.SetIndexBuffer(mesh.Buffer,GRHI::IndexFormat::UInt32,static_cast<std::size_t>(mesh.Data.IndexOffset));
     auto frame=_ShaderFrame;
     for(const auto& light:_SceneLights)if(light.CullingMask&(std::uint32_t{1}<<object.Layer)) {
@@ -178,13 +146,30 @@ bool Renderer::DrawShaderMaterial(GRHI::IRenderPass& target,Material& material,S
     for(const auto& block:shader.Data.Passes[0].Vertex.Uniforms)if(block.Source==ShaderUniformSource::Frame) {
         target.SetVertexUniform(block.Slot,&frame,sizeof(frame));animated=true;
     }
-    for(const auto& block:shader.Data.Passes[0].Fragment.Uniforms)if(block.Source==ShaderUniformSource::Frame) {
-        target.SetFragmentUniform(block.Slot,&frame,sizeof(frame));animated=true;
+    const auto& pixel=shader.Data.Passes[depthOnly?1:0].Fragment;
+    for(const auto& block:pixel.Uniforms) {
+        if(block.Source==ShaderUniformSource::Frame) {
+            target.SetFragmentUniform(block.Slot,&frame,sizeof(frame));animated=true;
+        } else if(block.Source==ShaderUniformSource::Cluster) {
+            BindClusterLights(target,object,shader.DepthFragment!=nullptr,block.Slot);
+        } else if(block.Source==ShaderUniformSource::SpotShadow) {
+            // A reflection uses its own camera and remapped matrices, but the
+            // shadow image and sampler still belong to the primary view.
+            const auto& source=_PlanarShadowSource?*_PlanarShadowSource:*this;
+            const auto eye=_Space.Point(projection.Eye);
+            const struct {Vector4 Eye;SpotShadowUniform Shadows;} shadows{{eye.X,eye.Y,eye.Z,1},_SpotShadowUniform};
+            static_assert(sizeof(shadows)==464);
+            target.SetFragmentUniform(block.Slot,&shadows,sizeof(shadows));
+            target.SetFragmentTextureSampler(static_cast<std::uint32_t>(pixel.Textures.size()),
+                source._SpotShadowCount?source._SpotShadowAtlas:_White,source._ShadowSampler?source._ShadowSampler:_DefaultSampler);
+        }
     }
     for(const auto& uniform:material.VertexUniforms)target.SetVertexUniform(uniform.Slot,uniform.Bytes.data(),uniform.Bytes.size());
-    for(const auto& uniform:material.FragmentUniforms)target.SetFragmentUniform(uniform.Slot,uniform.Bytes.data(),uniform.Bytes.size());
-    for(std::size_t slot=0;slot<material.ShaderTextures.size();++slot) {
-        auto* texture=material.ShaderTextures[slot];
+    const auto& uniforms=depthOnly?material.DepthUniforms:material.FragmentUniforms;
+    for(const auto& uniform:uniforms)target.SetFragmentUniform(uniform.Slot,uniform.Bytes.data(),uniform.Bytes.size());
+    const auto& textures=depthOnly?material.DepthTextures:material.ShaderTextures;
+    for(std::size_t slot=0;slot<textures.size();++slot) {
+        auto* texture=textures[slot];
         target.SetFragmentTextureSampler(static_cast<std::uint32_t>(slot),texture?texture->Texture:_White,texture?texture->Sampler:_DefaultSampler);
     }
     target.DrawIndexed(section.IndexCount,1,section.FirstIndex);
@@ -212,7 +197,11 @@ void Renderer::DrawEnvironmentSkyOverlays(GRHI::IRenderPass& target,const FrameV
         }
         auto* shader=Shader(shaderReference);
         if(!shader||!PrepareShaderMaterial(*material,*shader))continue;
-        auto* pipeline=ShaderPipeline(shaderReference,*shader,format,false,true);
+        if(shader->Data.Passes.front().Fragment.StorageBufferCount) {
+            Diagnostic("Environment sky overlay cannot read surface clusters: "+effect.Id);
+            continue;
+        }
+        auto* pipeline=ShaderPipeline(shaderReference,*shader,format,false,{});
         if(!pipeline)continue;
         target.SetPipeline(pipeline);
         target.SetVertexUniform(0,&vertex,sizeof(vertex));

@@ -11,6 +11,7 @@
 #include "RuntimeEnvironment.h"
 #include "../../Tools/FrameTiming.h"
 #include <exception>
+#include <new>
 #include <algorithm>
 #include <type_traits>
 #if !defined(GAMESPROUT_SERVER_ONLY)
@@ -43,6 +44,21 @@ struct DebugBufferScope {
 };
 }
 namespace GRuntime {
+void Renderer::SetGpuTimingEnabled(bool enabled) {
+    if(!_Runtime.IsOwnerThread()||_Rendering||_Runtime.IsExecuting()||_Runtime.IsConstructing()||_Runtime.IsShuttingDown())return;
+    _GpuTimingRequested=enabled;
+    if(!enabled)_GpuTiming.reset();
+    else if(!_GpuTiming)_GpuTiming.reset(new(std::nothrow) GpuTimingQueue);
+}
+
+GpuTimingState Renderer::PollGpuTiming(GpuFrameTiming& out) {
+    out={};
+    if(!_Runtime.IsOwnerThread()||_Rendering||_Runtime.IsExecuting()||_Runtime.IsConstructing()||_Runtime.IsShuttingDown())
+        return GpuTimingState::Failed;
+    if(!_GpuTimingRequested)return GpuTimingState::Disabled;
+    return _GpuTiming?_GpuTiming->Poll(out):GpuTimingState::Failed;
+}
+
 unsigned Renderer::PrepareSceneSampling(AntiAliasingMode mode,std::uint32_t width,std::uint32_t height,bool preserveDepth) {
     // The supersampled RGBA16F and D32F targets share a 192 MiB budget.
     // Check both dimensions before multiplying, even for an oversized surface.
@@ -85,11 +101,15 @@ bool Renderer::RenderFrame(const RenderView& source,Timing timing) {
     if(_Rendering || _Runtime.IsExecuting() || _Runtime.IsShuttingDown() || _Runtime.IsConstructing()) return Fail("Runtime Renderer cannot run inside a Runtime callback, construction or another Render");
     _Error.clear();_Statistics={};_VegetationLODStats={};_ShadowRecorded=false;_SpotShadowRecorded=false;_PlanarParameters={};
     if(!_Surface&&!_ColorTarget){_Statistics={};return true;}
+    GpuTimingFrame measurement(_GpuTiming.get());
     if constexpr(!std::is_same_v<Timing,std::nullptr_t>) {
         if(!_Runtime.IsOwnerThread())return Fail("Scheduled rendering requires the Runtime owner thread");
         if(!timing.InRange())return Fail("earliestSubmit is more than 100 ms in the future");
     }
     if(source.CaptureLinearColor&&(_Surface||!source.DrawScene))return Fail("Linear capture requires an offscreen 3D render");
+    const bool clusterDebug=source.ClusterDebug!=ClusterDebugView::None;
+    if(clusterDebug&&(!source.DrawScene||source.CaptureLinearColor||source.ClusterDebug>ClusterDebugView::Overdraw))
+        return Fail("Cluster diagnostics require a valid 3D display view");
     if(!IsValidStaticFlags(source.RequiredStaticFlags))return Fail("RenderView mesh static flag filter is invalid");
     if(_Surface&&_ColorTarget)return Fail("Viewport has conflicting render targets");
     if(source.DrawScene||source.DrawUI) {
@@ -121,6 +141,7 @@ bool Renderer::RenderFrame(const RenderView& source,Timing timing) {
                 const bool cancelled=_Device.Cancel(command.Command);
                 if(cancelled) command.Command=nullptr;
                 _Statistics={};
+                if(cancelled)measurement.Skip();
                 return cancelled?true:Fail(DeviceError("Cancel unavailable Runtime view"));
             }
             if(result!=GRHI::AcquireFrameResult::Ready) return Fail(DeviceError("Acquire Runtime surface frame"));
@@ -130,6 +151,7 @@ bool Renderer::RenderFrame(const RenderView& source,Timing timing) {
         }
         if(!width || !height || !target.Token) return Fail("Runtime render target has no valid color view or pixel extent");
         ++_Frame;
+        if(_GpuTiming)_GpuTiming->Begin(*command.Command,_Frame,width,height);
         if(!_InstanceFrameSubmitted)InvalidateInstanceUploads();
         _InstanceFrameSubmitted=false;
         MeshProjection meshProjection;
@@ -190,7 +212,6 @@ bool Renderer::RenderFrame(const RenderView& source,Timing timing) {
                 GAMESPROUT_FRAME_SCOPE(Runtime, "render/prepare_draws");
                 PrepareDraws(view,viewProjection);
             }
-            PrepareLocalLights();
             PrepareReflectionProbes(view,*settings);
             {
                 GAMESPROUT_FRAME_SCOPE(Runtime, "render/prepare_instances");
@@ -199,12 +220,14 @@ bool Renderer::RenderFrame(const RenderView& source,Timing timing) {
             {
                 GAMESPROUT_FRAME_SCOPE(Runtime, "render/record_shadows");
                 if(!RenderShadows(*command.Command,view,float(width)/height))return false;
-                if(!RenderSpotShadows(*command.Command,view,viewProjection))return false;
             }
             {
                 GAMESPROUT_FRAME_SCOPE(Runtime, "render/record_planar");
+                // A reflected view builds the shared spot atlas after both
+                // receiver queues are known, before drawing the reflection.
                 if(!RenderPlanarReflection(*command.Command,view,width,height,environment,sky,reflections))return false;
             }
+            if(_PlanarParameters.X==0&&!RenderSpotShadows(*command.Command,view))return false;
             EndTexturePrefetchFrame();
             for(auto* buffer:{_InstanceTransformsBuffer,_SingleInstanceIndicesBuffer,_SkinPaletteOffsetsBuffer,_SkinPaletteBuffer,
                 _ColorInstances.Buffer,_StaticShadowInstances.Buffer,_DynamicShadowInstances.Buffer,_SpotShadowInstances.Buffer})
@@ -235,6 +258,12 @@ bool Renderer::RenderFrame(const RenderView& source,Timing timing) {
             _PlanarParameters.Y*=.5f;
             _PlanarParameters.Z/=float(_SceneSampleRows);
         }
+        auto* sceneDepth=_SceneSampleRows?_SupersampledDepth.get():depth;
+        if(view.DrawScene) {
+            if(!PrepareClusters(*command.Command,view,meshProjection,*sceneDepth,environment))return false;
+            pass.DepthLoad=GRHI::LoadOp::Load;
+            if(clusterDebug)pass.DepthStore=GRHI::StoreOp::Store;
+        }
         // Record dynamic vertices outside a pass. The overlay itself still
         // draws last, after HDR resolve, world debug geometry and scene UI.
         if(view.UIScreenDebugDraw&&!view.UIScreenDebugDraw->Triangles.empty()) {
@@ -243,6 +272,7 @@ bool Renderer::RenderFrame(const RenderView& source,Timing timing) {
         } else _ScreenGeometry.reset();
         command.Pass=command.Command->BeginRenderPass(pass);
         if(!command.Pass) return Fail(DeviceError("Begin Runtime depth/color pass"));
+        TagGpuPass(view.DrawScene?GpuStage::Forward:GpuStage::Display);
         _Statistics.Width=width;_Statistics.Height=height;
         if(view.DrawScene&&!DrawSky(*command.Pass,view,sceneFormat,float(width)/float(height),lights,sky))return false;
         // Reference grid vertices are fixed world coordinates, not relative to the current render tile.
@@ -253,8 +283,16 @@ bool Renderer::RenderFrame(const RenderView& source,Timing timing) {
             if(!DrawPrepared(*command.Pass,_PreparedDraws,view,meshProjection,sceneFormat,lights,environment,reflections))return false;
             if(!DrawWeatherLightning(*command.Pass,view,viewProjection,sceneFormat))return false;
         }
-        const auto depthFormat=depth?depth->GetFormat():GRHI::TextureFormat::Unknown;
-        if(hdr) {
+        const auto depthFormat=depth&&!clusterDebug?depth->GetFormat():GRHI::TextureFormat::Unknown;
+        if(clusterDebug) {
+            command.Command->EndRenderPass(command.Pass);command.Pass=nullptr;
+            GRHI::RenderPassDesc display;
+            display.ColorTarget=target;display.Load=GRHI::LoadOp::DontCare;
+            command.Pass=command.Command->BeginRenderPass(display);
+            if(!command.Pass)return Fail(DeviceError("Begin cluster diagnostics"));
+            TagGpuPass(GpuStage::Diagnostics);
+            if(!DrawClusterDebug(*command.Pass,view,*sceneDepth,format))return false;
+        } else if(hdr) {
             command.Command->EndRenderPass(command.Pass);command.Pass=nullptr;
             GRHI::RenderPassDesc display;
             display.ColorTarget=target;display.Load=GRHI::LoadOp::DontCare;
@@ -262,9 +300,10 @@ bool Renderer::RenderFrame(const RenderView& source,Timing timing) {
             display.DepthLoad=preserveDepth&&!_SceneSampleRows?GRHI::LoadOp::Load:GRHI::LoadOp::DontCare;
             command.Pass=command.Command->BeginRenderPass(display);
             if(!command.Pass)return Fail(DeviceError("Begin Runtime HDR resolve pass"));
+            TagGpuPass(GpuStage::Display);
             if(!ResolveHDR(*command.Pass,format,depthFormat,*settings,preserveDepth))return false;
         }
-        if(view.DrawScene && !DrawDebug(*command.Pass,viewProjection,format,debugBatches,debugBuffers.Buffers)) return false;
+        if(view.DrawScene&&!clusterDebug&&!DrawDebug(*command.Pass,viewProjection,format,debugBatches,debugBuffers.Buffers))return false;
         if(view.DrawUI&&!DrawUI(*command.Pass,format,depthFormat)) return false;
         if(_ScreenGeometry&&!DrawUIScreenDebug(*command.Pass,format,depthFormat))return false;
         command.Command->EndRenderPass(command.Pass);command.Pass=nullptr;
@@ -275,6 +314,7 @@ bool Renderer::RenderFrame(const RenderView& source,Timing timing) {
         }
         auto* submitted=command.Command;command.Command=nullptr;
         if(!_Device.Submit(submitted)) return Fail(DeviceError("Submit Runtime view"));
+        measurement.Submitted();
         GAMESPROUT_FRAME_COUNT(Runtime, "render/width_px", width);
         GAMESPROUT_FRAME_COUNT(Runtime, "render/height_px", height);
         GAMESPROUT_FRAME_COUNT(Runtime, "render/draw_calls", _Statistics.DrawCalls);

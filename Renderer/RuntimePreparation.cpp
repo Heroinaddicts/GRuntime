@@ -295,11 +295,11 @@ void Renderer::PrepareDraws(const FrameView& view,const Mat4& viewProjection) {
        current.OrthographicHeight==previous.OrthographicHeight&&current.NearPlane==previous.NearPlane&&
        current.FarPlane==previous.FarPlane&&current.CullingMask==previous.CullingMask&&
        position.X==_PreparedCamera.Position.X&&position.Y==_PreparedCamera.Position.Y&&position.Z==_PreparedCamera.Position.Z;
-    // Local lights, probes and planar receivers use per-object bounds after
+    // Probes and planar receivers use per-object bounds after
     // this pass. Keep every draw available whenever one of them is active.
     auto& plants=_PlantPackets;
     const auto& lighting=view.Scene->GetEnvironmentLighting();
-    const bool groupPlants=!_VegetationCells.empty()&&_LocalLights.empty()&&
+    const bool groupPlants=!_VegetationCells.empty()&&
         (!view.EnableReflectionProbes||lighting.ReflectionProbes.empty())&&
         (!view.EnablePlanarReflections||!lighting.PlanarReflection.Enabled);
     if(_PreparedKnown&&sameCamera&&plants.CanGroup==groupPlants) {
@@ -313,6 +313,7 @@ void Renderer::PrepareDraws(const FrameView& view,const Mat4& viewProjection) {
     _PreparedKnown=false;_PreparedDraws.clear();_ColorInstanceBatchesKnown=false;
     const auto visibleBefore=_Statistics.VisibleObjects,skippedBefore=_Statistics.SkippedObjects;
     const auto diagnosticBefore=_Error.size();
+    bool missingShaderDefaults=false;
     auto& objects=_SceneObjects;
     static const ResourceReference defaultMaterialReference;
     auto& visible=_VisibleDrawScratch;
@@ -660,16 +661,27 @@ void Renderer::PrepareDraws(const FrameView& view,const Mat4& viewProjection) {
             if(!builtin) {
                 if(object.Skinned){Diagnostic("User Shader currently supports static meshes; skinned Shader variants are not implemented");skipped=true;continue;}
                 shader=cachedMaterial->BoundShader;
-                if(!shader||!mesh->ShaderVertexBuffer) {
+                const bool needDefaults=!_ResourceCache.ShaderDefaults&&ShaderVertexLayout(mesh->Data).NeedsDefaults();
+                if(!shader||needDefaults) {
                     GAMESPROUT_FRAME_SCOPE(Runtime,"render/resolve_custom_shader");
                     if(!shader) {
                         GAMESPROUT_FRAME_SCOPE(Runtime,"render/resolve_shader_binding");
                         shader=Shader(material->Shader);
                         if(!shader||!PrepareShaderMaterial(*cachedMaterial,*shader)){skipped=true;continue;}
                     }
-                    if(!mesh->ShaderVertexBuffer) {
+                    if(needDefaults) {
+                        if(missingShaderDefaults){skipped=true;continue;}
                         GAMESPROUT_FRAME_SCOPE(Runtime,"render/resolve_shader_vertices");
-                        if(!EnsureShaderVertices(*mesh,object.Mesh,object.MeshPreview)){skipped=true;continue;}
+                        // The mesh already owns validated P/N and any supplied
+                        // C/UV data. Only absent attributes use this one record.
+                        constexpr ShaderVertexDefaults values{};
+                        const GRHI::BufferInitialData initial{&values,sizeof(values)};
+                        _ResourceCache.ShaderDefaults.reset(_Device.CreateBuffer(
+                            {sizeof(values),GRHI::BufferUsage::Vertex},&initial));
+                        if(!_ResourceCache.ShaderDefaults) {
+                            Diagnostic(DeviceError("Create shared user Shader color/UV defaults"));
+                            missingShaderDefaults=true;skipped=true;continue;
+                        }
                     }
                 }
                 transparent=shader->Data.Passes[0].Blend!=ShaderBlendMode::Opaque;
@@ -1052,6 +1064,7 @@ void Renderer::PrepareDraws(const FrameView& view,const Mat4& viewProjection) {
         plants.PrefetchRevision=_SeenTexturePrefetchRevision;
         plants.ColorKnown=completePlants&&_PreparedDiagnostic.empty();
     }
-    _PreparedKnown=true;
+    // Retry a transient device failure even when the camera is stationary.
+    _PreparedKnown=!missingShaderDefaults;
 }
 }

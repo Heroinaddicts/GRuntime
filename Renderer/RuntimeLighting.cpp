@@ -30,7 +30,7 @@ bool Renderer::ExtractLights(IScene* scene,std::vector<DirectionalLight>& lights
         }
     }
     _LightSnapshotKnown=false;lights.clear();_LocalLights.clear();
-    ++_LocalLightGeneration;
+    ++_LightGeneration;
     const auto diagnosticBefore=_Error.size();
     ++_Statistics.LightSnapshotRebuilds;
     if(!sameStructure) {
@@ -77,7 +77,7 @@ bool Renderer::ExtractLights(IScene* scene,std::vector<DirectionalLight>& lights
             const auto outer=DegreesToRadians(settings.OuterSpotAngleDegrees);
             const auto inner=DegreesToRadians(settings.InnerSpotAngleDegrees);
             _LocalLights.push_back({position,direction,radiance,settings.Type,settings.CullingMask,settings.Range,
-                std::cos(inner*.5f),settings.Type==LightType::Spot?std::cos(outer*.5f):-1,outer,Luminance(radiance),
+                std::cos(inner*.5f),settings.Type==LightType::Spot?std::cos(outer*.5f):-1,outer,
                 settings.Shadows,object->GetInstanceID(),light->GetComponentInstanceID(),worldPosition});
         }
     }
@@ -92,66 +92,12 @@ bool Renderer::ExtractLights(IScene* scene,std::vector<DirectionalLight>& lights
     return true;
 }
 
-RenderFrustum::Box Renderer::LocalLightObjectBounds(const DrawObject& object,const MeshGPU& mesh) const {
+RenderFrustum::Box Renderer::DrawBounds(const DrawObject& object,const MeshGPU& mesh) const {
     if(object.CullBoxKnown)return object.CullBox;
     if(object.Skinned)return {};
     if(mesh.CullBoundsKnown)return {mesh.CullMinimum,mesh.CullMaximum,_Space.RelativeModel(object.WorldModel),object.WindPadding};
     const auto& bounds=mesh.Data.LocalBounds;
     return {bounds.Center-bounds.Extents,bounds.Center+bounds.Extents,_Space.RelativeModel(object.WorldModel),object.WindPadding};
-}
-
-void Renderer::PrepareLocalLights() {
-    if(_LocalLights.empty()&&!_HadLocalLighting)return;
-    _HadLocalLighting=!_LocalLights.empty();
-    _VisibleLocalShadowReceivers.assign(_LocalLights.size(),false);
-    for(auto& draw:_PreparedDraws) {
-        if(draw.Shader||draw.Material->ShadingModel!=MaterialShadingModel::Lit)continue;
-        auto& object=_SceneObjects[draw.Object->InstanceIndex];
-        auto& indices=object.LocalLightIndices;
-        if(object.LocalLightGeneration!=_LocalLightGeneration||(object.Skinned&&object.LocalLightFrame!=_Frame)) {
-            indices={};
-            std::array<double,MaxLocalLights> scores{};
-            const auto bounds=LocalLightObjectBounds(object,*draw.Mesh);
-            const auto layer=std::uint32_t{1}<<object.Layer;
-            for(std::size_t index=0;index<_LocalLights.size();++index) {
-                const auto& light=_LocalLights[index];
-                if(!(light.CullingMask&layer))continue;
-                const auto rangeSquared=double(light.Range)*light.Range;
-                double distanceSquared=0,coneSupport=0;
-                if(bounds.Valid) {
-                    const float position[]{light.Position.X,light.Position.Y,light.Position.Z};
-                    const float forward[]{light.Forward.X,light.Forward.Y,light.Forward.Z};
-                    for(std::size_t axis=0;axis<3;++axis) {
-                        const double centre=bounds.Center[axis]-position[axis];
-                        const double extent=std::abs(bounds.Axis[0][axis])+std::abs(bounds.Axis[1][axis])+std::abs(bounds.Axis[2][axis]);
-                        const double gap=std::max(0.0,std::abs(centre)-extent);
-                        distanceSquared+=gap*gap;
-                        coneSupport+=centre*forward[axis]+extent*std::abs(forward[axis]);
-                    }
-                    if(distanceSquared>=rangeSquared||
-                        (light.Type==LightType::Spot&&(coneSupport<0||coneSupport*coneSupport<
-                            double(light.OuterCosine)*light.OuterCosine*distanceSquared)))continue;
-                }
-                const double fraction=distanceSquared/rangeSquared;
-                const double falloff=1-fraction*fraction;
-                const double score=light.Luminance*falloff*falloff/std::max(.01,distanceSquared);
-                for(std::size_t slot=0;slot<indices.size();++slot) {
-                    if(score<=scores[slot])continue;
-                    for(std::size_t tail=indices.size()-1;tail>slot;--tail) {
-                        indices[tail]=indices[tail-1];scores[tail]=scores[tail-1];
-                    }
-                    indices[slot]=static_cast<std::uint32_t>(index+1);scores[slot]=score;break;
-                }
-            }
-            object.LocalLightGeneration=_LocalLightGeneration;
-            object.LocalLightFrame=_Frame;
-        }
-        if(object.ReceiveShadows)for(const auto index:indices) {
-            if(!index)break;
-            _VisibleLocalShadowReceivers[index-1]=true;
-        }
-        if(draw.LocalLightIndices!=indices){draw.LocalLightIndices=indices;_ColorInstanceBatchesKnown=false;}
-    }
 }
 
 Renderer::LitUniform Renderer::MakeLitUniform(const FrameView& view,const PreparedDraw& draw,
@@ -192,18 +138,7 @@ Renderer::LitUniform Renderer::MakeLitUniform(const FrameView& view,const Prepar
         }
         ++count;
     }
-    for(std::size_t slot=0;slot<draw.LocalLightIndices.size();++slot) {
-        const auto index=draw.LocalLightIndices[slot];if(!index)break;
-        const auto& light=_LocalLights[index-1];
-        float shadowSlot=0;
-        if(object.ReceiveShadows)for(std::size_t i=0;i<shadowSource._SpotShadowCount;++i)
-            if(shadowSource._SpotShadowIndices[i]==index){shadowSlot=static_cast<float>(i+1);break;}
-        result.LocalPositions[slot]={light.Position.X,light.Position.Y,light.Position.Z,light.Range};
-        result.LocalDirections[slot]={light.Forward.X,light.Forward.Y,light.Forward.Z,light.OuterCosine};
-        result.LocalParameters[slot]={light.InnerCosine,shadowSlot,0,0};
-        result.LocalRadiances[slot]=light.Radiance;
-        result.LocalInfo.X=static_cast<float>(slot+1);
-    }
+    result.ClusterDraw=ClusterDraw(object,true);
     return result;
 }
 }

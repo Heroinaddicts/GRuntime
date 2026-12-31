@@ -1,5 +1,6 @@
 #include "GRuntimeExport.h"
 #include "RuntimeRenderApi.h"
+#include <array>
 #include <cstring>
 #include <iostream>
 #include <stdexcept>
@@ -47,7 +48,34 @@ public:
             pass.Fragment.Uniforms.push_back({0,64,GRuntime::ShaderUniformSource::Frame,{}});
             pass.Fragment.Uniforms.push_back({1,64,GRuntime::ShaderUniformSource::Frame,{}});
         }
-        data.Passes.push_back(std::move(pass));return true;
+        using Source=GRuntime::ShaderUniformSource;
+        if(Mode==10)pass.Fragment.StorageBufferCount=2;
+        if(Mode==11)pass.Fragment.Uniforms.push_back({0,16,Source::Cluster,{}});
+        if(Mode==12)pass.Fragment.Uniforms.push_back({0,464,Source::SpotShadow,{}});
+        if(Mode==13)pass.Vertex.Uniforms.push_back({0,16,Source::Cluster,{}});
+        if(Mode==14)pass.Blend=GRuntime::ShaderBlendMode::Alpha;
+        if(Mode==15)pass.Fragment.Uniforms.push_back({0,32,Source::Cluster,{}});
+        if(Mode==21||Mode==22)pass.DepthCompare=GRuntime::ShaderDepthCompare::Less;
+        if(Mode==23||Mode==24)pass.DepthCompare=GRuntime::ShaderDepthCompare::Always;
+        if(Mode==25)pass.DepthTest=false;
+        if(Mode==26)pass.DepthCompare=GRuntime::ShaderDepthCompare::Greater;
+        data.Passes.push_back(std::move(pass));
+        if(Mode==14||(Mode>=16&&Mode<=21)||Mode==24) {
+            auto depth=data.Passes.front();
+            depth.Name=depth.LightMode="DepthOnly";
+            depth.Blend=GRuntime::ShaderBlendMode::Opaque;
+            depth.Fragment.Codes.front().EntryPoint="depth";
+            if(Mode==16)depth.Cull=GRuntime::ShaderCullMode::Off;
+            if(Mode==17)depth.Vertex.Codes.front().Bytes.back()=7;
+            if(Mode==18) {
+                depth.Fragment.Uniforms.push_back({0,16,Source::Cluster,{}});
+                depth.Fragment.StorageBufferCount=2;
+            }
+            if(Mode==19)depth.Fragment.Textures.push_back({"MissingCoverage",0});
+            if(Mode==20)depth.Fragment.Uniforms.push_back({0,16,Source::Material,{{"UnboundCutoff",GRuntime::ShaderValueType::Float,0}}});
+            data.Passes.push_back(std::move(depth));
+        }
+        return true;
     }
 };
 }
@@ -62,13 +90,20 @@ int main(int argc,char** argv) {
         Check(object->AddComponent<GRuntime::IMeshRendererComponent>()->SetMaterials({MaterialRef}),"Cannot set material");
         GRuntime::RenderView view;view.Scene=scene;view.DrawGrid=false;view.ClearColor={0,0,0,1};view.Camera.Position={0,0,3};
         Check(GRuntime::TryMakeLookAt(view.Camera.Position,{0,0,0},{0,1,0},view.Camera.View),"Cannot aim camera");
-        for(unsigned mode=0;mode<9;++mode) {
+        static constexpr std::array expected{
+            "ForwardPlus","ForwardPlus","ObjectToClip","member layout","overlap","GameSproutFrame",
+            "GameSproutFrame","GameSproutFrame","ObjectToClip","requires a DepthOnly","two fragment storage",
+            "two fragment storage","SpotShadow","final 16-byte","Unexpected DepthOnly","final 16-byte",
+            "culling state","reuse the ForwardPlus vertex","before it has been built","material textures","material properties",
+            "cannot use strict Less","cannot use strict Less","requires DepthTest and LessEqual",
+            "requires DepthTest and LessEqual","requires DepthTest and LessEqual","requires DepthTest and LessEqual"};
+        for(unsigned mode=0;mode<expected.size();++mode) {
             provider.Mode=mode;++provider.Revision;const auto before=provider.Loads;
             Check(viewport->Render(view),viewport->GetLastError());
             Check(viewport->GetStatistics().DrawCalls==0&&viewport->GetStatistics().SkippedObjects==1,"Invalid Shader silently used preview draw");
             const auto diagnostic=viewport->GetLastError();Check(!diagnostic.empty(),"Invalid Shader produced no diagnostic");
-            if(mode==8)Check(diagnostic.find("ObjectToClip")!=std::string::npos,
-                              "Truncated Draw block did not identify the missing projection matrix");
+            Check(diagnostic.find(expected[mode])!=std::string::npos,
+                "Unexpected diagnostic for case "+std::to_string(mode)+": "+diagnostic);
             Check(viewport->Render(view)&&provider.Loads==before+1,"Invalid Shader provider was polled every frame");
             std::vector<std::uint8_t> pixels;Check(viewport->ReadPixels(pixels,error),error);
             const auto center=(16u*32u+16u)*4u;

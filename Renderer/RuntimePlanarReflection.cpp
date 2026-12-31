@@ -61,7 +61,7 @@ struct CapturePassScope {
 
 bool Renderer::IsPlanarReceiver(const PreparedDraw& draw,const PlanarReflectionSettings& settings,Vector3 eye) const {
     if(draw.Shader||draw.Material->ShadingModel!=MaterialShadingModel::Lit||!draw.Material->PlanarReflection)return false;
-    const auto bounds=LocalLightObjectBounds(*draw.Object,*draw.Mesh);
+    const auto bounds=DrawBounds(*draw.Object,*draw.Mesh);
     if(!bounds.Valid)return false;
     const double camera[]={eye.X,eye.Y,eye.Z};
     double distanceSquared=0;
@@ -147,6 +147,7 @@ bool Renderer::RenderPlanarReflection(GRHI::ICommandBuffer& command,const FrameV
     MeshProjection reflectedProjection;
     RenderSpace captureSpace;
     if(!MakeReflectedView(view,settings.PlanarReflection,aspect,captureSpace,reflected,reflectedProjection))return true;
+    reflected.ClusterDebug=ClusterDebugView::None;
 
     const auto scale=std::min(double(plane.ResolutionScale),double(plane.MaxResolution)/std::max(width,height));
     const auto desiredWidth=std::max(1u,static_cast<std::uint32_t>(std::lround(width*scale)));
@@ -188,13 +189,13 @@ bool Renderer::RenderPlanarReflection(GRHI::ICommandBuffer& command,const FrameV
     if(!depth)return Fail("Planar reflection: "+capture._Error);
     if(!capture.ExtractPlanarObjects(reflected,*this))return Fail("Planar reflection: "+capture._Error);
     capture.ApplyMeshPreviews(view.MeshPreviews);
-    // ExtractLights is camera-independent. Retain the capture's own selection
+    // ExtractLights is camera-independent. Retain the capture's own view
     // caches while sharing the submitted frame's light values and revision.
-    if(!capture._LightSnapshotKnown||capture._LocalLightGeneration!=_LocalLightGeneration) {
+    if(!capture._LightSnapshotKnown||capture._LightGeneration!=_LightGeneration) {
         capture._SceneLights=_SceneLights;
         capture._LocalLights=_LocalLights;
         for(auto& light:capture._LocalLights)light.Position=captureSpace.Point(light.WorldPosition);
-        capture._LocalLightGeneration=_LocalLightGeneration;
+        capture._LightGeneration=_LightGeneration;
         capture._LightSnapshotKnown=true;
     }
     capture.Diagnostic(_LightDiagnostic);
@@ -204,10 +205,10 @@ bool Renderer::RenderPlanarReflection(GRHI::ICommandBuffer& command,const FrameV
     auto reflectedEnvironment=environment;
     capture.PrepareWeatherView(reflected,reflectedEnvironment);
     capture.PrepareDraws(reflected,reflectedProjection.WorldToClip);
-    capture.PrepareLocalLights();
     capture.PrepareReflectionProbes(reflected,settings);
     if(_IndirectLightingAtlas)capture.PrepareIndirectLighting(settings,reflectedEnvironment);
     else capture._IndirectLightingAtlas=nullptr;
+    if(!RenderSpotShadows(command,view,&capture))return false;
     // The depth atlases belong to the main pass. Their sampling matrices must
     // consume positions expressed in the reflected pass's own coordinate frame.
     capture._ShadowUniform=_ShadowUniform;
@@ -218,19 +219,22 @@ bool Renderer::RenderPlanarReflection(GRHI::ICommandBuffer& command,const FrameV
         toPrimary(0,3)=offset.X;toPrimary(1,3)=offset.Y;toPrimary(2,3)=offset.Z;
         const auto remap=[&](Mat4& matrix){matrix=RenderSpace::GpuMatrix(matrix*toPrimary);};
         remap(capture._ShadowUniform.CameraView);
-        for(auto& depth:capture._ShadowUniform.DynamicDepth)
-            depth.W=float(double(depth.W)+depth.X*offset.X+depth.Y*offset.Y+depth.Z*offset.Z);
+        for(auto& row:capture._ShadowUniform.DynamicDepth)
+            row.W=float(double(row.W)+row.X*offset.X+row.Y*offset.Y+row.Z*offset.Z);
         for(auto& matrix:capture._ShadowUniform.WorldToShadow)remap(matrix);
         for(auto& matrix:capture._SpotShadowUniform.WorldToShadow)remap(matrix);
     }
-    if(!capture.PrepareColorInstances(command,reflected))return Fail("Planar reflection: "+capture._Error);
+    if(!capture.PrepareColorInstances(command,reflected)||
+       !capture.PrepareClusters(command,reflected,reflectedProjection,*depth,reflectedEnvironment))
+        return Fail("Planar reflection: "+capture._Error);
 
     GRHI::RenderPassDesc pass;
     pass.ColorTarget=_PlanarColor->GetColorTargetView();
     pass.ClearColor={view.ClearColor.R,view.ClearColor.G,view.ClearColor.B,view.ClearColor.A};
-    pass.DepthTarget=depth->GetDepthTargetView();pass.DepthLoad=GRHI::LoadOp::Clear;pass.ClearDepth=MainDepth::Clear;
+    pass.DepthTarget=depth->GetDepthTargetView();pass.DepthLoad=GRHI::LoadOp::Load;
     CapturePassScope scope{command,command.BeginRenderPass(pass)};
     if(!scope.Pass)return Fail(DeviceError("Begin planar reflection pass"));
+    capture.TagGpuPass(GpuStage::Reflection);
     if(!capture.DrawSky(*scope.Pass,reflected,format,aspect,capture._SceneLights,sky)||
        !capture.DrawPrepared(*scope.Pass,capture._PreparedDraws,reflected,reflectedProjection,format,
             capture._SceneLights,reflectedEnvironment,reflections)||

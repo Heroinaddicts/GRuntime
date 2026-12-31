@@ -27,7 +27,6 @@ RenderResourceLease::~RenderResourceLease() {
 void RenderResourceCache::ClearPreparedResources() {
     for(auto& entry:ShaderPipelines)delete entry.second;
     ShaderPipelines.clear();
-    for(auto& entry:UserShaders){delete entry.second.Vertex;delete entry.second.Fragment;}
     UserShaders.clear();
     for(auto& entry:Textures){delete entry.second.Texture;delete entry.second.Sampler;}
     Meshes.clear();Textures.clear();Materials.clear();
@@ -89,6 +88,7 @@ void RenderResourceCache::Synchronize() {
             material.ShaderAttempted=false;material.BoundShader=nullptr;
             material.TexturePrefetchConsidered=false;
             material.VertexUniforms.clear();material.FragmentUniforms.clear();material.ShaderTextures.clear();
+            material.DepthUniforms.clear();material.DepthTextures.clear();
             if(material.Loaded)material.Error.clear();
         }
     }
@@ -97,10 +97,7 @@ void RenderResourceCache::Synchronize() {
         if(shaders.count(key)){delete pipeline->second;pipeline=ShaderPipelines.erase(pipeline);}
         else ++pipeline;
     }
-    for(const auto& key:shaders) {
-        const auto entry=UserShaders.find(key);
-        delete entry->second.Vertex;delete entry->second.Fragment;UserShaders.erase(entry);
-    }
+    for(const auto& key:shaders)UserShaders.erase(key);
     for(const auto& key:textures) {
         const auto entry=Textures.find(key);
         delete entry->second.Texture;delete entry->second.Sampler;Textures.erase(entry);

@@ -7,7 +7,7 @@ namespace GRuntime {
 bool Renderer::DrawBuiltin(GRHI::IRenderPass& pass,const PreparedDraw& draw,const FrameView& view,
     const MeshProjection& projection,GRHI::TextureFormat format,const std::vector<DirectionalLight>& lights,
     const RenderEnvironment::Uniform& environment,const EnvironmentGPU* reflections,
-    std::size_t firstInstance,std::uint32_t instanceCount) {
+    std::size_t firstInstance,std::uint32_t instanceCount,bool depthOnly,bool overdraw) {
     const auto& data=draw.Mesh->Data;
     PipelineKey key;key.Format=format;key.Stride=data.VertexStride;key.Position=data.PositionOffset;key.Normal=data.NormalOffset;
     key.Color=draw.Object->Skinned&&!draw.Mesh->SkinHasNonWhiteVertexColor?-1:data.ColorOffset;
@@ -18,12 +18,24 @@ bool Renderer::DrawBuiltin(GRHI::IRenderPass& pass,const PreparedDraw& draw,cons
     key.Lit=draw.Material->ShadingModel==MaterialShadingModel::Lit;
     key.Instanced=firstInstance!=NoInstanceStream||RequiresSkinStorage(*draw.Object);
     const auto* surface=draw.CachedMaterial?&draw.CachedMaterial->Surface:nullptr;
-    const bool transmits=surface&&surface->TransmissionStrength>0&&
-        (draw.TransmissionTexture||surface->Transmission.Guid.empty());
-    key.MappedLit=key.Lit&&(draw.ORMTexture||transmits);
+    const bool hasTransmission=surface&&surface->TransmissionStrength>0;
+    const bool constantTransmission=hasTransmission&&surface->Transmission.Guid.empty();
+    const bool transmits=constantTransmission||(hasTransmission&&draw.TransmissionTexture);
+    // A file-backed surface may become resident many frames after the mesh.
+    // Choose its final layout now. Only the uniform flags below depend on
+    // texture readiness, so publication cannot trigger pipeline compilation.
+    const bool usesMaps=surface&&data.UVOffset>=0&&(!surface->ORM.Guid.empty()||hasTransmission);
+    key.MappedLit=key.Lit&&(usesMaps||constantTransmission);
     const bool skyReflection=key.Lit&&draw.Material->EnvironmentReflections&&reflections;
     key.SpatialLighting=key.Lit&&(draw.ReflectionProbeIndex||UsesPlanarReflection(draw)||UsesIndirectLighting(draw));
     key.EnvironmentReflections=skyReflection&&!key.SpatialLighting;
+    key.Prepass=depthOnly;
+    key.Overdraw=overdraw;
+    if(depthOnly||overdraw) {
+        key.MaskedShadow=overdraw||draw.Object->Vegetation||
+            (key.Lit&&(draw.Material->AlphaClip||draw.Material->Billboard));
+        key.MappedLit=key.SpatialLighting=key.EnvironmentReflections=false;
+    }
     auto* vertices=draw.Object->Skinned?SkinVertexInput(key,*draw.Mesh):draw.Mesh->Buffer;
     auto* pipeline=Pipeline(key);if(!pipeline)return false;
     DrawUniform uniform;
@@ -90,8 +102,23 @@ bool Renderer::DrawBuiltin(GRHI::IRenderPass& pass,const PreparedDraw& draw,cons
         std::copy(draw.Object->SkinMatrices.begin(),draw.Object->SkinMatrices.end(),skin.Bones);
         pass.SetVertexUniform(1,&skin,sizeof(skin));
     }
+    if(depthOnly||overdraw) {
+        if(key.MaskedShadow) {
+            auto aa=VegetationAA(*draw.Object);
+            if(_SceneSampleRows)aa.W=float(_SceneSampleRows);else aa.Z=0;
+            const Vector4 mask[]{
+                {view.Camera.Position.X,view.Camera.Position.Y,view.Camera.Position.Z,0},
+                {key.Lit&&draw.Material->AlphaClip&&!key.TerrainOverlay?draw.Material->AlphaCutoff:-1.f,
+                 uniform.ProjectionOrigin.W,std::abs(view.Camera.View(2,1)),0},aa};
+            pass.SetFragmentUniform(0,mask,sizeof(mask));
+            pass.SetFragmentTextureSampler(0,draw.Texture?draw.Texture->Texture:_White,draw.Texture?draw.Texture->Sampler:_DefaultSampler);
+        }
+        pass.DrawIndexed(draw.Section.IndexCount,instanceCount,draw.Section.FirstIndex,0,instanceBase);
+        return true;
+    }
     pass.SetFragmentTextureSampler(0,draw.Texture?draw.Texture->Texture:_White,draw.Texture?draw.Texture->Sampler:_DefaultSampler);
     if(key.Lit) {
+        BindClusterBuffers(pass);
         auto lightUniform=MakeLitUniform(view,draw,lights);
         lightUniform.TerrainLayer=layer;
         if(key.SpatialLighting) {
