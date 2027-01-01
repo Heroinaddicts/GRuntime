@@ -200,7 +200,7 @@ bool Renderer::RenderSpotShadows(GRHI::ICommandBuffer& command,const FrameView& 
                     i+=cell.LocalTransforms.size()-1;continue;
                 }
             }
-            if(object.Inactive||object.VegetationRangeCulled||object.ShadowMode==ShadowCastingMode::Off||!object.Geometry||
+            if(object.Inactive||object.SurfaceFailed()||object.VegetationRangeCulled||object.ShadowMode==ShadowCastingMode::Off||!object.Geometry||
                 !(light.CullingMask&(1u<<object.Layer))||(object.Skinned&&!object.SkinPoseReady))continue;
             if(!frustum.Intersects(DrawBounds(object,*object.Geometry)))continue;
             const auto collectGeometry=[&](MeshGPU* geometry,std::uint8_t fade) {
@@ -214,7 +214,7 @@ bool Renderer::RenderSpotShadows(GRHI::ICommandBuffer& command,const FrameView& 
                         (object.Vegetation&&material->AlphaClip&&_VegetationEffects.DistanceAAStrength>0));
                     const bool doubleSided=material->DoubleSided||object.ShadowMode==ShadowCastingMode::TwoSided;
                     tile.Casters.push_back({&object,geometry,{},section.FirstIndex,section.IndexCount,doubleSided,
-                        bool(object.Vegetation)||material->EnableGPUInstancing,mask,fade});
+                        bool(object.Vegetation)||(material->Shader.Guid.empty()&&material->EnableGPUInstancing),mask,fade});
                     casters.push_back({object.ObjectID,geometry,object.Model,{},section.FirstIndex,section.IndexCount,doubleSided,mask,fade});
                     skinned|=object.Skinned;
                 }
@@ -237,6 +237,8 @@ bool Renderer::RenderSpotShadows(GRHI::ICommandBuffer& command,const FrameView& 
     if(std::none_of(tiles.begin(),tiles.end(),[](const Tile& tile){return tile.Dirty;}))return true;
 
     _SpotShadowValid=false;
+    if(_HasMorphs)for(const auto& tile:tiles)for(const auto& batch:tile.Batches)
+        if(!RecordMorph(command,*batch.Caster->Object))return false;
     if(!UploadInstanceStream(command,_SpotShadowInstances))return false;
     GRHI::RenderPassDesc description;
     description.DepthTarget=_SpotShadowAtlas->GetDepthTargetView();

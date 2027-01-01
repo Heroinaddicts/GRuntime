@@ -15,7 +15,7 @@ bool PackBlock(const ShaderUniformBlock& block,const MaterialRenderData& materia
     bytes.assign(block.Size,0);
     for(const auto& member:block.Members) {
         const auto found=std::find_if(material.Properties.begin(),material.Properties.end(),[&](const auto& value){return value.Name==member.Name;});
-        if(found==material.Properties.end()||found->Type!=member.Type){error="Material property is missing or has the wrong Shader type: "+member.Name;return false;}
+        if(found==material.Properties.end()||found->Type!=member.Type||found->IsColor!=member.IsColor){error="Material property is missing or has the wrong Shader type: "+member.Name;return false;}
         auto* target=bytes.data()+member.Offset;
         if(member.Type==ShaderValueType::Int)std::memcpy(target,&found->Integer,4);
         else if(member.Type==ShaderValueType::UInt)std::memcpy(target,&found->Unsigned,4);
@@ -118,15 +118,34 @@ bool Renderer::PrepareShaderMaterial(Material& material,ShaderGPU& shader) {
     material.BoundShader=&shader;return true;
 }
 
-bool Renderer::DrawShaderMaterial(GRHI::IRenderPass& target,Material& material,ShaderGPU& shader,MeshGPU& mesh,
+bool Renderer::DrawShaderMaterial(GRHI::IRenderPass& target,const Material& material,ShaderGPU& shader,const MeshGPU& mesh,
     const ResourceReference& shaderReference,const MeshSection& section,const DrawObject& object,const MeshProjection& projection,
-    GRHI::TextureFormat format,bool depthOnly,bool overdraw) {
+    GRHI::TextureFormat format,bool depthOnly,bool overdraw,bool shadow) {
     if(depthOnly&&!shader.DepthFragment)return Fail("Missing DepthOnly program in depth submission");
-    const ShaderVertexLayout layout(mesh.Data);
+    ShaderVertexLayout layout(mesh.Data);
+    layout.Morph=bool(object.Shape);
+    layout.Shadow=shadow;
+    layout.TwoSided=shadow&&object.ShadowMode==ShadowCastingMode::TwoSided;
+    if(shader.Data.Passes.front().Vertex.UsesTangent) {
+        if(mesh.Data.TangentOffset<0)return Fail("User Shader requires tangent data");
+        layout.Tangent=mesh.Data.TangentOffset;
+    }
+    if(object.Skinned) {
+        if(!shader.SkinnedVertex||!_SingleInstanceIndicesBuffer||!_SkinPaletteOffsetsBuffer||!_SkinPaletteBuffer)
+            return Fail("Missing skinned user Shader program or palette");
+        layout.Bones=mesh.Data.BoneIndicesOffset;layout.Weights=mesh.Data.BoneWeightsOffset;
+    }
     if(!mesh.Buffer||!layout.Stride||(layout.NeedsDefaults()&&!_ResourceCache.ShaderDefaults))
         return Fail("Missing resident user Shader vertex input");
     auto* pipeline=ShaderPipeline(shaderReference,shader,format,object.Negative,layout,depthOnly,overdraw);if(!pipeline)return false;
-    target.SetPipeline(pipeline);target.SetVertexBuffer(0,mesh.Buffer);
+    target.SetPipeline(pipeline);
+    if(!layout.Morph||layout.ExtraStream())target.SetVertexBuffer(0,mesh.Buffer);
+    if(layout.Morph)target.SetVertexBuffer(layout.GeometrySlot(),object.Shape->Output.get());
+    if(object.Skinned) {
+        target.SetVertexBuffer(layout.InstanceSlot(),_SingleInstanceIndicesBuffer,std::size_t(object.ResidentSlot())*4);
+        target.SetVertexStorageBuffer(0,_SkinPaletteOffsetsBuffer);
+        target.SetVertexStorageBuffer(1,_SkinPaletteBuffer);
+    }
     if(layout.NeedsDefaults())target.SetVertexBuffer(1,_ResourceCache.ShaderDefaults.get());
     target.SetIndexBuffer(mesh.Buffer,GRHI::IndexFormat::UInt32,static_cast<std::size_t>(mesh.Data.IndexOffset));
     auto frame=_ShaderFrame;

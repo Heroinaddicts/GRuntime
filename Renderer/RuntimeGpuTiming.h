@@ -8,7 +8,7 @@ namespace GRuntime {
 // GRHI owns the meaning of a native segment. These slot names are Runtime-only.
 enum class GpuStage : std::uint32_t {
     DirectionalShadow=1, SpotShadow, DepthPrepass, HiZ, LightCulling,
-    Forward, Reflection, Display, Diagnostics
+    Forward, Reflection, Display, Diagnostics, Morph
 };
 
 // Created only for an explicitly enabled viewport. No renderer, command or
@@ -17,7 +17,7 @@ class GpuTimingQueue {
     struct Sample {
         std::unique_ptr<GRHI::IGpuTimingQuery> Query;
         std::uint64_t Id=0;
-        std::array<std::uint32_t,static_cast<std::size_t>(GpuStage::Diagnostics)+1> Tags{};
+        std::array<std::uint32_t,static_cast<std::size_t>(GpuStage::Morph)+1> Tags{};
     };
     std::array<Sample,4> _Pending;
     std::size_t _Count=0;

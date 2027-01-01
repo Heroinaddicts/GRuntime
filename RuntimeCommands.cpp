@@ -18,6 +18,25 @@ bool Runtime::CanReparent(GameObjectState& child,GameObjectState* parent,bool ke
     if(parent && parent->SceneOwner) {
         std::vector<const GameObjectState*> subtree{&child};
         for(std::size_t index=0;index<subtree.size();++index) {
+            // A retained subtree may be detached for undo. Its internal links
+            // stay valid, but it cannot leave a live peer in another scene.
+            const auto* node=subtree[index];
+            if(!node->SceneOwner && _Deformations) {
+                const auto foreign=[&](std::uint64_t id) {
+                    const auto* peer=id ? Find(id):nullptr;
+                    return peer && peer->SceneOwner && peer->SceneOwner!=parent->SceneOwner;
+                };
+                const auto& links=*_Deformations;
+                if(const auto it=links.Followers.find(node->ID);it!=links.Followers.end() &&
+                   std::any_of(it->second.begin(),it->second.end(),foreign))return false;
+                if(const auto* renderer=node->Object->GetComponent<IMeshRendererComponent>()) {
+                    if(const auto* surface=renderer->GetSurfaceBinding();surface && foreign(surface->SourceObjectID))return false;
+                    if(const auto it=links.Drivers.find(node->ID);it!=links.Drivers.end() && foreign(it->second))return false;
+                }
+                if(_AnimationObjects.contains(node->ID))
+                    for(const auto& [target,animator]:links.Drivers)
+                        if(animator==node->ID && foreign(target))return false;
+            }
             const auto identity=_ObjectFileIDs.find(subtree[index]->ID);
             if(identity!=_ObjectFileIDs.end() && identity->second.SceneID!=parent->SceneOwner->GetInstanceID()) return false;
             // Components can be bound independently of their owner's FileID.

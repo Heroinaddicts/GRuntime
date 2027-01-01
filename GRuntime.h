@@ -273,6 +273,9 @@ public:
     void Render() override;
     void SetResourceProvider(IRuntimeResourceProvider*) override;
     IRuntimeResourceProvider* GetResourceProvider() const override {return _AnimationResources.GetProvider();}
+    struct AppearanceResources& AppearanceCache();
+    std::uint64_t GetResourceProviderGeneration() override;
+    void ResetAppearanceCache() { _AppearanceCache.reset(); }
     IGameObject* InstantiateModel(IScene*,const ResourceReference&,IGameObject*,std::string&) override;
     IGameObject* InstantiatePrefabData(IScene*,const PrefabData&,IGameObject*,std::vector<PrefabObjectMapping>&,std::string&) override;
     IGameObject* InstantiatePrefab(IScene*,const ResourceReference&,IGameObject*,std::vector<PrefabObjectMapping>&,std::string&) override;
@@ -391,6 +394,9 @@ private:
     void RecoverCallbackConstruction(FrameComponent&,IComponent&,std::size_t expectedDepth);
     void TickComponentPhase(std::vector<FrameComponent>&,std::uint8_t,float);
     friend class ScriptComponent;
+    friend class Scene;
+    friend class RenderTransaction;
+    friend class MeshRendererComponent;
     std::uint64_t RegisterScriptLifetime(IScript*,ScriptComponent&);
     void EndScriptLifetime(IScript*,std::uint64_t) noexcept;
     void DiscardScriptPosts(std::uint64_t lifetime=0) noexcept;
@@ -463,6 +469,16 @@ private:
     using AnimationReferenceIndex=std::map<std::uint64_t,std::set<std::uint64_t>>;
     AnimationReferenceIndex _AnimatorsByBone;
     AnimationReferenceIndex _SkinsByAnimator;
+    // Allocate only for scenes that explicitly register a follow link or a driver.
+    struct DeformationLinks {
+        AnimationReferenceIndex Followers;
+        std::map<std::uint64_t,std::uint64_t> Drivers; // renderer -> optional Animator
+    };
+    std::unique_ptr<DeformationLinks> _Deformations;
+    bool _ApplyingRenderChanges = false;
+    void EvaluateMorphDrivers();
+    void ForgetMeshLinks(std::uint64_t objectID, const struct SurfaceBinding* oldBinding);
+    void ForgetDriverAnimator(std::uint64_t animatorID);
     bool AffectsAnimationBindings(const GameObjectState& root,bool descendants) const;
     void ForgetAnimationReferences(std::uint64_t target,bool forgetBoneBindings);
     std::set<std::pair<std::uint64_t,std::uint64_t>> _ScriptIdentities;
@@ -479,6 +495,8 @@ private:
     std::deque<InitializationRecord> _PendingInitializations;
     std::deque<InitializationRecord> _ParkedInitializations;
     std::deque<EventRecord> _Events;
+    std::vector<std::pair<std::uint64_t,RenderChangeEvent>> _RenderChangeEvents;
+    bool _HasRenderPreparation=false;
     std::deque<AnimationRecord> _AnimationEvents;
     std::uint64_t _AnimationSequence=0;
     std::map<std::uint64_t,Listener> _Listeners;
@@ -587,6 +605,7 @@ private:
     std::map<const IComponent*,ComponentIdentity> _ComponentFileIDs;
     std::map<std::pair<std::uint64_t,std::uint64_t>,std::pair<std::uint64_t,std::uint64_t>> _SceneComponentIDs;
     AnimationResources _AnimationResources;
+    std::shared_ptr<struct AppearanceResources> _AppearanceCache;
     GRHI::GRHIApi* _RenderApi=nullptr;
     GRHI::IDevice* _RenderDevice=nullptr;
     std::map<IRuntimeResourceProvider*,RenderResourceCache*> _RenderResourceCaches;

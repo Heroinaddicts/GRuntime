@@ -150,6 +150,20 @@ void Scene::InvalidateRenderSnapshot(std::uint64_t objectID,RenderObjectChangeKi
     if(kind==RenderObjectChangeKind::Renderer)_RendererRevision=_RenderRevision;
     if(kind==RenderObjectChangeKind::Layer)_RenderLayerRevision=_RenderRevision;
     _RenderObjectChanges.Append({objectID,_RenderRevision,kind});
+    // A hidden source can still deform visible objects. Forward just this
+    // source's changes. The transaction disallows multi-level links.
+    if (kind==RenderObjectChangeKind::Mesh || kind==RenderObjectChangeKind::Renderer) {
+        const auto& links=State().Owner._Deformations;
+        if (links) {
+            const auto list=links->Followers.find(objectID);
+            if (list!=links->Followers.end()) {
+                for (auto follower:list->second) {
+                    const auto* node=State().Owner.Find(follower);
+                    if (node && node->SceneOwner==this) InvalidateRenderSnapshot(follower,RenderObjectChangeKind::Renderer);
+                }
+            }
+        }
+    }
 }
 bool Scene::HasMeshAttachments(std::uint64_t after) const {
     for(auto it=_RenderBindingChanges.rbegin();it!=_RenderBindingChanges.rend()&&it->Revision>after;++it)

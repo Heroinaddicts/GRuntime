@@ -1,9 +1,11 @@
 #pragma once
 #include "GRuntimeApi.h"
 #include "RuntimeAnimationData.h"
+#include "RuntimeJointData.h"
 #include <span>
 
 namespace GRuntime {
+struct BoneRemap;
 // A successful explicit call, including repeated equal arguments. Controller
 // evaluation, internal delegation and restoring a snapshot emit no operation.
 enum class AnimatorOperationKind {
@@ -57,6 +59,18 @@ public:
     virtual void SetDefaultClip(const ResourceReference&) = 0;
     virtual const std::vector<AnimationNodeBinding>& GetNodeBindings() const = 0;
     virtual bool SetNodeBindings(const std::vector<AnimationNodeBinding>&) = 0;
+    // Complete replacement. Bindings reference same-scene objects. Borrowed
+    // spans expire on mutation, evaluation or component destruction.
+    virtual bool ValidateMorphBindings(std::span<const MorphBinding>) { return false; }
+    virtual bool SetMorphBindings(std::span<const MorphBinding>) { return false; }
+    virtual std::span<const MorphBinding> GetMorphBindings() const { return {}; }
+    virtual bool ResolveBoneHandle(const std::string&, BoneHandle&) { return false; }
+    virtual bool GetBonePose(const BoneHandle&, BonePoseSpace, BoneSampleKind, Mat4d&) { return false; }
+    virtual bool ValidateJointAdjustments(std::span<const JointAdjustment>) { return false; }
+    virtual bool ApplyJointAdjustments(std::span<const JointAdjustment>) { return false; }
+    virtual bool ClearJointAdjustments() { return false; }
+    virtual std::span<const JointAdjustment> GetJointAdjustments() const { return {}; }
+    virtual std::span<const JointSolveDiagnostic> GetJointDiagnostics() const { return {}; }
     virtual float GetSpeed() const = 0;
     virtual bool SetSpeed(float) = 0;
     virtual bool GetPlayOnStart() const = 0;
@@ -96,7 +110,8 @@ public:
     virtual bool PlayClip(const ResourceReference&, float seconds = 0, float speed = 1, bool loop = true) = 0;
     virtual bool SetClipPlaybackPlaying(bool) = 0;
     virtual bool SeekClip(float seconds) = 0;
-    // Restore authoring transforms and leave the Controller paused until Play/Resume.
+    // Skeletal preview restores authoring transforms and leaves the Controller
+    // paused. Morph-only preview preserves the body and restores the Controller.
     virtual void StopClip() = 0;
     virtual AnimationClipPlaybackState GetClipPlaybackState() const = 0;
     // Apply one layer's logical clocks, weight and shared speed/loop without
@@ -119,6 +134,8 @@ public:
     // Copy a mesh-local palette in Mesh bone order, including inverse bind matrices.
     // An empty span restores the Animator path. The override is transient.
     virtual bool SetSkinPose(std::span<const Mat4>) { return false; }
+    virtual bool SetBoneRemap(std::span<const BoneRemap>) { return false; }
+    virtual std::span<const BoneRemap> GetBoneRemap() const { return {}; }
     // Shadow settings are shared with the same object's MeshRenderer. Until it
     // exists, reads return defaults, SetShadowCastingMode fails and SetReceiveShadows is a no-op.
     ShadowCastingMode GetShadowCastingMode() const {

@@ -2,6 +2,7 @@
 #include "RuntimePhysicsData.h"
 #include "GRuntimeApi.h"
 #include "RuntimeAnimationData.h"
+#include "RuntimeMorphData.h"
 #include "RuntimeIndirectLightingData.h"
 #include "RuntimeShaderData.h"
 #include "Memory/ByteBuffer.h"
@@ -42,6 +43,10 @@ struct MeshRenderData {
     // weight and unbound or unavailable targets belong to the base surface.
     // Targets use built-in Preview or Lit materials. A base alone needs no colour.
     std::vector<ResourceReference> TerrainMaterials;
+    // Optional float4 tangent (XYZ and orientation). Channels only contain
+    // immutable authored data. Per-instance weights belong to the renderer.
+    std::int32_t TangentOffset = -1;
+    std::vector<MorphChannel> MorphChannels;
 };
 
 inline bool IsValidTerrainMaterialWeights(const std::array<float,4>& weights,std::size_t targetCount) {

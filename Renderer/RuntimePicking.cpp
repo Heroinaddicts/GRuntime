@@ -374,7 +374,14 @@ bool Renderer::QueryObject(IScene* scene,std::uint64_t objectID,IGameObject*& ob
     if(!component) return false;
     model=object->GetTransform()->GetPresentationWorldMatrix();Mat4d inverse;
     if(!RuntimeMath::IsFinite(model) || !RuntimeMath::TryInverseAffine(model,inverse)) return false;
-    mesh=Mesh(component->GetMesh());return mesh!=nullptr;
+    const auto* renderer=object->GetComponent<IMeshRendererComponent>();
+    const bool surface=renderer&&renderer->GetSurfaceBinding();
+    if(surface) {
+        const auto preview=_MeshPreviews.find(objectID);
+        if(preview!=_MeshPreviews.end())mesh=&preview->second->Geometry;
+    }
+    if(!mesh)mesh=Mesh(component->GetMesh(),false,surface);
+    return mesh!=nullptr;
 }
 bool Renderer::Raycast(IScene* scene,const WorldRay& worldRay,SceneRaycastHit& hit,std::uint32_t cullingMask) {
     hit={};
@@ -418,21 +425,41 @@ bool Renderer::Raycast(IScene* scene,const WorldRay& worldRay,SceneRaycastHit& h
                     if(!draw.MeshPreview)mesh=draw.Geometry;
                 }
             }
-            if(!mesh)mesh=Mesh(component->GetMesh());
+            const bool surface=renderer->GetSurfaceBinding()!=nullptr;
+            if(surface) {
+                const auto preview=_MeshPreviews.find(object->GetInstanceID());
+                if(preview!=_MeshPreviews.end())mesh=&preview->second->Geometry;
+            }
+            if(!mesh)mesh=Mesh(component->GetMesh(),false,surface);
             if(!mesh)continue;
             const auto local=query.ToLocal(inverse);
             const bool skinned=object->GetComponent<ISkinnedMeshRendererComponent>()!=nullptr;
-            if(!skinned&&mesh->CullBoundsKnown&&!query.IntersectsWorldBounds(model,mesh->CullMinimum,mesh->CullMaximum))continue;
-            if(!skinned&&!query.IntersectsMesh(local,*mesh))continue;
+            DrawObject look;
+            CaptureAppearance(look,*renderer);
+            if(surface) {
+                look.ObjectID=object->GetInstanceID();
+                look.Mesh=component->GetMesh();
+                const auto preview=_MeshPreviews.find(look.ObjectID);
+                if(preview!=_MeshPreviews.end())look.MeshPreview=preview->second->Source.Mesh.get();
+            }
+            if((mesh->Morph||surface)&&!ResolveGeometry(look,*mesh))continue;
+            if(!skinned&&mesh->CullBoundsKnown&&!query.IntersectsWorldBounds(model,look.Minimum(*mesh),look.Maximum(*mesh)))continue;
+            if(!skinned&&!look.Shape&&!query.IntersectsMesh(local,*mesh))continue;
             std::vector<Vector3> posedPositions;
             std::vector<Mat4> palette;
-            if(skinned) {
+            if(skinned||look.Shape) {
                 const auto pose=SkinMatrices(*object,*mesh,palette);
-                if(!pose||!PosedPositions(*mesh,*pose,posedPositions))continue;
+                if(!pose)continue;
+                if(skinned&&(mesh->Morph||surface)) {
+                    Bounds bounds;
+                    if(!SkinPoseBounds(*mesh,*pose,bounds,look.Shape.get())||
+                       !query.IntersectsWorldBounds(model,bounds.Min(),bounds.Max()))continue;
+                }
+                if(!PosedPositions(*mesh,*pose,posedPositions,look.Shape.get()))continue;
                 // A provider callback below may replace the component's pose.
                 if(pose->data()!=palette.data())palette.assign(pose->begin(),pose->end());
             }
-            const auto& positions=skinned?posedPositions:mesh->Positions;
+            const auto& positions=skinned||look.Shape?posedPositions:mesh->Positions;
             for(const auto& section:mesh->Data.Sections) {
                 // Only the terrain base determines coverage. Target layer
                 // vertex weights are not an opacity channel.
@@ -442,9 +469,9 @@ bool Renderer::Raycast(IScene* scene,const WorldRay& worldRay,SceneRaycastHit& h
                 if(!cached&&section.MaterialSlot<renderer->GetMaterialCount()) {
                     const auto reference=renderer->GetMaterial(section.MaterialSlot);
                     if(!reference.Guid.empty()||reference.LocalID) {
-                        cached=MaterialData(reference);
+                        if(auto* original=MaterialData(reference))cached=ResolveAppearance(look,section.MaterialSlot,original);
                         if(!cached&&terrain.empty())continue;
-                    }
+                    } else if(look.Look)cached=ResolveAppearance(look,section.MaterialSlot,nullptr);
                 }
                 MeshRayQuery::Surface surface;
                 if(cached) {

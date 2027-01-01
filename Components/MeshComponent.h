@@ -11,6 +11,8 @@ public:
 
 private:
     friend class Renderer;
+    friend class Scene;
+    friend struct RendererCandidate;
     Bounds _Bounds; // Renderer 加载产物后填充的派生缓存，不发场景修改事件，不参与保存。
     ResourceReference _Mesh;
 };

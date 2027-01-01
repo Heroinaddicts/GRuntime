@@ -28,6 +28,10 @@ public:
         : GameObjectBase<IScene>(runtime,nullptr,name,id) { State().SceneOwner = this; }
     IGameObject* CreateGameObject(const std::string& name, IGameObject* parent = nullptr) override;
     bool DestroyGameObject(IGameObject* object) override;
+    bool ApplyRenderChanges(const RenderChangeSet&, std::string&) override;
+    bool PrepareRenderChanges(const RenderChangeSet&, RenderChangeTicket&, std::string&) override;
+    bool CommitRenderChanges(RenderChangeTicket, std::string&) override;
+    bool CancelRenderChanges(RenderChangeTicket) override;
     void SetSimulationEnabled(bool enabled) override;
     bool IsSimulationEnabled() const override;
     bool IsParkedForPlay() const {return _ParkedForPlay;}
@@ -74,6 +78,10 @@ public:
 private:
     friend class Runtime;
     friend class Renderer;
+    std::vector<std::shared_ptr<struct PendingRenderChanges>> _PendingRenderChanges;
+    void ProgressRenderChanges();
+    void SupersedeRenderChanges(const RenderChangeSet&);
+    void ReportRenderChange(RenderChangeTicket,RenderChangeState,const std::string& error={});
     void RecordAuthoringChange(std::uint64_t objectID,SceneNodeEventType type,const char* component,
         std::uint64_t batch,bool builtinTransform);
     // Entries outlive renderer lookups until the scene's structure revision changes.

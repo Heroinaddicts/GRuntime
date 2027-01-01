@@ -4,7 +4,7 @@
 #include <span>
 
 namespace GRuntime {
-// Animator/skin targets use ObjectID. Script slots use scene-local FileIDs.
+// Animator, skin, surface and driver links use ObjectID. Script slots use scene-local FileIDs.
 enum class SceneReferenceKind { ObjectID, ObjectFileID, ComponentFileID };
 using SceneReferenceMapper = std::function<std::uint64_t(SceneReferenceKind,std::uint64_t)>;
 // Owned values. Data is one current BinaryValueLE1 component, including
@@ -13,7 +13,7 @@ using SceneReferenceMapper = std::function<std::uint64_t(SceneReferenceKind,std:
 // authored settings (including script fields), NOT live animation clocks or
 // parameters. Read those separately via IAnimatorComponent::GetPlaybackState
 // (Parameters on layer 0) and GetClipPlaybackState. No implicit filtering.
-// Animator bindings and skin links inside Data use source ObjectIDs. Script
+// Animation and renderer links inside Data use source ObjectIDs. Script
 // links use FileIDs. No component's own FileID is embedded inside Data.
 struct SceneComponentState {
     std::string Type;
@@ -40,7 +40,7 @@ public:
     virtual bool ReadSceneNodes(IScene*,std::span<const std::uint64_t> objectIDs,
         std::vector<SceneNodeState>& output,std::string& error) const = 0;
     // Synchronous, never stores mapper. Returning zero clears nullable script
-    // slots and rejects missing bound animation targets. Failure leaves state
+    // slots and rejects missing bound animation or renderer targets. Failure leaves state
     // unchanged. Remap owner/FileID separately. To omit a component (including
     // a script), erase it from Components before handing the values onward.
     virtual bool RemapSceneComponentReferences(SceneComponentState& state,
@@ -57,7 +57,8 @@ public:
         std::string& error) const = 0;
     // Idle Runtime, inside caller-owned construction. Create the scene and
     // shells first. Map source InstanceIDs (including scene) to target IDs.
-    // Submit parents before children, Animator before skins. Unlisted
+    // Submit parents before children, Animator before skins. Surface sources and
+    // driver Animators must already exist or belong to this batch. Unlisted
     // components are retained. Omitting Transform preserves its current TRS.
     // Remove unwanted components explicitly via
     // IGameObject::RemoveComponentInstance (except the intrinsic Transform).

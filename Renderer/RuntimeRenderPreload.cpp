@@ -163,6 +163,7 @@ void Renderer::PrepareRenderPreloads(bool enablePrefetch) {
         return true;
     };
     for(const auto& [key,vegetation]:batch->Items) {
+        if(!batch->Requested(key))continue;
         // Isolate this item's diagnostics so even a full viewport error log
         // cannot hide a recoverable LOD preparation failure from the batch.
         std::string previous;
@@ -177,6 +178,7 @@ void Renderer::PrepareRenderPreloads(bool enablePrefetch) {
             }
         } catch(const std::exception& e){Diagnostic(e.what());}
         catch(...){Diagnostic("Unexpected render preload exception");}
+        batch->Complete(key,ok);
         previous.swap(_Error);
         Diagnostic(previous);
         if(!ok) {

@@ -45,7 +45,8 @@ def generate(shadercross, source, output_header, entries, mapped_lit):
             resources = json.loads(reflection.read_text())
             if stage == "compute":
                 expect = {"CopyPrepass": (1, 0, 8, 8), "FirstHiZ": (1, 0, 8, 8),
-                          "BuildHiZ": (0, 1, 8, 8), "CullClusters": (0, 2, 32, 1)}
+                          "BuildHiZ": (0, 1, 8, 8), "CullClusters": (0, 2, 32, 1),
+                          "MorphVertices": (0, 3, 64, 1), "FollowSurface": (0, 3, 64, 1)}
                 actual = tuple(resources[k] for k in ("samplers", "readonly_storage_buffers", "threadcount_x", "threadcount_y"))
                 if (actual != expect[entry] or resources["readwrite_storage_buffers"] != 1
                         or resources["threadcount_z"] != 1 or resources["uniform_buffers"] != 1):
@@ -102,13 +103,28 @@ def generate(shadercross, source, output_header, entries, mapped_lit):
     output_header.write_text("\n".join(declarations) + "\n")
 
 
+def generate_tints(directory, shadercross, output):
+    entries = [("TintedInstanced" + skin + "Mesh" + inputs + "Vertex", "vertex")
+               for skin in ("", "Skinned") for inputs in ("", "NoUV", "NoColor", "NoUVNoColor")]
+    generate(shadercross, directory / "Preview.hlsl", output, entries, {})
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--shadercross", required=True, type=pathlib.Path)
     parser.add_argument("--output", type=pathlib.Path)
+    parser.add_argument("--morph-only", action="store_true")
+    parser.add_argument("--tints-only", action="store_true")
     parser.add_argument("--panorama-only", action="store_true", help="regenerate only the panorama sky shaders")
     options = parser.parse_args()
     directory = pathlib.Path(__file__).parent
+    if options.tints_only:
+        generate_tints(directory, options.shadercross, options.output or directory / "GeneratedTintShaders.h")
+        return
+    if options.morph_only:
+        generate(options.shadercross, directory / "MorphCompute.hlsl", options.output or directory / "GeneratedMorphShaders.h",
+                 [("MorphVertices", "compute"), ("FollowSurface", "compute")], {})
+        return
     panorama = [("PanoramaSkyFragment", "fragment"), ("WeatherPanoramaSkyFragment", "fragment")]
     if options.panorama_only:
         generate(options.shadercross, directory / "SkyPanorama.hlsl", options.output or directory / "GeneratedSkyPanoramaShaders.h",
@@ -141,6 +157,9 @@ def main():
                *[(entry, "fragment") for entry in mapped_lit]]
     output = options.output or directory / "GeneratedShaders.h"
     generate(options.shadercross, directory / "Preview.hlsl", output, preview, mapped_lit)
+    generate_tints(directory, options.shadercross, output.with_name("GeneratedTintShaders.h"))
+    generate(options.shadercross, directory / "MorphCompute.hlsl", output.with_name("GeneratedMorphShaders.h"),
+             [("MorphVertices", "compute"), ("FollowSurface", "compute")], {})
     generate(options.shadercross, directory / "ClusterCompute.hlsl", output.with_name("GeneratedClusterShaders.h"),
              [(entry, "compute") for entry in ("CopyPrepass", "FirstHiZ", "BuildHiZ", "CullClusters")], {})
     generate(options.shadercross, directory / "SkyPanorama.hlsl", output.with_name("GeneratedSkyPanoramaShaders.h"), panorama, {})

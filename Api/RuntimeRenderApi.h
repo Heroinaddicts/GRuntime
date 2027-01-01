@@ -217,6 +217,17 @@ struct RenderStatistics {
     // LocalLightCount counts the active scene lights before view culling.
     std::uint32_t ClusterLightCount = 0; // Local lights submitted to this view's GPU grid.
     std::uint64_t ClusterLightUploadBytes = 0; // Includes the light table header. Zero without upload.
+    // Deformed shapes requested by the view, including shadow-only geometry.
+    std::uint32_t MorphActiveChannels = 0, MorphDirtyInstances = 0, MorphUniqueShapes = 0;
+    std::uint32_t MorphDispatches = 0, MorphCacheHits = 0, MorphBatchSplits = 0;
+    std::uint64_t MorphVertices = 0, MorphWeightUploadBytes = 0, MorphSourceUploadBytes = 0;
+    std::uint64_t MorphOutputBytes = 0, MorphPeakOutputBytes = 0;
+    std::uint64_t MorphResolveNanoseconds = 0, InstanceColorUploadBytes = 0;
+    std::uint32_t InstanceColorBatches = 0, MaterialTextureSplits = 0, MaterialParameterSplits = 0, MaterialShaderSplits = 0;
+    // Surface evaluation occurs in bind space before the follower's skin.
+    // OutputBytes counts distinct outputs used this frame, not in-flight copies.
+    std::uint32_t SurfaceDispatches = 0, SurfaceCacheHits = 0;
+    std::uint64_t SurfaceVertices = 0, SurfaceBindingUploadBytes = 0, SurfaceOutputBytes = 0;
 };
 
 enum class GpuTimingState { Disabled, Unsupported, Pending, Ready, Failed };
@@ -231,7 +242,7 @@ struct GpuFrameTiming {
     std::uint64_t SampleId = 0; // Monotonic within this viewport, not a CPU frame number.
     std::uint32_t Width = 0, Height = 0; // Output extent of the measured submission.
     GpuPassTiming DirectionalShadow, SpotShadow, DepthPrepass, HiZ, LightCulling;
-    GpuPassTiming Forward, Reflection, Display, Diagnostics;
+    GpuPassTiming Forward, Reflection, Display, Diagnostics, Morph;
 };
 
 // Optional viewport extension, discovered by dynamic_cast. Owner thread

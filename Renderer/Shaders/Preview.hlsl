@@ -272,6 +272,64 @@ MeshOutput InstancedSkinnedMeshNoUVNoColorVertex(MeshNoUVNoColorInput input,
     return InstancedSkinVertex(input.Position, input.Normal, float4(1, 1, 1, 1), float2(0, 0), bones, weights, slot);
 }
 
+// Only mixed-color batches consume this additional instance stream.
+MeshOutput TintedInstancedMeshVertex(MeshInput input, [[vk::location(4)]] uint slot : TEXCOORD4,
+    [[vk::location(5)]] float4 tint : TEXCOORD5) {
+    MeshOutput result = TransformInstanceVertex(input.Position, input.Normal, input.Color, input.UV, slot);
+    result.Color *= tint;
+    return result;
+}
+MeshOutput TintedInstancedMeshNoUVVertex(MeshNoUVInput input, [[vk::location(4)]] uint slot : TEXCOORD4,
+    [[vk::location(5)]] float4 tint : TEXCOORD5) {
+    MeshOutput result = TransformInstanceVertex(input.Position, input.Normal, input.Color, float2(0, 0), slot);
+    result.Color *= tint;
+    return result;
+}
+MeshOutput TintedInstancedMeshNoColorVertex(MeshNoColorInput input, [[vk::location(4)]] uint slot : TEXCOORD4,
+    [[vk::location(5)]] float4 tint : TEXCOORD5) {
+    MeshOutput result = TransformInstanceVertex(input.Position, input.Normal, float4(1, 1, 1, 1), input.UV, slot);
+    result.Color *= tint;
+    return result;
+}
+MeshOutput TintedInstancedMeshNoUVNoColorVertex(MeshNoUVNoColorInput input, [[vk::location(4)]] uint slot : TEXCOORD4,
+    [[vk::location(5)]] float4 tint : TEXCOORD5) {
+    MeshOutput result = TransformInstanceVertex(input.Position, input.Normal, float4(1, 1, 1, 1), float2(0, 0), slot);
+    result.Color *= tint;
+    return result;
+}
+MeshOutput TintedInstancedSkinnedMeshVertex(MeshInput input,
+    [[vk::location(4)]] uint4 bones : TEXCOORD4, [[vk::location(5)]] float4 weights : TEXCOORD5,
+    [[vk::location(6)]] uint slot : TEXCOORD6,
+    [[vk::location(7)]] float4 tint : TEXCOORD7) {
+    MeshOutput result = InstancedSkinVertex(input.Position, input.Normal, input.Color, input.UV, bones, weights, slot);
+    result.Color *= tint;
+    return result;
+}
+MeshOutput TintedInstancedSkinnedMeshNoUVVertex(MeshNoUVInput input,
+    [[vk::location(4)]] uint4 bones : TEXCOORD4, [[vk::location(5)]] float4 weights : TEXCOORD5,
+    [[vk::location(6)]] uint slot : TEXCOORD6,
+    [[vk::location(7)]] float4 tint : TEXCOORD7) {
+    MeshOutput result = InstancedSkinVertex(input.Position, input.Normal, input.Color, float2(0, 0), bones, weights, slot);
+    result.Color *= tint;
+    return result;
+}
+MeshOutput TintedInstancedSkinnedMeshNoColorVertex(MeshNoColorInput input,
+    [[vk::location(4)]] uint4 bones : TEXCOORD4, [[vk::location(5)]] float4 weights : TEXCOORD5,
+    [[vk::location(6)]] uint slot : TEXCOORD6,
+    [[vk::location(7)]] float4 tint : TEXCOORD7) {
+    MeshOutput result = InstancedSkinVertex(input.Position, input.Normal, float4(1, 1, 1, 1), input.UV, bones, weights, slot);
+    result.Color *= tint;
+    return result;
+}
+MeshOutput TintedInstancedSkinnedMeshNoUVNoColorVertex(MeshNoUVNoColorInput input,
+    [[vk::location(4)]] uint4 bones : TEXCOORD4, [[vk::location(5)]] float4 weights : TEXCOORD5,
+    [[vk::location(6)]] uint slot : TEXCOORD6,
+    [[vk::location(7)]] float4 tint : TEXCOORD7) {
+    MeshOutput result = InstancedSkinVertex(input.Position, input.Normal, float4(1, 1, 1, 1), float2(0, 0), bones, weights, slot);
+    result.Color *= tint;
+    return result;
+}
+
 Texture2D<float4> BaseTexture : register(t0, space2);
 SamplerState BaseSampler : register(s0, space2);
 // One opaque base pass followed by depth-equal passes in channel order.

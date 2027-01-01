@@ -1,9 +1,11 @@
 #include "AnimationResources.h"
 #include "AnimationSampling.h"
 #include "Api/HumanoidValidation.h"
+#include <algorithm>
 #include <cmath>
 #include <set>
 #include <string_view>
+#include <tuple>
 namespace GRuntime {
 void AnimationResources::SetProvider(IRuntimeResourceProvider* provider){if(_Provider==provider)return;_Provider=provider;_Revision=provider?provider->GetRevision():0;_TrackNodes.clear();_HumanLayouts.clear();_CachedRevisions.clear();_Skeletons.clear();_Clips.clear();_Controllers.clear();_Masks.clear();_Avatars.clear();++_Generation;}
 void AnimationResources::Remember(const ResourceReference& reference) {
@@ -105,11 +107,24 @@ const AvatarMaskData* AnimationResources::Mask(const ResourceReference& ref,std:
     AvatarMaskData data;
     if(!_Provider){error="Runtime resource provider is not attached";return nullptr;}
     if(!_Provider->LoadAvatarMask(ref,data,error))return nullptr;
-    if(data.Mode>AvatarMaskMode::Humanoid||!std::isfinite(data.DefaultWeight)||data.DefaultWeight<0||data.DefaultWeight>1||!std::isfinite(data.RootMotionWeight)||data.RootMotionWeight<0||data.RootMotionWeight>1||data.Nodes.size()>100000){error="Invalid AvatarMask declaration";return nullptr;}
+    if(data.Mode>AvatarMaskMode::Morph||!std::isfinite(data.DefaultWeight)||data.DefaultWeight<0||data.DefaultWeight>1||!std::isfinite(data.RootMotionWeight)||data.RootMotionWeight<0||data.RootMotionWeight>1||data.Nodes.size()>100000||
+       !std::isfinite(data.DefaultMorphWeight)||data.DefaultMorphWeight<0||data.DefaultMorphWeight>1||data.Morphs.size()>100000){error="Invalid AvatarMask declaration";return nullptr;}
+    std::set<std::pair<std::string_view,MorphChannelID>> morphs;
+    for(const auto& value:data.Morphs)
+        if(value.Target.empty()||value.Target.find('\0')!=std::string::npos||!value.Channel||
+           !morphs.emplace(value.Target,value.Channel).second||!std::isfinite(value.Weight)||value.Weight<0||value.Weight>1){
+            error="Invalid AvatarMask morph";return nullptr;
+        }
+    if(data.Mode==AvatarMaskMode::Morph&&(!data.HumanParts.empty()||data.DefaultWeight!=0||data.RootMotionWeight!=0)){
+        error="Morph mask cannot declare skeletal weights";return nullptr;
+    }
     if(data.Mode==AvatarMaskMode::Transform){if(data.Skeleton.Guid.empty()||!data.Skeleton.LocalID||!data.HumanParts.empty()){error="Transform mask requires Skeleton and no human parts";return nullptr;}}
-    else{if(!data.Skeleton.Guid.empty()||data.Skeleton.LocalID||!data.Nodes.empty()){error="Humanoid mask cannot bind Skeleton paths";return nullptr;}
+    else{if(!data.Skeleton.Guid.empty()||data.Skeleton.LocalID||!data.Nodes.empty()){error="Only a Transform mask can bind Skeleton paths";return nullptr;}
         std::set<HumanBodyPart> parts;for(const auto& part:data.HumanParts)if(part.Part>=HumanBodyPart::Count||!parts.insert(part.Part).second||!std::isfinite(part.Weight)||part.Weight<0||part.Weight>1){error="Invalid humanoid body-part mask";return nullptr;}}
     std::set<std::string> paths;for(const auto& node:data.Nodes)if(node.Path.empty()||!paths.insert(node.Path).second||!std::isfinite(node.Weight)||node.Weight<0||node.Weight>1){error="Invalid AvatarMask node";return nullptr;}
+    std::sort(data.Morphs.begin(),data.Morphs.end(),[](const auto& a,const auto& b){
+        return std::tie(a.Target,a.Channel)<std::tie(b.Target,b.Channel);
+    });
     Remember(ref);return &_Masks.emplace(ref,std::move(data)).first->second;
 }
 

@@ -38,6 +38,11 @@ Json::Value ValidatedComponents(std::span<const SceneComponentState> values,cons
 void VisitAnimationTargets(Json::Value& data,const auto& visit) {
     if(data["Type"]=="GRuntime.Animator") {
         for(auto& binding:data["Bindings"])visit(binding["ObjectFileID"]);
+        if(data.isMember("MorphBindings"))
+            for(auto& binding:data["MorphBindings"])visit(binding["ObjectFileID"]);
+    } else if(data["Type"]=="GRuntime.MeshRenderer") {
+        if(data.isMember("SurfaceBinding"))visit(data["SurfaceBinding"]["SourceObjectFileID"]);
+        if(data.isMember("MorphDrivers"))visit(data["MorphDrivers"]["AnimatorObjectFileID"]);
     } else if(data["Type"]=="GRuntime.SkinnedMeshRenderer")visit(data["AnimatorObjectFileID"]);
 }
 
@@ -67,6 +72,13 @@ void CaptureComponent(IComponent& component,SceneComponentState& output) {
     if(auto* animator=dynamic_cast<IAnimatorComponent*>(&component)) {
         for(const auto& binding:animator->GetNodeBindings())
             ids.RuntimeToFile.emplace(binding.ObjectID,binding.ObjectID);
+        for(const auto& binding:animator->GetMorphBindings())
+            if(binding.ObjectID)ids.RuntimeToFile.emplace(binding.ObjectID,binding.ObjectID);
+    } else if(auto* mesh=dynamic_cast<IMeshRendererComponent*>(&component)) {
+        if(const auto* link=mesh->GetSurfaceBinding())
+            ids.RuntimeToFile.emplace(link->SourceObjectID,link->SourceObjectID);
+        if(const auto* drivers=mesh->GetMorphDrivers();drivers && drivers->AnimatorObjectID)
+            ids.RuntimeToFile.emplace(drivers->AnimatorObjectID,drivers->AnimatorObjectID);
     } else if(auto* skin=dynamic_cast<ISkinnedMeshRendererComponent*>(&component)) {
         const auto id=skin->GetAnimatorObjectID();ids.RuntimeToFile.emplace(id,id);
     }
@@ -179,7 +191,7 @@ bool Runtime::RemapSceneComponentReferences(SceneComponentState& state,const Sce
             const auto id=field.asUInt64();if(!id)return;
             mapperCalled=true;
             const auto mapped=mapper(SceneReferenceKind::ObjectID,id);
-            if(!mapped)throw std::runtime_error("Missing required animation target "+std::to_string(id));
+            if(!mapped)throw std::runtime_error("Missing required component target "+std::to_string(id));
             field=Json::UInt64(mapped);
         });
         ScriptReferenceDocument::Fields(data,[&](Json::Value& field,bool component){
@@ -220,7 +232,12 @@ bool Runtime::WriteSceneNodes(IScene* scene,std::span<const SceneNodeState> node
             throw std::runtime_error("Missing target for object "+std::to_string(source));
         return node->Object;
     };
+    std::size_t processing=0;
     try {
+        // Renderer links can refer to a later node in the same batch. Resolve
+        // them after all of the meshes and skeletons have been restored.
+        struct DeferredRenderer {std::size_t Index;Json::Value Component;};
+        std::vector<DeferredRenderer> rendererLinks;
         for(const auto& value:nodes) {
             auto* object=resolve(value.ObjectID);
             if((object==scene)!=(value.ParentID==0)||value.Layer>=32||!IsValidStaticFlags(value.Static))
@@ -314,13 +331,30 @@ bool Runtime::WriteSceneNodes(IScene* scene,std::span<const SceneNodeState> node
                 if(data["Type"]=="GRuntime.Animator")SceneAnimationDocument::BindAnimator(data,*object,targets);
             for(const auto& data:components)
                 if(data["Type"]=="GRuntime.SkinnedMeshRenderer")SceneAnimationDocument::BindSkinnedRenderer(data,*object,targets);
+            for(auto& data:components) if(data["Type"]=="GRuntime.MeshRenderer") {
+                auto* renderer=object->GetComponent<IMeshRendererComponent>();
+                if(!renderer)throw std::runtime_error("Missing restored renderer");
+                if(data.isMember("SurfaceBinding") || data.isMember("MorphDrivers") ||
+                   renderer->GetSurfaceBinding() || renderer->GetMorphDrivers())
+                    rendererLinks.push_back({processing,std::move(data)});
+            }
             if((!identities.empty()||!bindings.empty())&&!BindAuthoringIdentities(scene,identities,bindings,error))
                 throw std::runtime_error(error);
-            ++completed;
+            ++processing;
+            if(rendererLinks.empty())completed=processing;
         }
+        for(auto& [index,data]:rendererLinks) {
+            processing=completed=index;
+            std::map<ID,IGameObject*> targets;
+            VisitAnimationTargets(data,[&](const Json::Value& field) {
+                if (const auto source=field.asUInt64()) targets.emplace(source,resolve(source));
+            });
+            SceneAnimationDocument::BindRenderer(data,*resolve(nodes[index].ObjectID),targets);
+        }
+        completed=nodes.size();
         return true;
-    }catch(const std::exception& e){error="Scene node "+std::to_string(completed)+": "+e.what();}
-    catch(...){error="Cannot write scene node "+std::to_string(completed);}
+    }catch(const std::exception& e){error="Scene node "+std::to_string(processing)+": "+e.what();}
+    catch(...){error="Cannot write scene node "+std::to_string(processing);}
     return false;
 }
 }

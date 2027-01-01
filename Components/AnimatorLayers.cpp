@@ -32,10 +32,14 @@ bool AnimatorComponent::InitializeLayers(){
     _Layers.clear();_Layers.resize(_ControllerData->Layers.size());
     for(std::size_t index=0;index<_Layers.size();++index){auto& layer=_Layers[index];const auto& definition=_ControllerData->Layers[index];
         layer.Current=int(definition.DefaultState);layer.Weight=definition.DefaultWeight;
+        if(!ValidateLayerClips(definition,_MorphBindings))return false;
         layer.MaskWeights.assign(_SkeletonData->Nodes.size(),1);
         if(!definition.Mask.Guid.empty()){
             const auto* mask=Owner().GetAnimationResources().Mask(definition.Mask,_Error);if(!mask)return false;
-            if(mask->Mode==AvatarMaskMode::Humanoid){
+            layer.Mask=mask;
+            if(mask->Mode==AvatarMaskMode::Morph) {
+                // No skeletal masking. Root and transform weights are unchanged.
+            }else if(mask->Mode==AvatarMaskMode::Humanoid){
                 if(!_AvatarData){_Error="Humanoid mask requires target Avatar";return false;}
                 std::map<std::string,float> weights;
                 for(const auto& mapping:_AvatarData->Bones){float weight=mask->DefaultWeight;const auto part=HumanBoneBodyPart(mapping.Bone);for(const auto& value:mask->HumanParts)if(value.Part==part)weight=value.Weight;weights[mapping.Path]=weight;}
@@ -58,12 +62,14 @@ bool AnimatorComponent::InitializeLayers(){
                 }
             }
             }
-            layer.RootMotionWeight=mask->RootMotionWeight;
+            if(mask->Mode!=AvatarMaskMode::Morph)layer.RootMotionWeight=mask->RootMotionWeight;
         }
         layer.ReferencePose.reserve(_SkeletonData->Nodes.size());for(const auto& node:_SkeletonData->Nodes)layer.ReferencePose.push_back(node.Transform);
         if(definition.BlendingMode==AnimatorLayerBlendingMode::Additive){
             if(!definition.ReferenceClip.Guid.empty()){
                 const auto* clip=Owner().GetAnimationResources().Clip(definition.ReferenceClip,_Error);if(!clip)return false;
+                if(_Skeleton.Guid.empty()&&!clip->Tracks.empty()){_Error="Additive reference requires a Skeleton";return false;}
+                layer.ReferenceClip=clip;
                 std::vector<float> coverage;if(!SampleClip(*clip,definition.ReferenceTime,false,layer.ReferencePose,coverage))return false;
             }
             for(const auto& pose:layer.ReferencePose)if(!NonzeroScale(pose.Scale)){_Error="Additive reference scale cannot contain zero: "+definition.Name;return false;}
@@ -75,11 +81,13 @@ bool AnimatorComponent::LayerPose(std::uint32_t index,std::vector<TransformPose>
     auto& layer=_Layers[index];const auto& definition=_ControllerData->Layers[index];
     const auto& baseline=definition.BlendingMode==AnimatorLayerBlendingMode::Additive?layer.ReferencePose:output;
     std::vector<TransformPose> sampled;std::vector<float> coverage;
-    if(layer.Frozen){sampled=layer.FrozenPose;coverage=layer.FrozenCoverage;}
-    else if(!StatePose(index,layer.Current,layer.Time,sampled,&baseline,&coverage))return false;
-    if(layer.Next>=0){std::vector<TransformPose> next;std::vector<float> nextCoverage;if(!StatePose(index,layer.Next,layer.NextTime,next,&baseline,&nextCoverage))return false;
+    if(layer.Frozen){sampled=layer.FrozenPose;coverage=layer.FrozenCoverage;layer.Morphs=layer.FrozenMorphs;}
+    else if(!StatePose(index,layer.Current,layer.Time,sampled,&baseline,&coverage,&layer.Morphs))return false;
+    if(layer.Next>=0){std::vector<TransformPose> next;std::vector<float> nextCoverage;MorphPose nextMorphs;
+        if(!StatePose(index,layer.Next,layer.NextTime,next,&baseline,&nextCoverage,&nextMorphs))return false;
         const float weight=layer.TransitionSeconds>0?std::clamp(layer.TransitionElapsed/layer.TransitionSeconds,0.f,1.f):1;
         AnimationSampling::BlendContributions(sampled,coverage,next,nextCoverage,weight);
+        AnimationSampling::BlendMorphs(layer.Morphs,nextMorphs,weight);
     }
     // Both endpoints have finished reading the lower layer. The blend is
     // pointwise, so update it in place and keep the unblended fade snapshot.
@@ -100,19 +108,59 @@ bool AnimatorComponent::ApplyPose(){
     for(std::uint32_t index=0;index<_Layers.size();++index){if(_Layers[index].Weight==0)continue;
         if(!LayerPose(index,output))return false;
     }
-    if(!ApplyHumanIK(output,_DispatchIK))return false;
+    // A face-only controller on an existing rig has no claims on its body.
+    // A mixed graph still uses all of its currently authored transform layers.
+    const bool hasMorphs=std::any_of(_Layers.begin(),_Layers.end(),[](const auto& l){return l.Weight>0&&!l.Morphs.empty();});
+    MorphBatch batch;
+    if(hasMorphs&&
+       (!_AvatarData||std::none_of(_ControllerData->Layers.begin(),_ControllerData->Layers.end(),[](const auto& l){return l.IKPass;}))&&
+       std::none_of(_Layers.begin(),_Layers.end(),[](const auto& l){
+           return l.Weight>0&&std::any_of(l.PoseCoverage.begin(),l.PoseCoverage.end(),[](float w){return w>0;});
+       })) {
+        _IKAborted=false;
+        if(!BuildMorphBatch(_MorphBindings,nullptr,batch,true))return false;
+        if(_Joints&&!_Joints->Adjustments.empty()){
+            // Only explicitly adjusted nodes remain owned in a reference
+            // pose. Rebuild once when leaving skeletal playback, not on each
+            // subsequent expression sample. Keep the last pose on failure.
+            if(!_Pose.empty()||!_Joints->Sample.empty()||_AppliedGeneration!=_Generation||
+               _Applied.size()!=_Joints->Adjustments.size()){
+                std::vector<TransformPose> previous;
+                previous.swap(_Pose);
+                if(!RefreshJointPose()){previous.swap(_Pose);return false;}
+            }
+        }else{
+            for(auto id:_Applied)if(auto* node=Owner().Find(id);node&&node->BuiltinTransform)
+                node->BuiltinTransform->ClearEvaluatedPose(_GameObject->GetInstanceID());
+            _Applied.clear();_Pose.clear();
+            if(_Joints)RefreshJointPose();
+        }
+        CommitMorphs(batch);
+        _ControllerPublished=true;
+        return true;
+    }
+    JointEvaluation joints;
+    if(!PrepareJointPose(*_SkeletonData,output,joints,true,_DispatchIK))return false;
     if(_IKAborted||(_DispatchIK&&!_Playing))return true;
+    if(hasMorphs&&!BuildMorphBatch(_MorphBindings,nullptr,batch,true))return false;
     std::vector<TransformComponent*> transforms;std::vector<Mat4d> matrices;transforms.reserve(output.size());matrices.reserve(output.size());
     const auto* animator=Owner().Find(_GameObject);
     if(!Owner().IsInScene(animator)){_Error="Animator is not attached to a live scene";return false;}
     const bool reuseIDs=CanReusePoseIDs(*_SkeletonData);
     for(std::size_t i=0;i<output.size();++i){
         auto* node=ResolvePoseNode(*animator,*_SkeletonData,i,reuseIDs);
-        if(!node){_Error="Animator binding was removed: "+_SkeletonData->Nodes[i].Path;ClearPoses();_Playing=false;return false;}
+        if(!node){_Error="Animator binding was removed: "+_SkeletonData->Nodes[i].Path;return false;}
         auto* transform=node->BuiltinTransform;if(!transform){_Error="Animator requires Runtime Transform nodes";return false;}
-        transforms.push_back(transform);matrices.push_back(RuntimeMath::ComposeTRSd(output[i].Position,output[i].Rotation,output[i].Scale));
+        if(!transform->CanSetEvaluatedPose(animator->ID)){_Error="Skeleton pose is owned by another Animator";return false;}
+        transforms.push_back(transform);
+        try{matrices.push_back(joints.Local(i,output[i]));}
+        catch(const std::invalid_argument& e){_Error=e.what();return false;}
+        if(!joints.ParentScale.empty()&&!RuntimeMath::IsFinite(matrices.back())){_Error="Invalid Animator joint matrix";return false;}
     }
-    _Applied.clear();for(std::size_t i=0;i<output.size();++i){if(!transforms[i]->SetEvaluatedPose(_GameObject->GetInstanceID(),matrices[i],output[i].Rotation)){_Error="Skeleton pose is owned by another Animator or has an invalid rotation";ClearPoses();_Playing=false;return false;}_Applied.push_back(transforms[i]->GetGameObject()->GetInstanceID());}
+    _Applied.clear();for(std::size_t i=0;i<output.size();++i){if(!transforms[i]->SetEvaluatedPose(_GameObject->GetInstanceID(),matrices[i],output[i].Rotation)){_Error="Skeleton pose is owned by another Animator or has an invalid rotation";return false;}_Applied.push_back(transforms[i]->GetGameObject()->GetInstanceID());}
+    CommitJointPose(joints);
+    CommitMorphs(batch);
+    _ControllerPublished=true;
     _AppliedGeneration=_Generation;_Pose=std::move(output);return true;
 }
 void AnimatorComponent::Evaluate(float delta){
@@ -120,6 +168,7 @@ void AnimatorComponent::Evaluate(float delta){
     // and ApplyClipPlayback recheck membership before accessing resources.
     _RootMotionDelta={};_MotionEventCount=0;_ConsumedTriggers.clear();
     if(_ClipPlayback.Active){UpdateClipPlayback(delta);return;}
+    if(!_Playing&&_Stopped&&_Joints&&!_Joints->Adjustments.empty())return;
     if(!Ensure()||!_Playing)return;
     if(delta>0&&_Speed>0)PlaybackChanged();
     for(auto& layer:_Layers){layer.MotionDelta={};layer.HasRootMotion=false;}
@@ -129,7 +178,7 @@ void AnimatorComponent::Evaluate(float delta){
     const auto version=_SignalVersion;_DispatchIK=true;const bool applied=ApplyPose();_DispatchIK=false;
     if(version!=_SignalVersion||_IKAborted)return;
     if(!applied){MotionFailure(_Error);return;}
-    if(delta>0&&_Speed>0&&_RootMotionMode!=RootMotionMode::Disabled){
+    if(delta>0&&_Speed>0&&_RootMotionMode!=RootMotionMode::Disabled&&!_Pose.empty()){
         for(std::size_t index=0;index<_Layers.size();++index){const auto& layer=_Layers[index];const float weight=layer.Weight*layer.RootMotionWeight;if(weight==0||!layer.HasRootMotion)continue;
             if(_ControllerData->Layers[index].BlendingMode==AnimatorLayerBlendingMode::Override)_RootMotionDelta=AnimationMotion::Blend(_RootMotionDelta,layer.MotionDelta,weight);
             else _RootMotionDelta=AnimationMotion::Compose(_RootMotionDelta,AnimationMotion::Blend({},layer.MotionDelta,weight));

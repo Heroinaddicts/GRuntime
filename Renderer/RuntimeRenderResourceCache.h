@@ -3,6 +3,7 @@
 #include "RuntimeRenderPreloadQueue.h"
 #include <deque>
 #include <future>
+#include <memory>
 #include <optional>
 
 namespace GRuntime {
@@ -21,6 +22,10 @@ public:
     IRuntimeResourceProvider& Provider;
     std::size_t Leases=0;
     std::unique_ptr<RenderPreloadQueue> Preloads;
+    // Allocated only for transactional uploads. A ready ticket observes the
+    // cache weakly so it never keeps a viewport or its device alive.
+    struct UploadLifetime {};
+    std::shared_ptr<UploadLifetime> UploadOwner;
     std::uint64_t Generation=0;
     std::map<Renderer::ResourceKey,Renderer::MeshGPU> Meshes;
     std::map<Renderer::ResourceKey,Renderer::TextureGPU> Textures;

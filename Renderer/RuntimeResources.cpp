@@ -1,4 +1,5 @@
 #include "RuntimeRenderer.h"
+#include "Api/RuntimeSurfaceBinding.h"
 #include "RuntimeRenderResourceCache.h"
 #include "GRuntime.h"
 #include "RuntimeTextureUpload.h"
@@ -37,6 +38,7 @@ bool ValidateMesh(GRuntime::MeshRenderData& data,std::uint8_t& terrainChannels,s
     }
     if (!data.VertexCount || !data.IndexCount || data.IndexCount%3 || data.Bytes.size()>512u*1024u*1024u ||
         !Attribute(data.VertexStride,data.PositionOffset,12) || !Attribute(data.VertexStride,data.NormalOffset,12) ||
+        (data.TangentOffset!=-1 && !Attribute(data.VertexStride,data.TangentOffset,16)) ||
         (data.ColorOffset!=-1 && !Attribute(data.VertexStride,data.ColorOffset,16)) ||
         (data.UVOffset!=-1 && !Attribute(data.VertexStride,data.UVOffset,8)) ||
         (data.BoneIndicesOffset!=-1 && !Attribute(data.VertexStride,data.BoneIndicesOffset,16)) ||
@@ -283,6 +285,7 @@ Renderer::~Renderer() {
     if(_Surface){_Surface->Release();delete _Surface;}
 }
 void Renderer::ClearResources() {
+    _HasMorphs=false;
     _PlantPackets={};
     ClearUIDraws();
     _ShadowValid=false;_ShadowUniform.Info={};_StaticShadowCasters.clear();_PrimaryShadowCasterBounds.clear();
@@ -414,6 +417,7 @@ bool Renderer::TextureGPU::CachePickAlpha(TextureRenderData& data) {
 
 void Renderer::PrepareMeshGeometry(MeshGPU& entry) {
     if(!ValidateMesh(entry.Data,entry.TerrainChannels,entry.Error))return;
+    if(!BuildMorphSource(entry))return;
     entry.CardMode=VegetationCoverage::CardMode(entry.Data);
     // 仅在载入/修订变化时解包一次；GPU 上传后丢弃交错原始字节，保留紧密拾取数据。
     entry.Positions.reserve(entry.Data.VertexCount);
@@ -482,7 +486,7 @@ void Renderer::PrepareMeshGeometry(MeshGPU& entry) {
     GRHI::BufferInitialData initial{entry.Data.Bytes.data(),entry.Data.Bytes.size()};
     entry.Buffer=_Device.CreateBuffer(description,&initial);
     if(!entry.Buffer) entry.Error=DeviceError("Create prepared mesh buffer");
-    else if(!entry.JointBounds.empty()) {
+    else if(!entry.JointBounds.empty()&&!entry.Morph) {
         // The two passes only borrow immutable CPU data. Keep uploads on
         // the device owner and cap the extra concurrent scratch storage.
         SkinIndexBuild build{entry.Data,entry.Indices};
@@ -506,7 +510,7 @@ void Renderer::PrepareMeshGeometry(MeshGPU& entry) {
 
 void Renderer::PrepareVegetationLODs(const ResourceReference& reference,MeshGPU& source) {
     source.VegetationLODChecked=true;
-    if(source.Data.IndexCount/3<2048||!source.Data.Bones.empty()||!source.Data.TerrainMaterials.empty())return;
+    if(source.Morph||source.Data.IndexCount/3<2048||!source.Data.Bones.empty()||!source.Data.TerrainMaterials.empty())return;
     // A normal renderer or a pick may already have uploaded and released the packed original.
     MeshRenderData reloaded;
     const MeshRenderData* input=&source.Data;
@@ -544,7 +548,7 @@ void Renderer::PrepareVegetationLODs(const ResourceReference& reference,MeshGPU&
     source.VegetationLODs=std::move(levels);
 }
 
-Renderer::MeshGPU* Renderer::Mesh(const ResourceReference& reference,bool vegetation) {
+Renderer::MeshGPU* Renderer::Mesh(const ResourceReference& reference,bool vegetation,bool captureSurface) {
     if(reference.Guid.empty() || !reference.LocalID) {Diagnostic("Mesh reference is unbound or invalid");return nullptr;}
     auto [position,inserted]=_Meshes.try_emplace(ResourceKey(reference));auto& entry=position->second;
     if(inserted) {
@@ -553,7 +557,10 @@ Renderer::MeshGPU* Renderer::Mesh(const ResourceReference& reference,bool vegeta
             entry.ResourceRevision=IsBuiltinResource(reference)?0:_Resources.GetResourceRevision(reference);
             const bool loaded=IsBuiltinResource(reference)?BuiltinMeshes::Load(reference,entry.Data,entry.Error):
                 _Resources.LoadMesh(reference,entry.Data,entry.Error);
-            if(loaded)PrepareMeshGeometry(entry);
+            if(loaded) {
+                PrepareMeshGeometry(entry);
+                if(captureSurface&&entry.Buffer&&!entry.Morph)CaptureSurfaceBase(entry,entry.Data);
+            }
         } catch(const std::exception& exception) {entry.Error=exception.what();}
         catch(...) {entry.Error="Resource provider threw while loading mesh";}
     }
@@ -570,6 +577,26 @@ Renderer::MeshGPU* Renderer::Mesh(const ResourceReference& reference,bool vegeta
     return &entry;
 }
 
+// An already resident plain mesh has discarded interleaved data. Obtain
+// only its missing basis once on explicit binding, never on weight changes.
+bool Renderer::LoadSurfaceBase(const MeshGPU& mesh,const DrawObject& draw) {
+    if(draw.MeshPreview)return CaptureSurfaceBase(mesh,*draw.MeshPreview);
+    MeshRenderData copy;
+    std::uint8_t channels=0;
+    std::string error;
+    const auto& ref=draw.Mesh;
+    try {
+        const bool loaded=IsBuiltinResource(ref)?BuiltinMeshes::Load(ref,copy,error):_Resources.LoadMesh(ref,copy,error);
+        if(!loaded||(!IsBuiltinResource(ref)&&_Resources.GetResourceRevision(ref)!=mesh.ResourceRevision)||
+           !ValidateMesh(copy,channels,error))return false;
+        std::uint64_t signature=0;
+        if(!ComputeSurfaceSignature(copy,signature,error)||signature!=draw.Look->Binding.Data->TargetSignature)return false;
+        return CaptureSurfaceBase(mesh,copy);
+    } catch(const std::exception& e) {Diagnostic(e.what());}
+    catch(...) {Diagnostic("Surface target provider failed");}
+    return false;
+}
+
 void Renderer::ApplyMeshPreviews(std::span<const RenderMeshPreview> previews) {
     if(previews.empty()&&_MeshPreviews.empty())return;
     const auto findDraw=[this](std::uint64_t id) -> DrawObject* {
@@ -577,8 +604,20 @@ void Renderer::ApplyMeshPreviews(std::span<const RenderMeshPreview> previews) {
         return found!=_SceneObjectIndices.end()&&found->second<_SceneObjects.size()?
             &_SceneObjects[found->second]:nullptr;
     };
+    const auto updateFollowers=[this](std::uint64_t source,bool invalidate) {
+        bool used=false;
+        for(auto& draw:_SceneObjects)if(draw.FollowsSurface()&&draw.Look->Binding.SourceObjectID==source) {
+            used=true;
+            if(!invalidate)return true;
+            draw.MorphResolved=draw.CullBoxKnown=draw.BoundsInitialized=false;
+            _PreparedKnown=_OpaqueDrawOrderKnown=_ShadowValid=_SpotShadowValid=false;
+            _StaticShadowCandidates.clear();_StaticShadowCasters.clear();
+        }
+        return used;
+    };
     const auto bind=[this](DrawObject& draw,MeshPreviewGPU* preview) {
         draw.Geometry=preview?&preview->Geometry:nullptr;
+        draw.Shape.reset();draw.MorphResolved=false;draw.SkinPoseReady=false;
         draw.MeshPreview=preview?preview->Source.Mesh.get():nullptr;
         draw.CullBoxKnown=false;
         draw.ReflectionProbeGeneration=0;
@@ -587,7 +626,8 @@ void Renderer::ApplyMeshPreviews(std::span<const RenderMeshPreview> previews) {
     };
     for(const auto& preview:previews) {
         auto* draw=findDraw(preview.ObjectID);
-        if(!draw||draw->Skinned||!preview.Mesh||!preview.Mesh->Bones.empty())continue;
+        if((draw&&draw->Skinned)||!preview.Mesh||!preview.Mesh->Bones.empty()||
+           (!draw&&!updateFollowers(preview.ObjectID,false)))continue;
         auto found=_MeshPreviews.find(preview.ObjectID);
         if(found!=_MeshPreviews.end()&&found->second->LastUsedFrame==_Frame)continue;
         if(found==_MeshPreviews.end()||found->second->Source.Revision!=preview.Revision||
@@ -603,10 +643,11 @@ void Renderer::ApplyMeshPreviews(std::span<const RenderMeshPreview> previews) {
             }
             std::vector<std::uint8_t>().swap(replacement->Geometry.Data.Bytes);
             found=_MeshPreviews.insert_or_assign(preview.ObjectID,std::move(replacement)).first;
+            updateFollowers(preview.ObjectID,true);
         }
         auto& active=*found->second;
         active.LastUsedFrame=_Frame;
-        if(draw->Geometry!=&active.Geometry)bind(*draw,&active);
+        if(draw&&draw->Geometry!=&active.Geometry)bind(*draw,&active);
     }
     for(auto preview=_MeshPreviews.begin();preview!=_MeshPreviews.end();) {
         if(preview->second->LastUsedFrame==_Frame) {
@@ -614,6 +655,7 @@ void Renderer::ApplyMeshPreviews(std::span<const RenderMeshPreview> previews) {
             continue;
         }
         if(auto* draw=findDraw(preview->first);draw&&draw->Geometry==&preview->second->Geometry)bind(*draw,nullptr);
+        updateFollowers(preview->first,true);
         preview=_MeshPreviews.erase(preview);
     }
 }

@@ -4,6 +4,8 @@
 #include <type_traits>
 #include <vector>
 
+static_assert(GRuntime::RuntimeABIVersion >= 15 && GRuntime::ScriptModuleABIVersion >= 25,
+    "Surface binding, morph evaluation modes and corrective drivers change public C++ layouts");
 static_assert(GRuntime::RuntimeABIVersion >= 11, "Animator operation observation requires Runtime ABI 11");
 static_assert(GRuntime::ScriptModuleABIVersion >= 21, "Animator state layout requires module ABI 21");
 static_assert(GRuntime::RuntimeABIVersion >= 12 && GRuntime::ScriptModuleABIVersion >= 22,

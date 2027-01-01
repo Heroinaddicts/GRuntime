@@ -1,5 +1,6 @@
 #include "GRuntime.h"
 #include "GameObject.h"
+#include "Components/MeshRendererComponent.h"
 #include <limits>
 
 namespace GRuntime {
@@ -11,6 +12,19 @@ void Runtime::RegisterAnimationComponent(std::uint64_t objectID,const IComponent
 }
 void Runtime::UnregisterAnimationComponent(std::uint64_t objectID,const IComponent* component) {
     const auto& type=component->GetComponentType();
+    if (_Deformations && !_ShuttingDown) {
+        if (type==typeid(IMeshRendererComponent)) {
+            const auto* renderer=dynamic_cast<const MeshRendererComponent*>(component);
+            ForgetMeshLinks(objectID,renderer ? renderer->_Surface.get() : nullptr);
+        } else if (type==typeid(IMeshComponent)) {
+            auto* node=Find(objectID);
+            if (node && !node->Destroying) {
+                auto* renderer=dynamic_cast<MeshRendererComponent*>(node->Object->GetComponent<IMeshRendererComponent>());
+                if (renderer && (renderer->_Surface || _Deformations->Drivers.contains(objectID) ||
+                                 _Deformations->Followers.contains(objectID))) renderer->OnMeshChanged();
+            }
+        } else if (type==typeid(IAnimatorComponent)) ForgetDriverAnimator(objectID);
+    }
     if(type==typeid(ISkinnedMeshRendererComponent))
         SetSkinAnimatorReference(objectID,static_cast<const ISkinnedMeshRendererComponent*>(component)->GetAnimatorObjectID(),0);
     if(type!=typeid(IAnimatorComponent))return;

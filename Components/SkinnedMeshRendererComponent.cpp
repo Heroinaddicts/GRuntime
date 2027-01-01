@@ -4,6 +4,7 @@
 #include "GameObject.h"
 #include "RuntimeMath.h"
 #include "Scene.h"
+#include "Api/RuntimeRenderChanges.h"
 #include <algorithm>
 #include <cstring>
 #if defined(__SSE2__) || defined(_M_X64)
@@ -55,6 +56,23 @@ bool IsFiniteSkinPose(std::span<const Mat4> matrices) {
 }
 SkinnedMeshRendererComponent::SkinnedMeshRendererComponent(IGameObject* object)
     : BuiltinComponent<ISkinnedMeshRendererComponent>(object,"GRuntime.SkinnedMeshRenderer"),_OwnerState(OwnerState(object)) {}
+void SkinnedMeshRendererComponent::OnMeshChanged() {
+    _Remap.clear();
+    _SkinPose.clear();
+    ++_SkinPoseRevision;
+    _SkinBoundsMeshIdentity=0;
+    if (_OwnerState && _OwnerState->SceneOwner) _OwnerState->SceneOwner->InvalidateSkinPose();
+}
+bool SkinnedMeshRendererComponent::SetBoneRemap(std::span<const BoneRemap> remap) {
+    if (!_OwnerState || !_OwnerState->Owner.IsOwnerThread() || !_OwnerState->Owner.IsInScene(_OwnerState)) return false;
+    if (std::equal(remap.begin(),remap.end(),_Remap.begin(),_Remap.end())) return true;
+    RenderChangeSet change;
+    auto& part=change.Parts.emplace_back();
+    part.ObjectID=_GameObject->GetInstanceID();
+    part.Remap.emplace(remap.begin(),remap.end());
+    std::string error;
+    return _OwnerState->SceneOwner->ApplyRenderChanges(change,error);
+}
 bool SkinnedMeshRendererComponent::SetAnimatorObjectID(std::uint64_t id){
     if(!_OwnerState)return false;
     auto& runtime=_OwnerState->Owner;
@@ -106,10 +124,13 @@ bool SkinnedMeshRendererComponent::BuildSkinMatrices(const std::vector<SkinBindi
     for(const auto& bone:bones){
         GameObjectState* node=nullptr;
         std::uint64_t id=0;
-        if(builtin)node=builtin->ResolveBoundNode(*state,bone.NodePath,cursor);
-        const bool resolved=builtin?node!=nullptr:animator->ResolveBone(bone.NodePath,id);
+        const auto mapped=std::lower_bound(_Remap.begin(),_Remap.end(),bone.NodePath,
+            [](const BoneRemap& mapping,const std::string& path){return mapping.MeshPath<path;});
+        const auto& path=mapped!=_Remap.end() && mapped->MeshPath==bone.NodePath?mapped->SkeletonPath:bone.NodePath;
+        if(builtin)node=builtin->ResolveBoundNode(*state,path,cursor);
+        const bool resolved=builtin?node!=nullptr:animator->ResolveBone(path,id);
         if(!resolved){
-            output.clear();error="Skin bone is missing: "+bone.NodePath;return false;
+            output.clear();error="Skin bone is missing: "+path;return false;
         }
         if(!builtin)node=runtime.Find(id);
         if(!runtime.IsUsable(node)){output.clear();error="Skin bone was destroyed";return false;}

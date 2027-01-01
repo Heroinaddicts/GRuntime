@@ -5,6 +5,7 @@
 #include <cmath>
 #include <set>
 #include <map>
+#include <tuple>
 
 namespace GRuntime::AnimationSampling {
 namespace {
@@ -31,7 +32,31 @@ bool Validate(const SkeletonData& data,std::string& error) {
     return true;
 }
 bool PrepareClip(AnimationClipData& data,std::string& error) {
-    if(!std::isfinite(data.Duration)||data.Duration<0||!std::isfinite(data.SampleRate)||data.SampleRate<=0||data.Tracks.empty()||data.Tracks.size()>100000||data.Frames.empty()||data.Frames.size()>1000001)return Fail(error,"AnimationClip dimensions are invalid");
+    if(!std::isfinite(data.Duration)||data.Duration<0||!std::isfinite(data.SampleRate)||data.SampleRate<=0||
+       (data.Tracks.empty()&&data.MorphTracks.empty())||data.Tracks.size()>100000||data.MorphTracks.size()>100000||
+       data.Tracks.empty()!=data.Frames.empty()||data.Frames.size()>1000001)return Fail(error,"AnimationClip dimensions are invalid");
+    if(data.Tracks.empty()&&(!data.SourceAvatar.Guid.empty()||data.SourceAvatar.LocalID||!data.RootMotion.empty()||!data.RootMotionNodePath.empty()))
+        return Fail(error,"Morph-only AnimationClip cannot have an Avatar or root motion");
+    std::set<std::pair<std::string_view,MorphChannelID>> channels;
+    for(const auto& track:data.MorphTracks) {
+        if(track.Target.empty()||track.Target.find('\0')!=std::string::npos||!track.Channel||
+           !channels.emplace(track.Target,track.Channel).second||!std::isfinite(track.Reference)||
+           track.Keys.empty()||track.Keys.size()>1000001)
+            return Fail(error,"Invalid or duplicate AnimationClip morph track");
+        float last=-1;
+        for(const auto& key:track.Keys) {
+            if(!std::isfinite(key.Time)||key.Time<0||key.Time<=last||key.Time>data.Duration||
+               !std::isfinite(key.Value)||!std::isfinite(key.InSlope)||!std::isfinite(key.OutSlope)||
+               key.Interpolation>MorphInterpolation::Hermite)
+                return Fail(error,"Invalid or unsorted AnimationClip morph keys");
+            last=key.Time;
+        }
+    }
+    // Only this private prepared copy is sorted. Additive layers can then
+    // look up sparse reference channels without a nested scan per frame.
+    std::sort(data.MorphTracks.begin(),data.MorphTracks.end(),[](const auto& a,const auto& b){
+        return std::tie(a.Target,a.Channel)<std::tie(b.Target,b.Channel);
+    });
     std::set<std::string> paths;for(const auto& path:data.Tracks)if(path.empty()||!paths.insert(path).second)return Fail(error,"AnimationClip has duplicate or empty track paths");
     float previous=-1;
     for(auto& frame:data.Frames){if(!std::isfinite(frame.Time)||frame.Time<0||frame.Time>data.Duration+1e-4f||frame.Time<=previous||frame.Poses.size()!=data.Tracks.size())return Fail(error,"AnimationClip frame layout or time is invalid");
@@ -42,7 +67,7 @@ bool PrepareClip(AnimationClipData& data,std::string& error) {
         }
         previous=frame.Time;
     }
-    if(data.Frames.front().Time!=0||std::fabs(data.Frames.back().Time-data.Duration)>1e-4f)return Fail(error,"AnimationClip samples must include both time endpoints");
+    if(!data.Frames.empty()&&(data.Frames.front().Time!=0||std::fabs(data.Frames.back().Time-data.Duration)>1e-4f))return Fail(error,"AnimationClip samples must include both time endpoints");
     if(!data.RootMotion.empty()) {
         if(data.RootMotion.size()!=data.Frames.size()||!paths.count(data.RootMotionNodePath))return Fail(error,"Root-motion samples require a bound source path and matching frame count");
         for(const auto& motion:data.RootMotion){Quaternion q;if(!RuntimeMath::IsFinite(motion.Translation)||!motion.Rotation.TryNormalize(q))return Fail(error,"Invalid root-motion rigid transform");}
@@ -53,6 +78,73 @@ bool PrepareClip(AnimationClipData& data,std::string& error) {
     float lastEvent=-1;
     for(const auto& event:data.Events){if(!std::isfinite(event.Time)||event.Time<0||event.Time>data.Duration||event.Time<lastEvent||event.Name.empty()||event.Name.size()>256||event.Name.find('\0')!=std::string::npos||event.Payload.size()>65536)return Fail(error,"Invalid or unsorted animation event");lastEvent=event.Time;}
     return true;
+}
+double SampleMorph(const MorphTrack& track,double time) {
+    const auto upper=std::upper_bound(track.Keys.begin(),track.Keys.end(),time,
+        [](double t,const MorphKeyframe& k){return t<k.Time;});
+    if(upper==track.Keys.begin())return track.Keys.front().Value;
+    const auto& a=*(upper-1);
+    if(upper==track.Keys.end()||a.Interpolation==MorphInterpolation::Step)return a.Value;
+    const auto& b=*upper;
+    const double dt=double(b.Time)-a.Time,t=(time-a.Time)/dt;
+    if(a.Interpolation==MorphInterpolation::Linear)return std::lerp(double(a.Value),double(b.Value),t);
+    const double u=1-t;
+    return (1+2*t)*u*u*a.Value+(1+2*u)*t*t*b.Value+dt*t*u*(u*a.OutSlope-t*b.InSlope);
+}
+void SampleMorphs(const AnimationClipData& clip,double seconds,bool loop,
+                  std::vector<AnimatorMorphContribution>& output,const AnimatorLayer* layer,
+                  const AnimationClipData* reference) {
+    output.clear();
+    if(clip.MorphTracks.empty())return;
+    const auto time=loop&&clip.Duration>0?std::fmod(seconds,clip.Duration):std::min(seconds,double(clip.Duration));
+    const bool additive=layer&&layer->BlendingMode==AnimatorLayerBlendingMode::Additive;
+    output.reserve(clip.MorphTracks.size());
+    for(const auto& track:clip.MorphTracks) {
+        double value=SampleMorph(track,time);
+        const bool relative=track.Relative||additive;
+        if(relative) {
+            double origin=track.Reference;
+            if(additive&&reference) {
+                const auto it=std::lower_bound(reference->MorphTracks.begin(),reference->MorphTracks.end(),track,
+                    [](const auto& a,const auto& b){return std::tie(a.Target,a.Channel)<std::tie(b.Target,b.Channel);});
+                if(it!=reference->MorphTracks.end()&&it->Channel==track.Channel&&it->Target==track.Target)
+                    origin=SampleMorph(*it,layer->ReferenceTime);
+            }
+            value-=origin;
+        }
+        output.push_back({track.Target,track.Channel,relative?0.:1.,value});
+    }
+}
+void AccumulateMorph(const AnimatorMorphContribution& input,const MorphBinding& route,double alpha,
+                     double& baseFactor,double& offset) {
+    // Map both sample and reference. Bias cancels for relative tracks.
+    const double retain=1-alpha*input.AbsoluteCoverage;
+    baseFactor*=retain;
+    offset=retain*offset+alpha*(route.Scale*input.Offset+route.Bias*input.AbsoluteCoverage);
+}
+void BlendMorphs(std::vector<AnimatorMorphContribution>& from,
+                 const std::vector<AnimatorMorphContribution>& to,double weight) {
+    if(weight<=0||(from.empty()&&to.empty()))return;
+    if(weight>=1){from=to;return;}
+    // Missing endpoints are identity operations. Offsets are premultiplied,
+    // so a branch contributes exactly once even with sparse coverage.
+    using Key=std::pair<std::string_view,MorphChannelID>;
+    std::map<Key,std::size_t> indices;
+    from.reserve(from.size()+to.size());
+    for(auto& value:from) {
+        indices.emplace(Key{value.Target,value.Channel},indices.size());
+        value.AbsoluteCoverage*=1-weight;
+        value.Offset*=1-weight;
+    }
+    for(const auto& value:to) {
+        const auto it=indices.find({value.Target,value.Channel});
+        if(it==indices.end())from.push_back({value.Target,value.Channel,weight*value.AbsoluteCoverage,weight*value.Offset});
+        else {
+            auto& dst=from[it->second];
+            dst.AbsoluteCoverage+=weight*value.AbsoluteCoverage;
+            dst.Offset+=weight*value.Offset;
+        }
+    }
 }
 bool Validate(const AnimatorControllerData& input,std::string& error) {
     AnimatorControllerData data=input;
@@ -129,7 +221,14 @@ void BlendContributions(std::vector<TransformPose>& poses,std::vector<float>& co
 }
 bool Sample(AnimationResources& resources,const AnimationClipData& clip,const SkeletonData& skeleton,
             double seconds,bool loop,std::vector<TransformPose>& output,std::string& error,std::vector<float>* coverage){
-    if(!std::isfinite(seconds)||clip.Frames.empty())return Fail(error,"Invalid animation sample time");
+    if(!std::isfinite(seconds))return Fail(error,"Invalid animation sample time");
+    if(clip.Frames.empty()) {
+        if(!clip.Tracks.empty()||clip.MorphTracks.empty())return Fail(error,"Invalid empty animation clip");
+        output.clear();
+        for(const auto& node:skeleton.Nodes)output.push_back(node.Transform);
+        if(coverage)coverage->assign(output.size(),0);
+        return true;
+    }
     const auto* nodes=resources.TrackNodes(clip,skeleton,error);
     if(!nodes)return false;
     double time=std::max(0.0,seconds);if(loop&&clip.Duration>0)time=std::fmod(time,clip.Duration);else time=std::min(time,double(clip.Duration));

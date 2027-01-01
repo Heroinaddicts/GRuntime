@@ -176,6 +176,7 @@ void Runtime::AdvanceFrameInternal(float deltaSeconds,std::uint32_t fixedStepCou
         GAMESPROUT_FRAME_SCOPE(Runtime, "simulation/late");
         TickGameModulePhase(LateTick,deltaSeconds);
         TickComponentPhase(batch,LateTick,deltaSeconds);
+        if (_Deformations && !_Deformations->Drivers.empty()) EvaluateMorphDrivers();
     }
     // Additions made by any phase may initialize now, but are outside the frozen
     // batch and cannot receive just the latter half of their first frame.

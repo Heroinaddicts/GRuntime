@@ -236,7 +236,7 @@ bool Renderer::UpdateDrawTransform(DrawObject& draw,const RenderObjectTransform&
     if(draw.Negative!=wasNegative&&(draw.Vegetation||_VegetationCells.empty()))_OpaqueDrawOrderKnown=false;
     if(!_InstanceTransformsDirty)_ChangedInstanceTransforms.push_back(draw.InstanceIndex);
     if(hadCullBox) {
-        draw.CullBox=RenderFrustum::Box(draw.Geometry->CullMinimum,draw.Geometry->CullMaximum,
+        draw.CullBox=RenderFrustum::Box(draw.Minimum(*draw.Geometry),draw.Maximum(*draw.Geometry),
             _Space.RelativeModel(draw.WorldModel),draw.WindPadding);
         draw.CullBoxKnown=true;
     }
@@ -264,6 +264,7 @@ bool Renderer::UpdateDrawMesh(DrawObject& draw,const IGameObject& node) {
     if(draw.Mesh==reference)return true;
     draw.Mesh=std::move(reference);
     draw.Geometry=nullptr;
+    draw.MorphResolved=false;draw.Shape.reset();
     draw.MeshPreview=nullptr;
     draw.BoundsInitialized=false;
     draw.CullBoxKnown=false;
@@ -282,7 +283,12 @@ bool Renderer::UpdateDrawRenderer(DrawObject& draw,const IGameObject& node) {
     if(!renderer)return false;
     const auto& bindings=renderer->GetMaterialBindings();
     const bool inactive=!node.IsActiveInHierarchy();
-    const bool sameBindings=draw.Materials==bindings;
+    const bool changed=CaptureAppearance(draw,*renderer);
+    const bool sameBindings=!changed&&draw.Materials==bindings;
+    if(changed) {
+        _ShadowValid=false;_SpotShadowValid=false;
+        _StaticShadowCandidates.clear();_StaticShadowCasters.clear();
+    }
     if(draw.Inactive==inactive&&sameBindings)return true;
     if(draw.Inactive&&!inactive) {
         // Re-enter using the final world transform, even if the object moved
@@ -302,6 +308,7 @@ bool Renderer::UpdateDrawRenderer(DrawObject& draw,const IGameObject& node) {
     _PreparedKnown=false;
     if(_VegetationCells.empty())_OpaqueDrawOrderKnown=false;
     if(!sameBindings) {
+        if(draw.Look&&draw.Materials!=bindings)draw.Look->Materials.clear();
         draw.Materials=bindings;
         draw.MaterialCache.assign(bindings.size(),nullptr);
     }
@@ -699,6 +706,7 @@ Renderer::DrawObject Renderer::ExtractMeshDraw(IGameObject& object,const IMeshCo
     BindResidentSkin(data,_Meshes);
     data.Materials.reserve(renderer.GetMaterialCount());
     for(std::size_t slot=0;slot<renderer.GetMaterialCount();++slot)data.Materials.push_back(renderer.GetMaterial(slot));
+    CaptureAppearance(data,renderer);
     data.MaterialCache.resize(data.Materials.size(),nullptr);
     return data;
 }
@@ -854,6 +862,21 @@ bool Renderer::Extract(const FrameView& view,std::vector<DrawObject>& objects) {
     else if(!sameRevision)GAMESPROUT_FRAME_COUNT(Runtime,"render/rebuild_structure",1);
     else if(!sameStructure)GAMESPROUT_FRAME_COUNT(Runtime,"render/rebuild_bindings",1);
     else GAMESPROUT_FRAME_COUNT(Runtime,"render/rebuild_refresh",1);
+    // Scene structure can change without changing a mesh (for example,
+    // changing a light type). Keep old shapes alive through lookup in this
+    // submission, even if rebuilding replaces the last owning draw first.
+    if(_HasMorphs) {
+        auto* scope=_PlanarShadowSource?_PlanarShadowSource->_MorphSubmission:_MorphSubmission;
+        if(scope) {
+            if(!scope->has_value())scope->emplace();
+            auto& previous=scope->value().Previous;
+            for(const auto& draw:objects)if(draw.Shape)previous.push_back(draw.Shape);
+        }
+    }
+    // A rebuild can replace a whole renderer at the same ID with equal bounds.
+    // Never compare stale local material pointers or infer identical geometry
+    // from the previous shape's extrema.
+    if(_HasMorphs||_HasMaterialOverrides) {_ShadowValid=false;_SpotShadowValid=false;}
     const bool previousOrder=_OpaqueDrawOrderKnown;
     const bool streamed=!_VegetationStream.Empty();
     const bool recycle=sameView&&!sameRevision&&_ChangedInstanceTransforms.empty();
@@ -994,7 +1017,7 @@ bool Renderer::Extract(const FrameView& view,std::vector<DrawObject>& objects) {
                 data.Name.swap(previous.Name);
                 std::swap(data.Mesh,previous.Mesh);
                 data.Materials.swap(previous.Materials);
-                data.MaterialCache.swap(previous.MaterialCache);
+                if(!previous.Look)data.MaterialCache.swap(previous.MaterialCache);
                 if(!previous.MeshPreview&&data.Mesh==native.Mesh->_Mesh)data.Geometry=previous.Geometry;
             }
             DescribeMesh(data,*object,*renderer,inactive,&native);
@@ -1002,7 +1025,7 @@ bool Renderer::Extract(const FrameView& view,std::vector<DrawObject>& objects) {
             data.Mesh=native.Mesh->_Mesh;
             if(!data.Geometry)BindResidentSkin(data,_Meshes);
             const auto& bindings=native.Renderer->GetMaterialBindings();
-            if(data.Materials!=bindings) {
+            if(CaptureAppearance(data,*renderer)||data.Materials!=bindings||data.MaterialCache.size()!=bindings.size()) {
                 data.Materials=bindings;
                 data.MaterialCache.assign(bindings.size(),nullptr);
             }

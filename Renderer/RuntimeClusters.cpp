@@ -155,7 +155,7 @@ bool Renderer::PrepareClusters(GRHI::ICommandBuffer& command,const FrameView& vi
                 if(!DrawShaderMaterial(*scope.Pass,*draw.CachedMaterial,*draw.Shader,*draw.Mesh,draw.Material->Shader,
                     draw.Section,*draw.Object,projection,GRHI::TextureFormat::Unknown,true))return false;
             }else if(!DrawBuiltin(*scope.Pass,draw,view,projection,GRHI::TextureFormat::Unknown,_SceneLights,
-                environment,nullptr,batch.IndexOffset,batch.Count,true))return false;
+                environment,nullptr,batch.IndexOffset,batch.Count,true,false,batch.Tinted))return false;
             ++_Statistics.DepthPrepassDrawCalls;
         }
     }
@@ -334,7 +334,7 @@ bool Renderer::PrepareClusters(GRHI::ICommandBuffer& command,const FrameView& vi
                 if(!DrawShaderMaterial(*scope.Pass,*draw.CachedMaterial,*draw.Shader,*draw.Mesh,draw.Material->Shader,
                     draw.Section,*draw.Object,projection,format,false,true))return false;
             }else if(!DrawBuiltin(*scope.Pass,draw,view,projection,format,_SceneLights,environment,nullptr,
-                batch.IndexOffset,batch.Count,false,true))return false;
+                batch.IndexOffset,batch.Count,false,true,batch.Tinted))return false;
         }
     }
     return true;

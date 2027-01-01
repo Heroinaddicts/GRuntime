@@ -25,6 +25,7 @@
 #include "RuntimePrefabApi.h"
 #include "RuntimeProjectSettings.h"
 #include "RuntimeStaticFlags.h"
+#include "RuntimeAppearanceApi.h"
 
 
 namespace GRuntime {
@@ -282,6 +283,15 @@ namespace GRuntime {
         virtual IGameObject* CreateGameObject(const std::string& name, IGameObject* parent = nullptr) = 0;
         // 销毁对象和整棵子树；场景根通过 IGRuntime::DestroyScene 销毁。
         virtual bool DestroyGameObject(IGameObject* gameObject) = 0;
+        // See RuntimeRenderChanges.h. Owner thread only. A failed update
+        // leaves every participating part, animation and binding untouched.
+        virtual bool ApplyRenderChanges(const RenderChangeSet&, std::string& error) = 0;
+        // Preparation copies the request. Observe Ready before committing.
+        // Cancelling a terminal or foreign ticket returns false. Runtime
+        // dispatches one terminal event for each accepted live-scene request.
+        virtual bool PrepareRenderChanges(const RenderChangeSet&, RenderChangeTicket&, std::string& error) = 0;
+        virtual bool CommitRenderChanges(RenderChangeTicket, std::string& error) = 0;
+        virtual bool CancelRenderChanges(RenderChangeTicket) = 0;
         // Host-owned simulation gate, default true. It pauses Update/FixedUpdate
         // without changing hierarchy activation, visibility or renderability.
         // This transient host state is not part of a scene authoring document.
@@ -449,6 +459,40 @@ namespace GRuntime {
         virtual bool SetShadowCastingMode(ShadowCastingMode mode) = 0; // Invalid modes leave the value unchanged.
         virtual bool GetReceiveShadows() const = 0; // Default: true. Used by built-in Lit materials.
         virtual void SetReceiveShadows(bool enabled) = 0;
+        // Borrowed layout and snapshot views expire on mutation, resource
+        // changes or destruction. All operations run on the Runtime owner thread.
+        virtual std::span<const MorphChannelInfo> GetMorphLayout() const = 0;
+        virtual bool ResolveMorph(MorphChannelID id, MorphHandle& out) const = 0;
+        virtual bool ReadMorphWeight(MorphHandle handle, MorphSource source, float& out) const = 0;
+        virtual bool ApplyMorphWeights(MorphLayer layer, std::span<const MorphWrite> writes) = 0;
+        virtual bool ClearMorphWeights(MorphLayer layer) = 0;
+        bool SetMorphWeight(MorphChannelID id, float value, MorphLayer layer = MorphLayer::Base) {
+            MorphHandle handle;
+            if (!ResolveMorph(id, handle)) return false;
+            const MorphWrite write{handle, value};
+            return ApplyMorphWeights(layer, {&write, 1});
+        }
+        // Each write replaces one property, not the material. A blank name
+        // in ClearMaterialOverrides clears that slot's entire runtime layer.
+        virtual bool ApplyMaterialOverrides(std::span<const MaterialOverride> writes) = 0;
+        virtual bool ClearMaterialOverrides(std::uint32_t slot, std::string_view name = {}) = 0;
+        bool SetMaterialValue(std::uint32_t slot, std::string_view name, MaterialValue value) {
+            const MaterialOverride write{slot, std::string(name), std::move(value)};
+            return ApplyMaterialOverrides({&write, 1});
+        }
+        virtual RendererDefaults GetAppearanceDefaults() const = 0;
+        virtual bool SetAppearanceDefaults(const RendererDefaults& defaults) = 0;
+        virtual const RendererAppearanceSnapshot* GetAppearanceSnapshot() const = 0;
+        virtual std::string GetAppearanceError() const = 0;
+        // Same-scene links. Setters copy values and retain immutable geometry.
+        // Pass nullptr to detach. Getters borrow until the next mutation.
+        virtual const SurfaceBinding* GetSurfaceBinding() const = 0;
+        virtual bool SetSurfaceBinding(const SurfaceBinding* binding, std::string& error) = 0;
+        virtual const MorphDriverSet* GetMorphDrivers() const = 0;
+        virtual bool SetMorphDrivers(const MorphDriverSet* drivers, std::string& error) = 0;
+        virtual bool SetMorphDriverParameter(std::uint64_t id, float value) = 0;
+        // Automatic after LateUpdate. Tools can evaluate a paused pose explicitly.
+        virtual bool EvaluateMorphDrivers(std::string& error) = 0;
     protected:
         using IComponent::IComponent;
     };
@@ -534,6 +578,8 @@ namespace GRuntime {
         virtual void OnAnimationEvent(const AnimationNotification&) {}
         // Return true to take over movement (e.g. GPhysics); builtin ApplyToObject then does not apply it.
         virtual bool OnRootMotion(const RootMotionNotification&) { return false; }
+        // Owner-thread event boundary, no borrowed objects or resources.
+        virtual void OnRenderChangeEvent(const RenderChangeEvent&) {}
     };
 
     // Host-thread subscription to one live object's value changes. Runtime stores
@@ -927,6 +973,9 @@ namespace GRuntime {
         // shutdown registrations fail. Unregister before unloading the observer.
         virtual bool RegisterAnimatorOperationObserver(IRuntimeAnimatorOperationObserver*) = 0;
         virtual void UnregisterAnimatorOperationObserver(IRuntimeAnimatorOperationObserver*) = 0;
+        // Owner thread. Snapshot with the resource revisions before starting
+        // worker-side validation. Zero means no provider is available.
+        virtual std::uint64_t GetResourceProviderGeneration() {return 0;}
     };
 
 }

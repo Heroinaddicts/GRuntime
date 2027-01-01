@@ -48,6 +48,10 @@ using RuntimeShadowMath::ProjectShadowBounds;
 bool Renderer::PrepareShadowMask(const DrawObject& object,const MeshSection& section,
     const MaterialRenderData& material,const Material*& mask,bool& pending) {
     mask=nullptr;
+    if(!material.Shader.Guid.empty()) {
+        mask=object.CachedMaterials()[section.MaterialSlot];
+        return mask&&mask->BoundShader&&mask->BoundShader->DepthFragment;
+    }
     if(material.ShadingModel!=MaterialShadingModel::Lit||(!material.AlphaClip&&!material.Billboard))return true;
     auto* cached=object.TerrainBase;
     if(!cached&&section.MaterialSlot<object.CachedMaterials().size())
@@ -69,6 +73,20 @@ bool Renderer::PrepareShadowMask(const DrawObject& object,const MeshSection& sec
 bool Renderer::DrawShadow(GRHI::IRenderPass& pass,const ShadowBatch& batch,const Mat4& lightViewProjection,
     const InstanceStream& instances,const FrameCamera& camera) {
     const auto& draw=*batch.Caster;
+    if(draw.Mask&&draw.Mask->BoundShader) {
+        MeshProjection projection;
+        projection.CameraRelativeToClip=Mat4d(lightViewProjection);
+        projection.Eye=_Space.Origin;
+        Mat4d toRelative;
+        toRelative(0,3)=-projection.Eye.X;toRelative(1,3)=-projection.Eye.Y;toRelative(2,3)=-projection.Eye.Z;
+        projection.AbsoluteWorldToClip=projection.CameraRelativeToClip*toRelative;
+        MeshSection section{};
+        section.FirstIndex=draw.FirstIndex;section.IndexCount=draw.IndexCount;
+        if(!DrawShaderMaterial(pass,*draw.Mask,*draw.Mask->BoundShader,*draw.Mesh,draw.Mask->Data.Shader,
+            section,*draw.Object,projection,GRHI::TextureFormat::Unknown,true,false,true))return false;
+        ++_Statistics.ShadowDrawCalls;
+        return true;
+    }
     const bool instanced=batch.IndexOffset!=NoInstanceStream||RequiresSkinStorage(*draw.Object);
     const auto wind=draw.Object->Vegetation?_VegetationWind:Vector4{};
     const auto& data=draw.Mesh->Data;
@@ -79,13 +97,16 @@ bool Renderer::DrawShadow(GRHI::IRenderPass& pass,const ShadowBatch& batch,const
         if(data.TerrainMaterials.empty()&&(!draw.Object->Skinned||draw.Mesh->SkinHasNonWhiteVertexColor))
             key.Color=data.ColorOffset;
     }
+    key.Morph=bool(draw.Object->Shape);
     auto* vertices=draw.Object->Skinned?SkinVertexInput(key,*draw.Mesh):draw.Mesh->Buffer;
     auto* pipeline=Pipeline(key);if(!pipeline)return false;
-    pass.SetPipeline(pipeline);pass.SetVertexBuffer(0,vertices,0);
+    pass.SetPipeline(pipeline);
+    if(!key.Morph||key.MorphSlot())pass.SetVertexBuffer(0,vertices,0);
+    if(key.Morph)pass.SetVertexBuffer(key.MorphSlot(),draw.Object->Shape->Output.get(),0);
     const auto instanceBase=instanced?BindResidentInstances(pass,*draw.Object,instances,batch.IndexOffset):0u;
     // The position-only index buffer merges coincident vertices even at UV
     // seams. Masked casters must retain the color pass's full vertex identity.
-    auto* skinIndices=draw.Object->Skinned?
+    auto* skinIndices=draw.Object->Skinned&&!key.Morph?
         (key.MaskedShadow?draw.Mesh->SkinColorIndices.get():draw.Mesh->SkinDepthIndices.get()):nullptr;
     pass.SetIndexBuffer(skinIndices?skinIndices:draw.Mesh->Buffer,GRHI::IndexFormat::UInt32,
         skinIndices?0:static_cast<std::size_t>(data.IndexOffset));
@@ -215,7 +236,9 @@ bool Renderer::ShadowBefore(const ShadowCandidate& a,const ShadowCandidate& b) {
     if(a.Mesh->SortRank!=b.Mesh->SortRank)return a.Mesh->SortRank<b.Mesh->SortRank;
     if(a.FirstIndex!=b.FirstIndex)return a.FirstIndex<b.FirstIndex;
     if(a.IndexCount!=b.IndexCount)return a.IndexCount<b.IndexCount;
-    if(a.Mask!=b.Mask)return !a.Mask||(b.Mask&&a.Mask->SortRank<b.Mask->SortRank);
+    if(bool(a.Mask)!=bool(b.Mask))return !a.Mask;
+    if(a.Mask&&a.Mask->Root()->SortRank!=b.Mask->Root()->SortRank)
+        return a.Mask->Root()->SortRank<b.Mask->Root()->SortRank;
     if(!a.Mask&&bool(a.VegetationFade)!=bool(b.VegetationFade))return !a.VegetationFade;
     if(a.DoubleSided!=b.DoubleSided)return a.DoubleSided<b.DoubleSided;
     if(a.Instancing!=b.Instancing)return a.Instancing<b.Instancing;
@@ -234,7 +257,7 @@ void Renderer::AppendShadowBatch(const ShadowCandidate& caster,bool instancing,
     if((instancing||caster.Plant)&&caster.Instancing&&!batches.empty()) {
         auto& batch=batches.back();
         const auto& first=*batch.Caster;
-        if(first.Plant==caster.Plant&&first.Instancing&&first.Mesh==caster.Mesh&&first.FirstIndex==caster.FirstIndex&&
+        if(first.Plant==caster.Plant&&first.Instancing&&first.Mesh==caster.Mesh&&first.Object->Shape==caster.Object->Shape&&first.FirstIndex==caster.FirstIndex&&
             first.IndexCount==caster.IndexCount&&first.DoubleSided==caster.DoubleSided&&first.Mask==caster.Mask&&
             (first.Mask||bool(first.VegetationFade)==bool(caster.VegetationFade))&&
             (first.Plant?first.MirroredPlant==caster.MirroredPlant:
@@ -279,7 +302,7 @@ void Renderer::PrepareVegetationShadows(const RuntimeShadowMath::CasterVisibilit
         const auto hash=[&](std::size_t index)->std::size_t {
             const auto& caster=*selected[index];
             return ((caster.Mesh->SortRank*31+caster.FirstIndex)*31+caster.IndexCount)*31+
-                (caster.Mask?caster.Mask->SortRank:0);
+                (caster.Mask?caster.Mask->Root()->SortRank:0);
         };
         RuntimeShadowMath::BuildCasterOrder(order,selected.size(),before,hash);
     }
@@ -390,6 +413,8 @@ bool Renderer::DrawShadowAtlas(GRHI::ICommandBuffer& command,GRHI::ITexture& atl
 
     for(auto& work:tiles)for(const auto* caster:work.Repairs)
         AppendShadowBatch(*caster,instancing,work.Batches,stream.Indices);
+    if(_HasMorphs)for(const auto& tile:tiles)for(const auto& batch:tile.Batches)
+        if(!RecordMorph(command,*batch.Caster->Object))return false;
     if(!UploadInstanceStream(command,stream))return false;
 
     const bool preserveOtherTiles=repair||cascadeMask!=allCascades;
@@ -610,11 +635,11 @@ bool Renderer::RenderShadows(GRHI::ICommandBuffer& command,const FrameView& view
     bool pendingMask=false,hasBillboards=(skipStatic&&_ShadowHasBillboards)||(reusePlants&&plants.Billboards);
     std::size_t mergedShadowSections=0;
     const auto collectCaster=[&](DrawObject& object,bool dynamic) {
-        if(object.Inactive||object.VegetationRangeCulled||object.ShadowMode==ShadowCastingMode::Off||!(light.CullingMask&(std::uint32_t{1}<<object.Layer))||!object.Geometry||
+        if(object.Inactive||object.SurfaceFailed()||object.VegetationRangeCulled||object.ShadowMode==ShadowCastingMode::Off||!(light.CullingMask&(std::uint32_t{1}<<object.Layer))||!object.Geometry||
             (object.Skinned&&!object.SkinPoseReady))return;
         auto* mesh=object.Geometry;
         Bounds local=mesh->Data.LocalBounds;
-        if(mesh->CullBoundsKnown)local={mesh->CullMinimum*.5f+mesh->CullMaximum*.5f,mesh->CullMaximum*.5f-mesh->CullMinimum*.5f};
+        if(mesh->CullBoundsKnown)local={object.Minimum(*mesh)*.5f+object.Maximum(*mesh)*.5f,object.Maximum(*mesh)*.5f-object.Minimum(*mesh)*.5f};
         if(object.Skinned)local=_SkinnedDraws[object.SkinStateIndex].LocalBounds;
         auto world=CasterBounds(local,object.Model);
         world.Extents.X+=object.WindPadding;
@@ -653,7 +678,7 @@ bool Renderer::RenderShadows(GRHI::ICommandBuffer& command,const FrameView& view
                 hasBillboards|=billboard;
                 if(plant)object.Vegetation->Cell->CasterBillboards|=billboard;
                 const bool doubleSided=material->DoubleSided||object.ShadowMode==ShadowCastingMode::TwoSided;
-                const bool instancing=object.Vegetation||material->EnableGPUInstancing;
+                const bool instancing=object.Vegetation||(material->Shader.Guid.empty()&&material->EnableGPUInstancing);
                 // An instanced skin uses the resident stream even as a singleton.
                 // A rigid singleton can switch vertex paths when a batch splits.
                 const bool opaque=combine&&!mask&&(object.Skinned||!view.EnableGPUInstancing||!instancing);

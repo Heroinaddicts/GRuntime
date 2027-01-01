@@ -128,6 +128,10 @@ bool Renderer::RenderFrame(const RenderView& source,Timing timing) {
         if(view.DrawScene&&!Initialize()) return false;
         // 缓冲在Command提交/取消后释放；异常退出也保持这一顺序。
         DebugBufferScope debugBuffers;
+        // Holds both pending writes and prior shapes across a structural refresh.
+        std::optional<MorphSubmission> morphs;
+        _MorphSubmission=&morphs;
+        struct ClearSubmission {std::optional<MorphSubmission>*& Value; ~ClearSubmission(){Value=nullptr;}} detach{_MorphSubmission};
         CommandScope command{_Device};command.Command=_Device.AcquireCommandBuffer();
         if(!command.Command) return Fail(DeviceError("Acquire Runtime render command"));
         GRHI::ColorTargetView target;
@@ -212,6 +216,7 @@ bool Renderer::RenderFrame(const RenderView& source,Timing timing) {
                 GAMESPROUT_FRAME_SCOPE(Runtime, "render/prepare_draws");
                 PrepareDraws(view,viewProjection);
             }
+            if(_AnimatedShadowShader) {_ShadowValid=false;_SpotShadowValid=false;}
             PrepareReflectionProbes(view,*settings);
             {
                 GAMESPROUT_FRAME_SCOPE(Runtime, "render/prepare_instances");
@@ -314,6 +319,7 @@ bool Renderer::RenderFrame(const RenderView& source,Timing timing) {
         }
         auto* submitted=command.Command;command.Command=nullptr;
         if(!_Device.Submit(submitted)) return Fail(DeviceError("Submit Runtime view"));
+        if(morphs)morphs->Submitted=true;
         measurement.Submitted();
         GAMESPROUT_FRAME_COUNT(Runtime, "render/width_px", width);
         GAMESPROUT_FRAME_COUNT(Runtime, "render/height_px", height);

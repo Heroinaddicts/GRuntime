@@ -24,7 +24,7 @@ bool HasSpotAtlas(const ShaderProgramData& program) {
     return std::any_of(program.Uniforms.begin(),program.Uniforms.end(),
         [](const auto& block){return block.Source==ShaderUniformSource::SpotShadow;});
 }
-bool ProgramValid(const ShaderProgramData& data,ShaderProgramStage stage,std::string& error) {
+bool ProgramValid(const ShaderProgramData& data,ShaderProgramStage stage,std::string& error,bool skin=false) {
     const auto fail=[&](const char* message){error=message;return false;};
     if(data.Stage!=stage||data.Codes.empty()||data.Codes.size()>8||data.Uniforms.size()>4||data.Textures.size()>16)
         return fail("Invalid prepared Shader program stage/counts");
@@ -32,7 +32,7 @@ bool ProgramValid(const ShaderProgramData& data,ShaderProgramStage stage,std::st
     std::set<std::string> names;
     for(std::size_t index=0;index<data.Textures.size();++index) {
         const auto& binding=data.Textures[index];
-        if(binding.Slot!=index||binding.Name.empty()||!names.insert(binding.Name).second)
+        if(binding.Dimension!=ShaderTextureDimension::Texture2D||binding.Slot!=index||binding.Name.empty()||!names.insert(binding.Name).second)
             return fail("Shader texture slots must be dense and property names unique");
     }
     bool hasFrame=false,hasCluster=false;
@@ -67,7 +67,7 @@ bool ProgramValid(const ShaderProgramData& data,ShaderProgramStage stage,std::st
         names.clear();std::vector<bool> occupied(block.Size,false);
         for(const auto& member:block.Members) {
             const auto size=ValueSize(member.Type);
-            if(member.Name.empty()||!names.insert(member.Name).second||!size||member.Offset%4||
+            if((member.IsColor&&member.Type!=ShaderValueType::Float4)||member.Name.empty()||!names.insert(member.Name).second||!size||member.Offset%4||
                 member.Offset>block.Size||size>block.Size-member.Offset)
                 return fail("Invalid prepared Shader material member layout");
             for(std::uint32_t byte=member.Offset;byte<member.Offset+size;++byte) {
@@ -76,8 +76,10 @@ bool ProgramValid(const ShaderProgramData& data,ShaderProgramStage stage,std::st
             }
         }
     }
-    if(data.StorageBufferCount!=(hasCluster?2u:0u))
-        return fail("Cluster requires exactly two fragment storage buffers, other programs require none");
+    if(data.UsesTangent&&stage!=ShaderProgramStage::Vertex)return fail("Only a vertex program may request tangent input");
+    if(skin&&data.StorageBufferCount!=2)return fail("Skinned vertex requires palette offsets and matrix storage");
+    if(!skin&&data.StorageBufferCount!=(hasCluster?2u:0u))
+        return fail("Cluster requires exactly two fragment storage buffers, static vertex and unlit programs require none");
     std::set<std::pair<ShaderProgramFormat,ShaderProgramPlatform>> formats;
     for(const auto& code:data.Codes) {
         if(code.EntryPoint.empty()||code.EntryPoint.size()>256||code.EntryPoint.find('\0')!=std::string::npos||
@@ -101,6 +103,13 @@ bool ValidatePasses(const ShaderRenderData& data,std::string& error) {
         return fail("Invalid Shader render state");
     if(!ProgramValid(color.Vertex,ShaderProgramStage::Vertex,error)||
        !ProgramValid(color.Fragment,ShaderProgramStage::Fragment,error))return false;
+    const auto& skin=color.SkinnedVertex;
+    if(!skin.Codes.empty()) {
+        if(!ProgramValid(skin,ShaderProgramStage::Vertex,error,true))return false;
+        if(skin.Uniforms!=color.Vertex.Uniforms||skin.UsesTangent!=color.Vertex.UsesTangent)
+            return fail("Skinned vertex must share Draw, material and tangent inputs with the static variant");
+    } else if(skin.StorageBufferCount||!skin.Textures.empty()||!skin.Uniforms.empty()||skin.UsesTangent)
+        return fail("Incomplete skinned vertex variant");
     const bool opaqueWriter=color.Blend==ShaderBlendMode::Opaque&&color.DepthWrite;
     // Equal in the second pass cannot identify the first of two coplanar
     // fragments. Replaying strict Less would incorrectly shade both.
@@ -118,7 +127,11 @@ bool ValidatePasses(const ShaderRenderData& data,std::string& error) {
         return fail("DepthOnly must match ForwardPlus depth and culling state");
     // Force the same position and vertex animation in both raster passes.
     if(depth.Vertex.Stage!=ShaderProgramStage::Vertex||!depth.Vertex.Textures.empty()||depth.Vertex.StorageBufferCount||
-       depth.Vertex.Codes!=color.Vertex.Codes||depth.Vertex.Uniforms!=color.Vertex.Uniforms)
+       depth.Vertex.Codes!=color.Vertex.Codes||depth.Vertex.Uniforms!=color.Vertex.Uniforms||
+       depth.Vertex.UsesTangent!=color.Vertex.UsesTangent||depth.SkinnedVertex.Codes!=skin.Codes||
+       depth.SkinnedVertex.Stage!=skin.Stage||depth.SkinnedVertex.Uniforms!=skin.Uniforms||
+       !depth.SkinnedVertex.Textures.empty()||depth.SkinnedVertex.StorageBufferCount!=skin.StorageBufferCount||
+       depth.SkinnedVertex.UsesTangent!=skin.UsesTangent)
         return fail("DepthOnly must reuse the ForwardPlus vertex program");
     if(!ProgramValid(depth.Fragment,ShaderProgramStage::Fragment,error))return false;
     if(depth.Fragment.StorageBufferCount)return fail("DepthOnly cannot read a cluster before it has been built");
@@ -131,7 +144,7 @@ bool ValidatePasses(const ShaderRenderData& data,std::string& error) {
         bool found=false;
         for(const auto& source:color.Fragment.Uniforms)
             for(const auto& candidate:source.Members)
-                if(member.Name==candidate.Name&&member.Type==candidate.Type)found=true;
+                if(member.Name==candidate.Name&&member.Type==candidate.Type&&member.IsColor==candidate.IsColor)found=true;
         if(!found)return fail("DepthOnly must use ForwardPlus material properties with matching types");
     }
     return true;
@@ -197,6 +210,11 @@ Renderer::ShaderGPU* Renderer::Shader(const ResourceReference& reference) {
     return &entry;
 }
 
+bool Renderer::PrepareSkinnedShader(ShaderGPU& shader) {
+    if(!shader.SkinnedVertex)shader.SkinnedVertex.reset(CreateProgram(_Device,shader.Data.Passes.front().SkinnedVertex));
+    return shader.SkinnedVertex!=nullptr;
+}
+
 void Renderer::SetCoverageBlend(GRHI::GraphicsPipelineDesc& desc) {
     // Preserve vertex deformation, culling and arbitrary fragment discard.
     // Each surviving sample squares the target independently of shader RGB
@@ -218,7 +236,7 @@ GRHI::IGraphicsPipeline* Renderer::ShaderPipeline(const ResourceReference& refer
     const auto& pass=shader.Data.Passes[depthOnly?1:0];
     ShaderVertexInput input;
     GRHI::GraphicsPipelineDesc description;
-    description.VertexShader=shader.Vertex.get();
+    description.VertexShader=layout.Bones>=0?shader.SkinnedVertex.get():shader.Vertex.get();
     description.FragmentShader=depthOnly?shader.DepthFragment.get():shader.Fragment.get();
     description.ColorFormat=format;
     input.Describe(layout,description);
@@ -226,7 +244,8 @@ GRHI::IGraphicsPipeline* Renderer::ShaderPipeline(const ResourceReference& refer
     switch(pass.Blend){case ShaderBlendMode::Opaque:description.Blend=GRHI::BlendMode::Opaque;break;case ShaderBlendMode::Alpha:description.Blend=GRHI::BlendMode::Alpha;break;case ShaderBlendMode::PremultipliedAlpha:description.Blend=GRHI::BlendMode::PremultipliedAlpha;break;}
     description.Winding=negative?GRHI::FrontFace::CounterClockwise:GRHI::FrontFace::Clockwise;
     description.DepthFormat=GRHI::TextureFormat::D32_Float;description.DepthTest=pass.DepthTest;description.DepthWrite=pass.DepthWrite;
-    description.DepthCompare=MainDepth::Compare(pass.DepthCompare);
+    description.DepthCompare=layout.Shadow?GRHI::CompareOp::LessEqual:MainDepth::Compare(pass.DepthCompare);
+    if(layout.TwoSided)description.Cull=GRHI::CullMode::None;
     if(!depthOnly&&shader.DepthFragment) {
         description.DepthWrite=false;
         description.DepthCompare=GRHI::CompareOp::Equal;

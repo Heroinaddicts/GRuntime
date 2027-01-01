@@ -16,7 +16,7 @@ bool AnimatorComponent::SetRootMotionMode(RootMotionMode mode) {
     _RootMotionMode=mode;ConfigurationChanged();return true;
 }
 void AnimatorComponent::MotionFailure(const std::string& error) {
-    ++_SignalVersion;for(auto& layer:_Layers){layer.EnteredStates.clear();layer.StartMarkers.clear();}_Playing=false;_Stopped=true;ClearPoses();_Error=error;
+    ++_SignalVersion;for(auto& layer:_Layers){layer.EnteredStates.clear();layer.StartMarkers.clear();}_Playing=false;_Stopped=true;_RootMotionDelta={};_AccumulatedMotion={};_Error=error;
 }
 void AnimatorComponent::BeginRootMotionDispatch(){_RootDispatchActive=true;_RootDispatchSubmitted=false;_RootDispatchVersion=_SignalVersion;}
 bool AnimatorComponent::EndRootMotionDispatch(RootMotionDelta& solved){

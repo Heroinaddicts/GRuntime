@@ -1,4 +1,5 @@
 #include "RuntimeRenderer.h"
+#include "Api/RuntimeMaterialOverrides.h"
 #include "RuntimeVegetationCoverage.h"
 #include "GRuntime.h"
 #include "../../Tools/FrameTiming.h"
@@ -39,8 +40,8 @@ bool Renderer::PriorityAndDepthBefore(const PreparedDraw& left,const PreparedDra
 bool Renderer::OpaqueDrawBefore(const PreparedDraw& left,const PreparedDraw& right) {
     if(left.Material->ShadingModel!=right.Material->ShadingModel)return left.Material->ShadingModel<right.Material->ShadingModel;
     if(left.Material->DoubleSided!=right.Material->DoubleSided)return left.Material->DoubleSided<right.Material->DoubleSided;
-    const auto leftMaterial=left.CachedMaterial?left.CachedMaterial->SortRank:0;
-    const auto rightMaterial=right.CachedMaterial?right.CachedMaterial->SortRank:0;
+    const auto leftMaterial=left.CachedMaterial?left.CachedMaterial->Root()->SortRank:0;
+    const auto rightMaterial=right.CachedMaterial?right.CachedMaterial->Root()->SortRank:0;
     if(leftMaterial!=rightMaterial)return leftMaterial<rightMaterial;
     if(left.Mesh->SortRank!=right.Mesh->SortRank)return left.Mesh->SortRank<right.Mesh->SortRank;
     if(left.Section.FirstIndex!=right.Section.FirstIndex)return left.Section.FirstIndex<right.Section.FirstIndex;
@@ -112,12 +113,14 @@ void Renderer::InvalidateInstanceUploads() {
     _ChangedInstanceTransforms.clear();
     _SkinPaletteLayoutDirty=true;
     _ColorInstances.Uploaded.clear();
+    _TintDirty=true;
     _StaticShadowInstances.Uploaded.clear();
     _DynamicShadowInstances.Uploaded.clear();
     _SpotShadowInstances.Uploaded.clear();
 }
 
 void Renderer::ClearInstanceBuffers() {
+    delete _TintBuffer;_TintBuffer=nullptr;_InstanceTints.clear();_TintDirty=false;
     delete _InstanceTransformsBuffer;
     _InstanceTransformsBuffer=nullptr;
     delete _SingleInstanceIndicesBuffer;
@@ -144,10 +147,75 @@ void Renderer::ClearInstanceBuffers() {
     InvalidateInstanceUploads();
 }
 
+// Templates own pipeline state and all immutable bindings. For two local
+// copies, compare every typed override except the instance-stream color.
+bool Renderer::SameInstanceMaterial(const PreparedDraw& a,const PreparedDraw& b) {
+    const auto* x=a.CachedMaterial;
+    const auto* y=b.CachedMaterial;
+    if(!x||!y||x->Root()!=y->Root()||a.Texture!=b.Texture||a.NormalTexture!=b.NormalTexture||
+       a.ORMTexture!=b.ORMTexture||a.TransmissionTexture!=b.TransmissionTexture)return false;
+    auto left=x->Parameters,right=y->Parameters;
+    for(;;) {
+        if(!left.empty()&&left.front().Name=="BaseColor")left=left.subspan(1);
+        if(!right.empty()&&right.front().Name=="BaseColor")right=right.subspan(1);
+        if(left.empty()||right.empty())return left.empty()&&right.empty();
+        if(left.front().Name!=right.front().Name||!SameMaterialValue(left.front().Value,right.front().Value))return false;
+        left=left.subspan(1);right=right.subspan(1);
+    }
+}
+
+bool Renderer::PrepareInstanceTints(GRHI::ICommandBuffer& command,bool rebuild) {
+    if(rebuild) {
+        _TintBatches=_TextureSplits=_ParameterSplits=_ShaderSplits=0;
+        _InstanceTints.clear();
+        const PreparedDraw* prior=nullptr;
+        for(auto& batch:_ColorInstanceDraws) {
+            const auto& first=_PreparedDraws[batch.First];
+            if(prior&&prior->Mesh==first.Mesh&&prior->Section.FirstIndex==first.Section.FirstIndex&&
+               prior->Material!=first.Material&&prior->Object->Shape==first.Object->Shape) {
+                if(prior->Shader||first.Shader)++_ShaderSplits;
+                else if(prior->Texture!=first.Texture||prior->NormalTexture!=first.NormalTexture||
+                    prior->ORMTexture!=first.ORMTexture||prior->TransmissionTexture!=first.TransmissionTexture)++_TextureSplits;
+                else ++_ParameterSplits;
+            }
+            prior=&first;
+            if(batch.Count<2||first.Object->Vegetation)continue;
+            for(std::size_t i=1;i<batch.Count;++i)if(_PreparedDraws[batch.First+i].Material!=first.Material) {
+                batch.Tinted=true;
+                break;
+            }
+            if(!batch.Tinted)continue;
+            ++_TintBatches;
+            // The index and tint streams share firstInstance, even with gaps
+            // left by ordinary batches. Unused trailing slots need no storage.
+            if(batch.IndexOffset+batch.Count>std::numeric_limits<std::uint32_t>::max()/sizeof(Color))
+                return Fail("Color instance stream exceeds the device address range");
+            _InstanceTints.resize(batch.IndexOffset+batch.Count);
+            for(std::size_t i=0;i<batch.Count;++i)
+                _InstanceTints[batch.IndexOffset+i]=_PreparedDraws[batch.First+i].Material->BaseColor;
+        }
+        _TintDirty=!_InstanceTints.empty();
+    }
+    _Statistics.InstanceColorBatches=_TintBatches;
+    _Statistics.MaterialTextureSplits=_TextureSplits;
+    _Statistics.MaterialParameterSplits=_ParameterSplits;
+    _Statistics.MaterialShaderSplits=_ShaderSplits;
+    if(!_TintDirty||_InstanceTints.empty())return true;
+    const auto bytes=_InstanceTints.size()*sizeof(Color);
+    if(!ReserveInstanceBuffer(_Device,_TintBuffer,bytes,GRHI::BufferUsage::Vertex))
+        return Fail(DeviceError("Allocate instance colors"));
+    const GRHI::BufferUpload upload{_TintBuffer,0,_InstanceTints.data(),bytes,true};
+    if(!command.UploadBuffers(&upload,1))return Fail(DeviceError("Upload instance colors"));
+    _Statistics.InstanceColorUploadBytes+=bytes;
+    ++_Statistics.InstanceBufferUploads;
+    _TintDirty=false;
+    return true;
+}
+
 bool Renderer::SameInstanceState(const PreparedDraw& draw,const PreparedDraw& next) {
-    return next.Mesh==draw.Mesh&&next.Section.FirstIndex==draw.Section.FirstIndex&&
+    return next.Mesh==draw.Mesh&&next.Object->Shape==draw.Object->Shape&&next.Section.FirstIndex==draw.Section.FirstIndex&&
         next.Section.IndexCount==draw.Section.IndexCount&&next.Object->Negative==draw.Object->Negative&&
-        next.Material==draw.Material&&next.Object->Layer==draw.Object->Layer&&
+        (next.Material==draw.Material||SameInstanceMaterial(draw,next))&&next.Object->Layer==draw.Object->Layer&&
         (draw.Material->ShadingModel!=MaterialShadingModel::Lit||
            (next.Object->ReceiveShadows==draw.Object->ReceiveShadows&&
             next.ReflectionProbeIndex==draw.ReflectionProbeIndex));
@@ -590,7 +658,9 @@ bool Renderer::UploadSkinPalettes(GRHI::ICommandBuffer& command) {
 }
 
 bool Renderer::PrepareColorInstances(GRHI::ICommandBuffer& command,const FrameView& view) {
-    if(!_ColorInstanceBatchesKnown||_ColorInstancingEnabled!=view.EnableGPUInstancing) {
+    if(_HasMorphs&&!RecordMorphDraws(command))return false;
+    const bool rebuild=!_ColorInstanceBatchesKnown||_ColorInstancingEnabled!=view.EnableGPUInstancing;
+    if(rebuild) {
         // Probe choices are known only after the material sort.
         // Keep opaque vegetation with identical lighting together even when
         // adjacent authored plants alternate between lighting volumes.
@@ -620,9 +690,10 @@ bool Renderer::PrepareColorInstances(GRHI::ICommandBuffer& command,const FrameVi
         _ColorInstanceBatchesKnown=true;
         _ColorInstancingEnabled=view.EnableGPUInstancing;
     }
+    if(_HasMaterialOverrides&&!PrepareInstanceTints(command,rebuild))return false;
     const bool hasVegetation=!_VegetationCells.empty();
-    if(_HasStorageSkin&&!PrepareSingleInstanceIndices())return false;
-    if(view.EnableGPUInstancing||_HasStorageSkin||hasVegetation)
+    if((_HasStorageSkin||_HasShaderSkin)&&!PrepareSingleInstanceIndices())return false;
+    if(view.EnableGPUInstancing||_HasStorageSkin||_HasShaderSkin||hasVegetation)
         return UploadResidentInstances(command)&&UploadSkinPalettes(command)&&
             ((!view.EnableGPUInstancing&&!hasVegetation)||UploadInstanceStream(command,_ColorInstances));
     if(!_ChangedInstanceTransforms.empty()) {
@@ -643,7 +714,7 @@ bool Renderer::DrawPrepared(GRHI::IRenderPass& pass,const std::vector<PreparedDr
             ++_Statistics.DrawCalls;_Statistics.Triangles+=draw.Section.IndexCount/3;
             continue;
         }
-        if(!DrawBuiltin(pass,draw,view,projection,format,lights,environment,reflections,batch.IndexOffset,batch.Count))
+        if(!DrawBuiltin(pass,draw,view,projection,format,lights,environment,reflections,batch.IndexOffset,batch.Count,false,false,batch.Tinted))
             return false;
         if(batch.Count>1) {
             ++_Statistics.InstancedDrawCalls;_Statistics.InstancedInstances+=batch.Count;

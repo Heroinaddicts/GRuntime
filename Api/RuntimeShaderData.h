@@ -9,12 +9,13 @@ namespace GRuntime {
 
 // Prepared, platform-neutral descriptions. Runtime never compiles source HLSL.
 // Pass 0 is ForwardPlus. Opaque depth writers require DepthTest, LessEqual
-// and a matching DepthOnly pass at index 1. Both use the same vertex
-// program, canonical float P/N/C/UV at 0/1/2/3 and identical coverage.
+// and a matching DepthOnly pass at index 1. Both share the base and skinned
+// vertex programs, float P/N/C/UV at 0/1/2/3 and identical coverage.
 enum class ShaderProgramStage : std::uint8_t { Vertex, Fragment };
 enum class ShaderProgramFormat : std::uint8_t { SPIRV, MSL, DXIL, Metallib };
 enum class ShaderProgramPlatform : std::uint8_t { Vulkan, Direct3D12, Apple, MacOS, IOS, IOSSimulator };
 enum class ShaderValueType : std::uint8_t { Float, Int, UInt, Float2, Float3, Float4 };
+enum class ShaderTextureDimension : std::uint8_t { Texture2D };
 enum class ShaderUniformSource : std::uint8_t { Draw, Material, Frame, Cluster, SpotShadow };
 enum class ShaderCullMode : std::uint8_t { Off, Front, Back };
 enum class ShaderBlendMode : std::uint8_t { Opaque, Alpha, PremultipliedAlpha };
@@ -26,6 +27,7 @@ struct ShaderUniformMember {
     std::string Name;
     ShaderValueType Type=ShaderValueType::Float;
     std::uint32_t Offset=0;
+    bool IsColor=false; // Linear color is stored as Float4, distinct from an ordinary vector.
     bool operator==(const ShaderUniformMember&) const = default;
 };
 struct ShaderUniformBlock {
@@ -49,6 +51,7 @@ struct ShaderUniformBlock {
 struct ShaderTextureBinding {
     std::string Name; // Matches a Texture material property; null uses white.
     std::uint32_t Slot=0;
+    ShaderTextureDimension Dimension=ShaderTextureDimension::Texture2D;
 };
 struct ShaderProgramCode {
     ShaderProgramFormat Format=ShaderProgramFormat::SPIRV;
@@ -63,6 +66,7 @@ struct ShaderProgramData {
     std::vector<ShaderUniformBlock> Uniforms;
     std::vector<ShaderTextureBinding> Textures;
     std::uint32_t StorageBufferCount=0;
+    bool UsesTangent=false; // Vertex input 7, local tangent.xyz and orientation.w.
 };
 struct ShaderPassData {
     std::string Name="ForwardPlus",LightMode="ForwardPlus";
@@ -72,6 +76,11 @@ struct ShaderPassData {
     ShaderBlendMode Blend=ShaderBlendMode::Opaque;
     bool DepthTest=true,DepthWrite=true;
     ShaderDepthCompare DepthCompare=ShaderDepthCompare::LessEqual;
+    // A mesh uses Vertex or SkinnedVertex with the same local P/N/T from the
+    // base mesh or computed stream. Inputs 4/5/6 are indices/weights/slot.
+    // Storage 0/1: palette offsets (uint), bone matrices (three float4 rows).
+    // Procedural draws have no skinned entry. Depth and shadow reuse both.
+    ShaderProgramData SkinnedVertex;
 };
 struct ShaderRenderData {
     std::string Name;
@@ -84,6 +93,7 @@ struct MaterialPropertyData {
     float Numbers[4]{};
     std::int32_t Integer=0;
     std::uint32_t Unsigned=0;
+    bool IsColor=false; // Matches ShaderUniformMember::IsColor for typed instance overrides.
 };
 struct MaterialTextureData {
     std::string Name;

@@ -15,7 +15,7 @@ void AnimatorComponent::SynchronizeLayers(std::uint32_t source){
         for(int state:entered)if(state!=owner.Current&&state!=owner.Next)ExitState(index,state);
         layer.Current=owner.Current;layer.Next=owner.Next;layer.Time=owner.Time;layer.NextTime=owner.NextTime;
         layer.TransitionSeconds=owner.TransitionSeconds;layer.TransitionElapsed=owner.TransitionElapsed;
-        if(owner.Frozen&&!layer.Frozen){layer.FrozenPose=layer.Pose;layer.FrozenCoverage=layer.PoseCoverage;layer.Frozen=!layer.FrozenPose.empty();}
+        if(owner.Frozen&&!layer.Frozen)layer.Freeze();
         if(!owner.Frozen)layer.Frozen=false;
         EnterState(index,layer.Current);if(layer.Next>=0)EnterState(index,layer.Next);
     }

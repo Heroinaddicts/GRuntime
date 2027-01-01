@@ -4,6 +4,7 @@
 #include "Components/SkinnedMeshRendererComponent.h"
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #if defined(__SSE2__) || defined(_M_X64)
 #include <emmintrin.h>
@@ -147,7 +148,7 @@ void AccumulateBounds(const auto& mesh,const Mat4* palette,double* minimum,doubl
 }
 }
 
-bool Renderer::TryConservativeSkinPoseBounds(const MeshGPU& mesh,std::span<const Mat4> matrices,Bounds& bounds) noexcept {
+static bool ConservativePoseBounds(const auto& mesh,std::span<const Mat4> matrices,Bounds& bounds) noexcept {
     if(matrices.empty()) {
         bounds={mesh.CullMinimum*.5f+mesh.CullMaximum*.5f,mesh.CullMaximum*.5f-mesh.CullMinimum*.5f};
         return true;
@@ -174,12 +175,16 @@ bool Renderer::TryConservativeSkinPoseBounds(const MeshGPU& mesh,std::span<const
     return true;
 }
 
-bool Renderer::SkinPoseBounds(const MeshGPU& mesh,std::span<const Mat4> matrices,Bounds& bounds) {
-    if(TryConservativeSkinPoseBounds(mesh,matrices,bounds))return true;
+bool Renderer::TryConservativeSkinPoseBounds(const MeshGPU& mesh,std::span<const Mat4> matrices,Bounds& bounds) noexcept {
+    return ConservativePoseBounds(mesh,matrices,bounds);
+}
+
+bool Renderer::SkinPoseBounds(const MeshGPU& mesh,std::span<const Mat4> matrices,Bounds& bounds,const MorphShape* shape) {
+    if(shape?ConservativePoseBounds(*shape,matrices,bounds):TryConservativeSkinPoseBounds(mesh,matrices,bounds))return true;
     // Very large finite inputs can overflow a conservative box even when the
     // real vertices are valid. Retain the exact path and its diagnostics then.
     std::vector<Vector3> positions;
-    if(!PosedPositions(mesh,matrices,positions))return false;
+    if(!PosedPositions(mesh,matrices,positions,shape))return false;
     Vector3 low=positions.front(),high=low;
     for(const auto& point:positions) {
         low={std::min(low.X,point.X),std::min(low.Y,point.Y),std::min(low.Z,point.Z)};
@@ -192,26 +197,58 @@ bool Renderer::SkinPoseBounds(const MeshGPU& mesh,std::span<const Mat4> matrices
 bool Renderer::PosedPositions(IGameObject& object,const MeshGPU& mesh,std::vector<Vector3>& positions) {
     positions.clear();
     std::vector<Mat4> matrices;
+    DrawObject draw;
+    draw.ObjectID=object.GetInstanceID();
+    if(auto* renderer=object.GetComponent<IMeshRendererComponent>())CaptureAppearance(draw,*renderer);
+    if(draw.FollowsSurface()) {
+        draw.Mesh=object.GetComponent<IMeshComponent>()->GetMesh();
+        const auto preview=_MeshPreviews.find(draw.ObjectID);
+        if(preview!=_MeshPreviews.end()&& &preview->second->Geometry==&mesh)draw.MeshPreview=preview->second->Source.Mesh.get();
+    }
+    if((mesh.Morph||draw.FollowsSurface())&&!ResolveGeometry(draw,mesh))return false;
+    // Resolving a hidden driver can call the resource provider. Borrow the
+    // current palette only after all such calls have completed.
     const auto palette=SkinMatrices(object,mesh,matrices);
-    return palette&&PosedPositions(mesh,*palette,positions);
+    return palette&&PosedPositions(mesh,*palette,positions,draw.Shape.get());
 }
 
-bool Renderer::PosedPositions(const MeshGPU& mesh,std::span<const Mat4> matrices,std::vector<Vector3>& positions) {
+bool Renderer::PosedPositions(const MeshGPU& mesh,std::span<const Mat4> matrices,std::vector<Vector3>& positions,const MorphShape* shape) {
     positions.clear();
-    if(matrices.empty()) {positions=mesh.Positions;return true;}
+    if(matrices.empty()&&!shape) {positions=mesh.Positions;return true;}
+    // One entry per queried morph mesh, shared by raycasts, exact bounds and
+    // outlines. A resource/LOD owns its own entry. Compare presentation data
+    // by value because palettes may be updated in place between two queries.
+    auto* query=shape&&shape->Surface?&SurfaceQuery(*shape->Surface):
+        mesh.Morph?&mesh.Morph->LastQuery:nullptr;
+    if(query&&*query) {
+        const auto& cache=**query;
+        if((shape?cache.Factors==shape->Factors:cache.Factors.empty())&&
+           cache.Palette.size()==matrices.size()&&(matrices.empty()||
+               std::memcmp(matrices.data(),cache.Palette.data(),matrices.size_bytes())==0)) {
+            positions=cache.Positions;
+            return true;
+        }
+    }
     positions.reserve(mesh.Positions.size());
     for(std::size_t index=0;index<mesh.Positions.size();++index) {
+        const auto source=MorphPosition(mesh,shape,static_cast<std::uint32_t>(index));
+        if(matrices.empty()) {positions.push_back(source);continue;}
         const auto& vertex=mesh.Skin[index];
-        const auto& source=mesh.Positions[index];
         Vector3 position;
         // Identical linear skinning to the vertex shader; only called for bounds/editor queries.
-        // The shared Mesh cache always retains bind positions, never a particular instance pose.
         for(std::size_t influence=0;influence<4;++influence) {
             const auto value=matrices[vertex.Bones[influence]]*Vector4{source.X,source.Y,source.Z,1};
             position=position+Vector3{value.X,value.Y,value.Z}*vertex.Weights[influence];
         }
         if(!RuntimeMath::IsFinite(position)) {positions.clear();Diagnostic("Skinned vertex is outside finite range");return false;}
         positions.push_back(position);
+    }
+    if(query) {
+        auto cache=std::make_unique<MorphSource::ExactQuery>();
+        if(shape)cache->Factors=shape->Factors;
+        if(!matrices.empty())cache->Palette.assign(matrices.begin(),matrices.end());
+        cache->Positions=positions;
+        *query=std::move(cache);
     }
     return true;
 }

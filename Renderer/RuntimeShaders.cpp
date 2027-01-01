@@ -1,5 +1,6 @@
 #include "RuntimeShaders.h"
 #include "Shaders/GeneratedShaders.h"
+#include "Shaders/GeneratedTintShaders.h"
 #include "Shaders/GeneratedSkyPanoramaShaders.h"
 
 namespace GRuntime {
@@ -54,6 +55,14 @@ GRHI::IShader* CreatePreviewShader(GRHI::IDevice& device,PreviewShader shader) {
         GS_SHADER_CASE(SSAADepthResolveFragment,Fragment)
         GS_SHADER_CASE(UIVertex,Vertex)
         GS_SHADER_CASE(UIFragment,Fragment)
+        GS_SHADER_CASE(TintedInstancedMeshVertex,Vertex)
+        GS_SHADER_CASE(TintedInstancedMeshNoUVVertex,Vertex)
+        GS_SHADER_CASE(TintedInstancedMeshNoColorVertex,Vertex)
+        GS_SHADER_CASE(TintedInstancedMeshNoUVNoColorVertex,Vertex)
+        GS_SHADER_CASE(TintedInstancedSkinnedMeshVertex,Vertex)
+        GS_SHADER_CASE(TintedInstancedSkinnedMeshNoUVVertex,Vertex)
+        GS_SHADER_CASE(TintedInstancedSkinnedMeshNoColorVertex,Vertex)
+        GS_SHADER_CASE(TintedInstancedSkinnedMeshNoUVNoColorVertex,Vertex)
         GS_SHADER_CASE(InstancedMeshVertex,Vertex)
         GS_SHADER_CASE(InstancedMeshNoUVVertex,Vertex)
         GS_SHADER_CASE(InstancedMeshNoColorVertex,Vertex)

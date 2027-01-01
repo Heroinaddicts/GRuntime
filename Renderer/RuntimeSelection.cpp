@@ -61,7 +61,9 @@ bool Renderer::GetWorldBounds(IScene* scene,std::uint64_t objectID,WorldBounds& 
         Vector3 localMinimum,localMaximum;
         // 先求被section引用顶点的本地AABB，不信任源产物的bounds。
         // 再变换盒子而非每个三角形顶点，使Center始终为M*localCenter，旋转非对称网格时不漂移。
-        const bool skinned=object->GetComponent<ISkinnedMeshRendererComponent>()!=nullptr;
+        const auto* renderer=object->GetComponent<IMeshRendererComponent>();
+        const bool skinned=mesh->Morph||(renderer&&renderer->GetSurfaceBinding())||
+            object->GetComponent<ISkinnedMeshRendererComponent>()!=nullptr;
         if(!skinned&&mesh->ReferencedBoundsKnown) {
             localMinimum=mesh->ReferencedMinimum;localMaximum=mesh->ReferencedMaximum;
         } else {
@@ -97,7 +99,9 @@ bool Renderer::AppendSelectionOutline(IScene* scene,std::uint64_t objectID,Debug
     try {
         SyncRevision();IGameObject* object=nullptr;MeshGPU* mesh=nullptr;Mat4d model;
         if(!QueryObject(scene,objectID,object,mesh,model)) return false;
-        const bool skinned=object->GetComponent<ISkinnedMeshRendererComponent>()!=nullptr;
+        const auto* renderer=object->GetComponent<IMeshRendererComponent>();
+        const bool skinned=mesh->Morph||(renderer&&renderer->GetSurfaceBinding())||
+            object->GetComponent<ISkinnedMeshRendererComponent>()!=nullptr;
         std::vector<Vector3> posedPositions;
         if(skinned&&!PosedPositions(*object,*mesh,posedPositions))return false;
         const auto& positions=skinned?posedPositions:mesh->Positions;

@@ -44,6 +44,22 @@ int main() {
             "A new request mutated the active batch");
         pending.reset();
         Check(processing->Items.at({K::Mesh,mesh}),"Cancelling pending work altered the active batch");
+        auto a=std::make_shared<Queue::Receipt>(),b=std::make_shared<Queue::Receipt>();
+        const Queue::Key shared{K::Mesh,mesh},onlyA{K::Material,second};
+        const std::array request{Item{K::Mesh,mesh},Item{K::Material,second}};
+        Check(Queue::Enqueue(pending,request,error,a) && Queue::Enqueue(pending,next,error,b),"ticket enqueue");
+        a.reset();
+        Check(pending->Requested(shared) && !pending->Requested(onlyA),"cancelled a sibling or kept abandoned work");
+        Check(enqueue(next),"shared independent prefetch");
+        b.reset();
+        Check(pending->Requested(shared),"standalone prefetch lost with last ticket");
+        a=std::make_shared<Queue::Receipt>();
+        Check(Queue::Enqueue(pending,request,error,a),"reuse of cancelled key");
+        Check(pending->Requested(onlyA),"resubmitted dependency stayed cancelled");
+        pending->Complete(shared,true);
+        pending->Complete(onlyA,false);
+        pending.reset();
+        Check(a->Closed && a->Pending.empty() && !a->Failure.empty(),"incomplete upload receipt");
         std::cout<<"PASS render preload queue ownership, transactional rejection, deduplication and LOD upgrade\n";
         return 0;
     } catch(const std::exception& error) {

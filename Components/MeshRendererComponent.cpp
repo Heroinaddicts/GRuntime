@@ -1,4 +1,5 @@
 #include "MeshRendererComponent.h"
+#include "RendererAppearance.h"
 #include "ComponentFactory.h"
 #include "../../Tools/FrameTiming.h"
 #include <utility>
@@ -6,6 +7,7 @@
 namespace GRuntime {
 MeshRendererComponent::MeshRendererComponent(IGameObject* owner)
     : BuiltinComponent<IMeshRendererComponent>(owner, "GRuntime.MeshRenderer") {}
+MeshRendererComponent::~MeshRendererComponent() = default;
 ResourceReference MeshRendererComponent::GetMaterial(std::size_t slot) const {
     return slot < _Materials.size() ? _Materials[slot] : ResourceReference{};
 }
@@ -20,6 +22,7 @@ bool MeshRendererComponent::SetMaterial(std::size_t slot, const ResourceReferenc
             std::swap(_Materials[slot], replacement);
         }
     } catch (...) { return false; }
+    MaterialBindingChanged(slot);
     NotifyComponentChanged(_GameObject,this,true);
     return true;
 }
@@ -29,6 +32,8 @@ bool MeshRendererComponent::SetMaterials(const std::vector<ResourceReference>& m
     try {
         std::vector<ResourceReference> replacement = materials;
         _Materials.swap(replacement);
+        if (_Appearance) for (std::size_t i=0;i<replacement.size();++i)
+            if (i>=_Materials.size() || replacement[i]!=_Materials[i]) MaterialBindingChanged(i);
     } catch (...) { return false; }
     NotifyComponentChanged(_GameObject,this,true);
     return true;

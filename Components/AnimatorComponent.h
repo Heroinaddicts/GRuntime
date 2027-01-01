@@ -1,7 +1,10 @@
 #pragma once
 #include "BuiltinComponent.h"
+#include "AnimatorJointState.h"
+#include "MeshRendererComponent.h"
 #include "Animation/AnimationMotion.h"
 #include <map>
+#include <memory>
 #include <set>
 namespace GRuntime {
 class Runtime;
@@ -27,6 +30,16 @@ public:
     void SetDefaultClip(const ResourceReference&) override;
     const std::vector<AnimationNodeBinding>& GetNodeBindings() const override {return _Bindings;}
     bool SetNodeBindings(const std::vector<AnimationNodeBinding>&) override;
+    bool ValidateMorphBindings(std::span<const MorphBinding>) override;
+    bool SetMorphBindings(std::span<const MorphBinding>) override;
+    std::span<const MorphBinding> GetMorphBindings() const override {return _MorphBindings;}
+    bool ResolveBoneHandle(const std::string&,BoneHandle&) override;
+    bool GetBonePose(const BoneHandle&,BonePoseSpace,BoneSampleKind,Mat4d&) override;
+    bool ValidateJointAdjustments(std::span<const JointAdjustment>) override;
+    bool ApplyJointAdjustments(std::span<const JointAdjustment>) override;
+    bool ClearJointAdjustments() override;
+    std::span<const JointAdjustment> GetJointAdjustments() const override;
+    std::span<const JointSolveDiagnostic> GetJointDiagnostics() const override;
     float GetSpeed() const override {return _Speed;}
     bool SetSpeed(float) override;
     bool GetPlayOnStart() const override {return _PlayOnStart;}
@@ -83,12 +96,35 @@ private:
     void ConfigurationChanged();
     bool Ensure();
     void ClearPoses(bool retainClipPose=false);
+    using MorphPose=std::vector<AnimatorMorphContribution>;
+    struct MorphOutput {
+        std::uint64_t ObjectID;
+        MeshRendererComponent* Renderer; // only between preflight and commit, never across callbacks
+        std::vector<MorphAnimationValue> Values;
+    };
+    struct MorphBatch {
+        std::vector<MorphOutput> Outputs;
+        AnimatorMorphLayout Layout;
+    };
+    MeshRendererComponent* MorphRenderer(std::uint64_t objectID) const;
+    bool BuildMorphBatch(std::span<const MorphBinding>,const MorphPose* direct,MorphBatch&,bool controller);
+    bool PrepareMorphReplacement(std::span<const MorphBinding>,MorphBatch&);
+    void CommitMorphs(MorphBatch&);
+    void ClearMorphs();
+    void UnregisterMorphBindings();
+    AnimatorMorphLayout CaptureMorphLayout() const;
+    bool ValidateLayerClips(const AnimatorLayer&,std::span<const MorphBinding>);
     bool ApplyClipPlayback(AnimationClipPlaybackState&,bool scheduled=false);
     bool CanReusePoseIDs(const SkeletonData&) const;
     GameObjectState* ResolvePoseNode(const GameObjectState&,const SkeletonData&,std::size_t,bool reuseIDs) const;
     void UpdateClipPlayback(float);
     bool ApplyPose();
-    bool ApplyHumanIK(std::vector<TransformPose>&,bool callbacks);
+    std::unique_ptr<AnimatorJointState> _Joints;
+    bool PrepareJointPose(const SkeletonData&,std::vector<TransformPose>&,JointEvaluation&,bool controller,bool callbacks);
+    void CommitJointPose(JointEvaluation&);
+    bool RefreshJointPose();
+    bool EvaluateJointBatch(std::span<const JointAdjustment>,bool commit);
+    bool ApplyHumanIK(std::vector<TransformPose>&,bool callbacks,JointEvaluation&);
     bool SampleClip(const AnimationClipData&,double,bool,std::vector<TransformPose>&,std::vector<float>&);
     bool RetargetRoot(const AnimationClipData&,RootMotionDelta&);
     float RetargetScale(const AnimationClipData&);
@@ -99,7 +135,8 @@ private:
     AnimatorIKGoal _IKGoals[4];
     AnimatorLookAt _LookAt;
     bool StatePose(std::uint32_t,int,double,std::vector<TransformPose>&,
-                   const std::vector<TransformPose>* base=nullptr,std::vector<float>* coverage=nullptr);
+                   const std::vector<TransformPose>* base=nullptr,std::vector<float>* coverage=nullptr,
+                   MorphPose* morphs=nullptr);
     bool InitializeLayers();
     bool LayerPose(std::uint32_t,std::vector<TransformPose>&);
     bool UpdateLayer(std::uint32_t,float);
@@ -128,15 +165,41 @@ private:
         bool Frozen=false,HasRootMotion=false;
         std::vector<TransformPose> FrozenPose,Pose,ReferencePose;
         std::vector<float> MaskWeights,PoseCoverage,FrozenCoverage;
+        MorphPose Morphs,FrozenMorphs;
+        const AvatarMaskData* Mask=nullptr;
+        const AnimationClipData* ReferenceClip=nullptr;
+        void Freeze() {
+            FrozenPose=Pose;FrozenCoverage=PoseCoverage;FrozenMorphs=Morphs;
+            if(FrozenPose.empty()&&!ReferencePose.empty()) {
+                FrozenPose=ReferencePose;FrozenCoverage.assign(ReferencePose.size(),0);
+            }
+            Frozen=true;
+        }
         std::set<int> EnteredStates,StartMarkers;
         RootMotionDelta MotionDelta;
     };
     std::vector<LayerInstance> _Layers;
+    // Only explicit edits need rollback copies. Never copy the graph on a tick.
+    struct PlaybackEdit {
+        explicit PlaybackEdit(AnimatorComponent&,bool replacePreview=false);
+        ~PlaybackEdit();
+        void Accept();
+        AnimatorComponent& Animator;
+        bool Playing,Stopped,Accepted=false;
+        RootMotionDelta Motion;
+        AnimationClipPlaybackState Preview;
+        std::vector<LayerInstance> Previous;
+    };
     std::set<std::string> _ConsumedTriggers;
     std::size_t _MotionEventCount=0;
     ResourceReference _Avatar,_Skeleton,_Controller,_DefaultClip;
     const HumanoidAvatarData* _AvatarData=nullptr;
     std::vector<AnimationNodeBinding> _Bindings;
+    std::vector<MorphBinding> _MorphBindings;
+    std::vector<std::uint64_t> _MorphApplied;
+    MorphPose _ClipMorphs;
+    std::uint64_t _MorphRevision=0;
+    bool _ControllerPublished=false,_MorphPreview=false,_ResumePlaying=false,_ResumeStopped=false;
     std::vector<std::uint64_t> _Applied;
     std::uint64_t _AppliedGeneration=0;
     std::vector<TransformPose> _Pose;

@@ -23,22 +23,25 @@ double AnimatorComponent::RawDuration(std::uint32_t layerIndex,int index){
     const auto* a=resources.Clip(state.Motions[left].Clip,_Error);if(!a)return -1;const auto* b=resources.Clip(state.Motions[right].Clip,_Error);if(!b)return -1;
     return (1-weight)*a->Duration/state.Motions[left].Speed+weight*b->Duration/state.Motions[right].Speed;
 }
-bool AnimatorComponent::StatePose(std::uint32_t layerIndex,int index,double time,std::vector<TransformPose>& output,const std::vector<TransformPose>* base,std::vector<float>* coverage){
+bool AnimatorComponent::StatePose(std::uint32_t layerIndex,int index,double time,std::vector<TransformPose>& output,const std::vector<TransformPose>* base,std::vector<float>* coverage,MorphPose* morphs){
     auto& layer=_Layers[layerIndex];const auto& definition=_ControllerData->Layers[layerIndex];
     const auto& state=definition.States[index];auto& resources=Owner().GetAnimationResources();
-    auto sample=[&](const AnimationClipData& clip,double seconds,std::vector<TransformPose>& poses,std::vector<float>& writtenCoverage){
+    auto sample=[&](const AnimationClipData& clip,double seconds,std::vector<TransformPose>& poses,std::vector<float>& writtenCoverage,MorphPose* curves){
         if(!SampleClip(clip,seconds,state.Loop&&_Loop,poses,writtenCoverage))return false;
+        if(curves)AnimationSampling::SampleMorphs(clip,seconds,state.Loop&&_Loop,*curves,&definition,layer.ReferenceClip);
         if(base)for(std::size_t i=0;i<poses.size();++i)if(writtenCoverage[i]==0)poses[i]=(*base)[i];
         return true;
     };
     std::vector<float> writtenCoverage;
-    if(state.BlendParameter.empty()){const auto* clip=resources.Clip(state.Clip,_Error);const double duration=Duration(layerIndex,index);if(!clip||duration<0||!sample(*clip,duration>0?time*clip->Duration/duration:0,output,writtenCoverage))return false;
+    if(state.BlendParameter.empty()){const auto* clip=resources.Clip(state.Clip,_Error);const double duration=Duration(layerIndex,index);if(!clip||duration<0||!sample(*clip,duration>0?time*clip->Duration/duration:0,output,writtenCoverage,morphs))return false;
         if(coverage)*coverage=std::move(writtenCoverage);return true;}
     std::size_t left,right;float weight;BlendPair(state,_Parameters[state.BlendParameter],left,right,weight);const double duration=Duration(layerIndex,index);if(duration<0)return false;
     const auto* a=resources.Clip(state.Motions[left].Clip,_Error);const auto* b=resources.Clip(state.Motions[right].Clip,_Error);if(!a||!b)return false;
     const double phase=duration>0?time/duration:0;std::vector<TransformPose> other;
-    if(!sample(*a,phase*a->Duration,output,writtenCoverage))return false;
-    if(left!=right){std::vector<float> otherCoverage;if(!sample(*b,phase*b->Duration,other,otherCoverage))return false;
+    if(!sample(*a,phase*a->Duration,output,writtenCoverage,morphs))return false;
+    if(left!=right){std::vector<float> otherCoverage;MorphPose otherMorphs;
+        if(!sample(*b,phase*b->Duration,other,otherCoverage,morphs?&otherMorphs:nullptr))return false;
+        if(morphs)AnimationSampling::BlendMorphs(*morphs,otherMorphs,weight);
         AnimationSampling::BlendContributions(output,writtenCoverage,other,otherCoverage,weight);}
     if(coverage)*coverage=std::move(writtenCoverage);return true;
 }
@@ -50,23 +53,25 @@ bool AnimatorComponent::StartTransition(std::uint32_t layerIndex,int state,float
     if(seconds==0){
         ExitStates(layerIndex);layer.Current=state;layer.Time=duration*offset;layer.Next=-1;layer.Frozen=false;
         EnterState(layerIndex,layer.Current);
-        if(!ApplyPose())return false;
         PlaybackChanged();return true;
     }
-    if(layer.Next>=0){for(std::uint32_t synced=0;synced<_Layers.size();++synced)if(_ControllerData->Layers[synced].SyncedLayerIndex==int(layerIndex)){auto& item=_Layers[synced];item.FrozenPose=item.Pose;item.FrozenCoverage=item.PoseCoverage;item.Frozen=!item.FrozenPose.empty();}
-        ExitState(layerIndex,layer.Next);layer.FrozenPose=layer.Pose;layer.FrozenCoverage=layer.PoseCoverage;layer.Frozen=!layer.FrozenPose.empty();}
+    if(layer.Next>=0){for(std::uint32_t synced=0;synced<_Layers.size();++synced)if(_ControllerData->Layers[synced].SyncedLayerIndex==int(layerIndex))_Layers[synced].Freeze();
+        ExitState(layerIndex,layer.Next);layer.Freeze();}
     layer.Next=state;layer.NextTime=duration*offset;layer.TransitionSeconds=seconds;layer.TransitionElapsed=0;
     EnterState(layerIndex,layer.Current);EnterState(layerIndex,layer.Next);PlaybackChanged();return true;
 }
 bool AnimatorComponent::CrossFade(const std::string& name,float seconds,float offset,std::uint32_t layerIndex){
     if(_Owner.IsDispatchingAnimatorOperation()||!std::isfinite(seconds)||seconds<0||!std::isfinite(offset)||offset<0||
        !Ensure()||layerIndex>=_Layers.size())return false;
-    StopClipInternal();
     const auto source=SourceLayer(layerIndex);
     const int state=StateIndex(source,name);
     if(state<0){_Error="Animator state does not exist: "+name;return false;}
+    PlaybackEdit edit(*this,seconds==0);
     if(!StartTransition(source,state,seconds,offset))return false;
+    if(seconds>0)StopClipInternal();
     SynchronizeLayers(source);_Playing=true;_Stopped=false;
+    if(seconds==0&&!ApplyPose())return false;
+    edit.Accept();
     _Owner.ReportAnimatorOperation(*this,AnimatorOperationKind::CrossFade,[&](auto& op){
         op.Name=name;op.Seconds=seconds;op.NormalizedTime=offset;op.LayerIndex=layerIndex;
     });

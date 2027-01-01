@@ -23,10 +23,32 @@ bool AnimatorComponent::ApplyClipPlayback(AnimationClipPlaybackState& playback,b
     // Resolve only the Clip and its skeleton profiles. A missing/invalid Controller
     // must never prevent direct pose playback, and no borrowed resource is retained.
     auto& resources=runtime.GetAnimationResources();
-    const auto* skeleton=resources.Skeleton(_Skeleton,_Error);if(!skeleton)return false;
     const auto* clip=resources.Clip(playback.Clip,_Error);if(!clip)return false;
     playback.Duration=clip->Duration;
     playback.Time=ClipTime(playback.Time,clip->Duration,playback.Loop);
+    MorphPose curves;
+    MorphBatch batch;
+    const bool hasCurves=!clip->MorphTracks.empty();
+    if(hasCurves) {
+        AnimationSampling::SampleMorphs(*clip,playback.Time,false,curves);
+        if(!BuildMorphBatch(_MorphBindings,&curves,batch,false))return false;
+    }
+    auto publish=[&] {
+        if(!_ClipPlayback.Active){_ResumePlaying=_Playing;_ResumeStopped=_Stopped;}
+        _MorphPreview=clip->Tracks.empty();
+        if(hasCurves) {
+            CommitMorphs(batch);
+            playback.MorphLayout=std::move(batch.Layout);
+        }else if(!_ClipMorphs.empty()) {
+            ClearMorphs();
+            playback.MorphLayout={};
+        }
+        _ClipMorphs=std::move(curves);
+        _RootMotionDelta={};_Error.clear();
+    };
+    if(clip->Tracks.empty()){publish();return true;}
+    if(_Skeleton.Guid.empty()||!_Skeleton.LocalID){_Error="Skeletal direct Clip requires a Skeleton";return false;}
+    const auto* skeleton=resources.Skeleton(_Skeleton,_Error);if(!skeleton)return false;
     std::vector<TransformPose> poses;
     if(!clip->SourceAvatar.Guid.empty()){
         if(_Avatar.Guid.empty()){_Error="Humanoid clip requires a target Avatar";return false;}
@@ -42,6 +64,8 @@ bool AnimatorComponent::ApplyClipPlayback(AnimationClipPlaybackState& playback,b
         // wrapper or run a gameplay/root-motion callback.
         if(!AnimationMotion::Strip(*clip,*skeleton,playback.Time,playback.Loop,poses,_Error))return false;
     }
+    JointEvaluation joints;
+    if(!PrepareJointPose(*skeleton,poses,joints,false,false))return false;
     std::vector<TransformComponent*> transforms;
     std::vector<std::uint64_t> applied;
     std::vector<Mat4d> matrices;
@@ -60,7 +84,9 @@ bool AnimatorComponent::ApplyClipPlayback(AnimationClipPlaybackState& playback,b
         auto* transform=node->BuiltinTransform;
         if(!transform||!transform->CanSetEvaluatedPose(ownerID)){_Error="Skeleton pose is owned by another Animator";return false;}
         // ComposeTRSd validates both TRS inputs and the resulting matrix.
-        matrices.push_back(RuntimeMath::ComposeTRSd(poses[i].Position,poses[i].Rotation,poses[i].Scale));
+        try{matrices.push_back(joints.Local(i,poses[i]));}
+        catch(const std::invalid_argument& e){_Error=e.what();return false;}
+        if(!joints.ParentScale.empty()&&!RuntimeMath::IsFinite(matrices.back())){_Error="Invalid Animator joint matrix";return false;}
         transforms.push_back(transform);
         if(!reuseIDs)applied.push_back(node->ID);
         if(node->ID==ownerID)includesOwner=true;
@@ -82,7 +108,10 @@ bool AnimatorComponent::ApplyClipPlayback(AnimationClipPlaybackState& playback,b
     for(std::size_t i=0;i<transforms.size();++i)
         if(!transforms[i]->CommitEvaluatedPose(ownerID,matrices[i],poses[i].Rotation,coverage))renderRoot=0;
     if(!reuseIDs)_Applied=std::move(applied);
-    _AppliedGeneration=resources.GetCachedGeneration();_RootMotionDelta={};_Error.clear();return true;
+    _AppliedGeneration=resources.GetCachedGeneration();
+    CommitJointPose(joints);
+    publish();
+    return true;
 }
 
 bool AnimatorComponent::PlayClip(const ResourceReference& clip,float seconds,float speed,bool loop){
@@ -125,8 +154,19 @@ void AnimatorComponent::StopClip(){
 
 void AnimatorComponent::StopClipInternal(){
     if(!_ClipPlayback.Active)return;
+    const bool restore=_MorphPreview;
     _ClipPlayback={};_Playing=false;_Stopped=true;++_SignalVersion;
     PlaybackChanged();
+    if(restore) {
+        _MorphPreview=false;_ClipMorphs.clear();
+        _Playing=_ResumePlaying;_Stopped=_ResumeStopped;
+        if(_ControllerPublished&&_Generation==Owner().GetAnimationResources().GetGeneration()) {
+            if(!ApplyPose()){ClearMorphs();_Playing=false;_Stopped=true;}
+            return;
+        }
+    }
+    ClearMorphs();
+    _ControllerPublished=false;
     // Keep the Controller's clock/parameters/transition snapshots intact. Only
     // remove evaluated transforms; its next explicit Play/Resume can evaluate it.
     for(auto id:_Applied){
@@ -134,7 +174,8 @@ void AnimatorComponent::StopClipInternal(){
         if(object)if(auto* transform=dynamic_cast<TransformComponent*>(object->GetTransform()))transform->ClearEvaluatedPose(_GameObject->GetInstanceID());
     }
     if(auto* transform=dynamic_cast<TransformComponent*>(_GameObject->GetTransform()))transform->ClearEvaluatedPose(_GameObject->GetInstanceID());
-    _Applied.clear();_RootMotionDelta={};_AccumulatedMotion={};_Error.clear();
+    _Applied.clear();_Pose.clear();_RootMotionDelta={};_AccumulatedMotion={};_Error.clear();
+    if(_Joints)RefreshJointPose();
 }
 
 void AnimatorComponent::UpdateClipPlayback(float delta){
@@ -147,6 +188,12 @@ void AnimatorComponent::UpdateClipPlayback(float delta){
     if(ApplyClipPlayback(next,true)){
         if(next.Time!=_ClipPlayback.Time||next.Playing!=_ClipPlayback.Playing)PlaybackChanged();
         _ClipPlayback=next;return;
+    }
+    if(_Joints&&!_Joints->Adjustments.empty()){
+        // The sampled frame or adjusted chain failed preflight. Retain the
+        // last complete publication, including the old direct playback time.
+        if(_ClipPlayback.Playing){_ClipPlayback.Playing=false;PlaybackChanged();}
+        return;
     }
     const std::string error=_Error;StopClipInternal();_Error=error;
 }

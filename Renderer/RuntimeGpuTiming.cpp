@@ -5,7 +5,7 @@
 namespace GRuntime {
 namespace {
 using Status=GRHI::GpuTimingStatus;
-constexpr auto LastSlot=static_cast<std::uint32_t>(GpuStage::Diagnostics);
+constexpr auto LastSlot=static_cast<std::uint32_t>(GpuStage::Morph);
 static_assert(LastSlot<16);
 }
 
@@ -70,7 +70,7 @@ bool GpuTimingQueue::Publish(const Sample& sample,const GRHI::GpuTimingResult& r
     };
     _Latest={sample.Id,_Width,_Height,pass(GpuStage::DirectionalShadow),pass(GpuStage::SpotShadow),
         pass(GpuStage::DepthPrepass),pass(GpuStage::HiZ),pass(GpuStage::LightCulling),
-        pass(GpuStage::Forward),pass(GpuStage::Reflection),pass(GpuStage::Display),pass(GpuStage::Diagnostics)};
+        pass(GpuStage::Forward),pass(GpuStage::Reflection),pass(GpuStage::Display),pass(GpuStage::Diagnostics),pass(GpuStage::Morph)};
     return true;
 }
 

@@ -1,6 +1,7 @@
 #pragma once
 #include "Math/Mat4.h"
 #include "RuntimeHumanData.h"
+#include "RuntimeMorphData.h"
 #include "Math/Quaternion.h"
 #include "Math/Vector3.h"
 #include "ResourceReference.h"
@@ -51,6 +52,29 @@ struct RootMotionNotification {
     RootMotionMode Mode = RootMotionMode::Disabled;
 };
 struct AnimationFrame { float Time = 0; std::vector<TransformPose> Poses; };
+// Times are seconds. Interpolation describes the outgoing segment. Hermite
+// slopes are weight per second, with no implicit normalization or clamping.
+enum class MorphInterpolation : std::uint8_t { Step, Linear, Hermite };
+struct MorphKeyframe {
+    float Time = 0, Value = 0, InSlope = 0, OutSlope = 0;
+    MorphInterpolation Interpolation = MorphInterpolation::Linear;
+};
+struct MorphTrack {
+    std::string Target;
+    MorphChannelID Channel = 0;
+    float Reference = 0;
+    bool Relative = false; // Additive layers also evaluate absolute tracks relative to their reference.
+    std::vector<MorphKeyframe> Keys;
+};
+struct MorphBinding {
+    std::string Target;
+    MorphChannelID Channel = 0;
+    std::uint64_t ObjectID = 0;
+    MorphChannelID OutputChannel = 0;
+    float Scale = 1, Bias = 0;
+    bool Optional = false;
+    bool operator==(const MorphBinding&) const = default;
+};
 struct AnimationClipData {
     ResourceReference SourceAvatar; // Empty: Generic path-based clip; otherwise a prepared source human profile.
     float Duration = 0;
@@ -61,6 +85,7 @@ struct AnimationClipData {
     std::string RootMotionNodePath;
     std::vector<RootMotionDelta> RootMotion;
     std::vector<AnimationEventData> Events;
+    std::vector<MorphTrack> MorphTracks;
 };
 enum class AnimatorParameterType : std::uint8_t { Float, Int, Bool, Trigger };
 struct AnimatorParameter { std::string Name; AnimatorParameterType Type = AnimatorParameterType::Float; double DefaultValue = 0; };
@@ -88,7 +113,8 @@ struct AnimatorTransition {
 };
 enum class AnimatorLayerBlendingMode : std::uint8_t { Override, Additive };
 struct AvatarMaskNode { std::string Path; float Weight = 1; };
-enum class AvatarMaskMode : std::uint8_t { Transform, Humanoid };
+enum class AvatarMaskMode : std::uint8_t { Transform, Humanoid, Morph };
+struct AvatarMaskMorph { std::string Target; MorphChannelID Channel = 0; float Weight = 1; };
 struct AvatarMaskData {
     AvatarMaskMode Mode = AvatarMaskMode::Transform;
     std::vector<HumanBodyPartWeight> HumanParts;
@@ -97,6 +123,8 @@ struct AvatarMaskData {
     float RootMotionWeight = 0;
     // Sparse overrides inherit through SkeletonNode.Parent, never by display name.
     std::vector<AvatarMaskNode> Nodes;
+    float DefaultMorphWeight = 1;
+    std::vector<AvatarMaskMorph> Morphs;
 };
 struct AnimatorMotionOverride {
     std::string State;
@@ -125,11 +153,34 @@ struct AnimatorControllerData {
     std::vector<AnimatorLayer> Layers;
 };
 struct AnimationNodeBinding { std::string Path; std::uint64_t ObjectID = 0; };
+// A weighted operation on the lower layer, not a sampled display weight.
+// Before mask and routing: x' = x * (1 - AbsoluteCoverage) + Offset.
+struct AnimatorMorphContribution {
+    std::string Target;
+    MorphChannelID Channel = 0;
+    double AbsoluteCoverage = 0, Offset = 0;
+};
+struct AnimatorFrozenLayer {
+    std::uint32_t LayerIndex = 0;
+    std::vector<TransformPose> Pose;
+    std::vector<float> Coverage;
+    std::vector<AnimatorMorphContribution> Morphs;
+};
+struct AnimatorMorphLayout {
+    std::uint64_t BindingRevision = 0;
+    struct Output {
+        std::uint64_t Owner = 0, Layout = 0;
+        bool operator==(const Output&) const = default;
+    };
+    std::vector<Output> Outputs; // In binding order. Zero for absent optional targets.
+    bool operator==(const AnimatorMorphLayout&) const = default;
+};
 // Transient single-clip pose playback, independent of the authored Controller.
 struct AnimationClipPlaybackState {
     ResourceReference Clip;
     bool Active = false, Playing = false, Loop = true;
     float Time = 0, Duration = 0, Speed = 1;
+    AnimatorMorphLayout MorphLayout;
 };
 struct AnimatorParameterValue {
     std::string Name;
@@ -151,5 +202,8 @@ struct AnimatorPlaybackState {
     bool NextLoop = false;
     float TransitionSeconds = 0, TransitionElapsed = 0;
     std::vector<AnimatorParameterValue> Parameters; // All current values on layer 0 only.
+    // All members of the same clock group must freeze together.
+    std::vector<AnimatorFrozenLayer> FrozenLayers;
+    AnimatorMorphLayout MorphLayout;
 };
 }

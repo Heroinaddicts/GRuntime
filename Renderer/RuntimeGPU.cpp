@@ -77,15 +77,17 @@ GRHI::IGraphicsPipeline* Renderer::Pipeline(const PipelineKey& key) {
     // Only the cold path records CPU preparation. GPU pass timestamps
     // cannot account for host/driver work before a pipeline is submitted.
     GAMESPROUT_FRAME_SCOPE(Runtime,"render/prepare_builtin_pipeline");
-    GRHI::VertexBindingDesc bindings[2];bindings[0].Binding=0;bindings[0].Stride=key.Grid?28:key.Stride;
+    GRHI::VertexBindingDesc bindings[4];bindings[0].Binding=0;bindings[0].Stride=key.Grid?28:key.Stride;
     bindings[1].Binding=1;bindings[1].Stride=sizeof(std::uint32_t);bindings[1].Rate=GRHI::VertexInputRate::Instance;
     GRHI::VertexAttributeDesc attributes[12];
-    attributes[0]={0,0,GRHI::VertexFormat::Float3,key.Grid?0:key.Position};
+    const auto stream=key.MorphSlot();
+    if(key.Morph)bindings[stream]={stream,48,GRHI::VertexInputRate::Vertex};
+    attributes[0]={0,stream,GRHI::VertexFormat::Float3,key.Grid||key.Morph?0:key.Position};
     std::size_t count=1;
     if(key.Grid) attributes[count++]={1,0,GRHI::VertexFormat::Float4,12};
     else {
         if(!key.Shadow||key.MaskedShadow) {
-            attributes[count++]={1,0,GRHI::VertexFormat::Float3,key.Normal};
+            attributes[count++]={1,stream,GRHI::VertexFormat::Float3,key.Morph?16:key.Normal};
             if(key.Color>=0) attributes[count++]={2,0,GRHI::VertexFormat::Float4,static_cast<std::uint32_t>(key.Color)};
             if(key.UV>=0) attributes[count++]={3,0,GRHI::VertexFormat::Float2,static_cast<std::uint32_t>(key.UV)};
         }
@@ -96,11 +98,17 @@ GRHI::IGraphicsPipeline* Renderer::Pipeline(const PipelineKey& key) {
     }
     const bool skinned=key.BoneIndices>=0;
     if(key.Instanced)attributes[count++]={skinned?6u:4u,1,GRHI::VertexFormat::UInt32,0};
+    if(key.Tinted) {
+        const auto slot=key.TintSlot();
+        bindings[slot]={slot,sizeof(Color),GRHI::VertexInputRate::Instance};
+        attributes[count++]={skinned?7u:5u,slot,GRHI::VertexFormat::Float4,0};
+    }
     const std::size_t variant=key.Color<0?(key.UV<0?3:2):(key.UV<0?1:0);
     const auto shadowVertex=key.Instanced?
         (skinned?PreviewShader::InstancedSkinnedShadowVertex:PreviewShader::InstancedShadowVertex):
         (skinned?PreviewShader::SkinnedShadowVertex:PreviewShader::ShadowVertex);
-    const auto meshVertex=key.Instanced?
+    const auto meshVertex=key.Tinted?
+        (skinned?PreviewShader::TintedInstancedSkinnedMeshVertex:PreviewShader::TintedInstancedMeshVertex):key.Instanced?
         (skinned?PreviewShader::InstancedSkinnedMeshVertex:PreviewShader::InstancedMeshVertex):
         (skinned?PreviewShader::SkinnedMeshVertex:PreviewShader::MeshVertex);
     const std::size_t shader=key.Grid?static_cast<std::size_t>(PreviewShader::GridVertex):
@@ -132,7 +140,7 @@ GRHI::IGraphicsPipeline* Renderer::Pipeline(const PipelineKey& key) {
     if((key.Grid&&!key.Shadow)||key.TerrainOverlay)description.Blend=GRHI::BlendMode::Alpha;
     description.Cull=key.Grid || key.DoubleSided?GRHI::CullMode::None:GRHI::CullMode::Back;
     description.Winding=key.Negative?GRHI::FrontFace::CounterClockwise:GRHI::FrontFace::Clockwise;
-    description.VertexBindings=bindings;description.VertexBindingCount=key.Instanced?2:1;
+    description.VertexBindings=bindings;description.VertexBindingCount=(key.Instanced?2:1)+(stream?1:0)+key.Tinted;
     description.VertexAttributes=attributes;description.VertexAttributeCount=count;
     // The depth-only grid shader variant replaces each pixel in a shadow repair viewport.
     const bool clearsShadow=key.Grid&&key.Shadow;

@@ -1,5 +1,7 @@
 #pragma once
 #include "Api/RuntimeRenderApi.h"
+#include "Api/RuntimeAppearanceApi.h"
+#include "Api/RuntimeSurfaceData.h"
 #include "Api/RuntimeEnvironmentApi.h"
 #include "Api/RuntimeWeatherApi.h"
 #include "Api/RuntimeVegetationEffectsApi.h"
@@ -73,7 +75,31 @@ private:
         explicit ResourceKey(const ResourceReference& reference):Guid(reference.Guid),LocalID(reference.LocalID) {}
         bool operator<(const ResourceKey& other) const {return std::tie(Guid,LocalID)<std::tie(other.Guid,other.LocalID);}
     };
+    struct SurfaceCache;
+    struct SurfaceShape;
+    struct MorphShape;
+    struct MorphSource {
+        struct Vertex { Vector3 Position; std::uint32_t First; Vector3 Normal; std::uint32_t Count; Vector4 Tangent; };
+        struct Range { Vector3 Minimum{},Maximum{}; };
+        struct JointRange { std::uint32_t Target; Range Delta; };
+        static_assert(sizeof(Vertex)==48);
+        std::vector<Vertex> Base,Deltas;
+        std::vector<Range> Ranges;
+        std::vector<std::vector<JointRange>> JointRanges;
+        struct ExactQuery {
+            std::vector<float> Factors;
+            std::vector<Mat4> Palette;
+            std::vector<Vector3> Positions;
+        };
+        std::unique_ptr<ExactQuery> LastQuery;
+        std::size_t NextSweep=64;
+        std::map<std::vector<float>,std::weak_ptr<MorphShape>> Shapes;
+        std::unique_ptr<GRHI::IBuffer> Vertices,Targets;
+        bool Ready=false,Pending=false;
+    };
     struct MeshGPU {
+        std::shared_ptr<MorphSource> Morph;
+        mutable std::shared_ptr<SurfaceCache> Surface;
         std::uint64_t ResourceRevision=0;
         std::uint64_t SortRank=0;
         std::uint64_t SkinBoundsIdentity=0;
@@ -186,6 +212,9 @@ private:
         std::uint64_t ResourceRevision=0;
         std::uint64_t SortRank=0;
         MaterialRenderData Data;bool Loaded=false;std::string Error;
+        const Material* Template=nullptr;
+        std::span<const MaterialOverride> Parameters;
+        const Material* Root() const {return Template?Template:this;}
         LitSurfaceMaps Surface;
         bool ShaderAttempted=false;
         // Published with the successful binding and cleared before the
@@ -199,10 +228,34 @@ private:
         bool TexturePrefetchConsidered=false,TexturePredictionDeferred=false;
         std::string BaseColorError,NormalError;
     };
+    struct Appearance {
+        SurfaceBinding Binding;
+        bool BindingFailed=false;
+        RendererAppearanceSnapshot Values;
+        std::map<std::uint32_t,Material> Materials;
+    };
+    struct MorphShape {
+        std::shared_ptr<SurfaceShape> Surface;
+        std::shared_ptr<MorphSource> Source;
+        std::vector<float> Factors;
+        std::vector<MeshGPU::SkinInfluenceBounds> JointBounds;
+        Vector3 CullMinimum{},CullMaximum{};
+        double MinimumSkinWeightSum=1,MaximumSkinWeightSum=1;
+        std::uint32_t Active=0;
+        std::unique_ptr<GRHI::IBuffer> Weights,Output;
+        bool Ready=false,Pending=false;
+    };
+    struct MorphSubmission {
+        std::vector<std::shared_ptr<MorphShape>> Pending,Previous;
+        std::unordered_set<const MorphShape*> Seen;
+        std::unordered_set<const void*> Instances;
+        bool Submitted=false;
+        ~MorphSubmission();
+    };
     struct ShaderGPU {
         std::uint64_t ResourceRevision=0;
         ShaderRenderData Data;
-        std::unique_ptr<GRHI::IShader> Vertex,Fragment,DepthFragment;
+        std::unique_ptr<GRHI::IShader> Vertex,SkinnedVertex,Fragment,DepthFragment;
         bool Loaded=false;
         std::string Error;
     };
@@ -226,10 +279,15 @@ private:
         bool SpatialLighting=false;
         bool MappedLit=false;
         bool TerrainOverlay=false;
-        bool MaskedShadow=false,Prepass=false,Overdraw=false;
+        bool MaskedShadow=false,Prepass=false,Overdraw=false,Morph=false,Tinted=false;
+        std::uint32_t TintSlot() const {return MorphSlot()?3u:2u;}
+        std::uint32_t MorphSlot() const {
+            const bool extra=BoneIndices>=0||((!Shadow||MaskedShadow)&&(Color>=0||UV>=0));
+            return Morph&&extra?(Instanced?2u:1u):0u;
+        }
         bool operator<(const PipelineKey& other) const {
-            return std::tie(Format,Stride,Position,Normal,Color,UV,BoneIndices,BoneWeights,BoneIndexFormat,Grid,DoubleSided,Negative,DebugTriangles,DepthTest,Lit,Instanced,Shadow,EnvironmentReflections,SpatialLighting,MappedLit,TerrainOverlay,MaskedShadow,Prepass,Overdraw)<
-                std::tie(other.Format,other.Stride,other.Position,other.Normal,other.Color,other.UV,other.BoneIndices,other.BoneWeights,other.BoneIndexFormat,other.Grid,other.DoubleSided,other.Negative,other.DebugTriangles,other.DepthTest,other.Lit,other.Instanced,other.Shadow,other.EnvironmentReflections,other.SpatialLighting,other.MappedLit,other.TerrainOverlay,other.MaskedShadow,other.Prepass,other.Overdraw);
+            return std::tie(Format,Stride,Position,Normal,Color,UV,BoneIndices,BoneWeights,BoneIndexFormat,Grid,DoubleSided,Negative,DebugTriangles,DepthTest,Lit,Instanced,Shadow,EnvironmentReflections,SpatialLighting,MappedLit,TerrainOverlay,MaskedShadow,Prepass,Overdraw,Morph,Tinted)<
+                std::tie(other.Format,other.Stride,other.Position,other.Normal,other.Color,other.UV,other.BoneIndices,other.BoneWeights,other.BoneIndexFormat,other.Grid,other.DoubleSided,other.Negative,other.DebugTriangles,other.DepthTest,other.Lit,other.Instanced,other.Shadow,other.EnvironmentReflections,other.SpatialLighting,other.MappedLit,other.TerrainOverlay,other.MaskedShadow,other.Prepass,other.Overdraw,other.Morph,other.Tinted);
         }
     };
     struct Depth {GRHI::ITexture* Texture=nullptr;std::uint64_t LastUsed=0;};
@@ -287,6 +345,13 @@ private:
         bool ResourcesReady=false,HasBounds=false,Outside=false,SkippedTransforms=false,HasLOD=false,HasRanges=false;
     };
     struct DrawObject {
+        std::shared_ptr<Appearance> Look;
+        std::shared_ptr<MorphShape> Shape;
+        bool MorphResolved=false;
+        bool FollowsSurface() const {return Look&&Look->Binding.Data;}
+        bool SurfaceFailed() const {return Look&&Look->BindingFailed;}
+        Vector3 Minimum(const MeshGPU& mesh) const {return Shape?Shape->CullMinimum:mesh.CullMinimum;}
+        Vector3 Maximum(const MeshGPU& mesh) const {return Shape?Shape->CullMaximum:mesh.CullMaximum;}
         std::uint64_t ObjectID=0;
         std::uint32_t InstanceIndex=0;
         // CPU array order is used by visibility, picking and the scene journal.
@@ -445,6 +510,7 @@ private:
         std::size_t First;
         std::uint32_t Count;
         std::size_t IndexOffset;
+        bool Tinted=false;
     };
     struct InstanceStream {
         GRHI::IBuffer* Buffer=nullptr;
@@ -554,6 +620,8 @@ private:
     void AppendTerrainLayers(const PreparedDraw&,std::vector<PreparedDraw>&);
     const MaterialRenderData* ShadowSectionMaterial(const DrawObject&,const MeshSection&) const;
     static bool OpaqueDrawBefore(const PreparedDraw&,const PreparedDraw&);
+    static bool SameInstanceMaterial(const PreparedDraw&,const PreparedDraw&);
+    bool PrepareInstanceTints(GRHI::ICommandBuffer&,bool rebuild);
     static bool SameInstanceState(const PreparedDraw&,const PreparedDraw&);
     static bool PriorityAndDepthBefore(const PreparedDraw&,const PreparedDraw&);
     static void SortPrepared(const std::vector<PreparedDraw>&,std::vector<std::size_t>& order);
@@ -577,7 +645,7 @@ private:
         GRHI::TextureFormat,const std::vector<DirectionalLight>&,const RenderEnvironment::Uniform&,const EnvironmentGPU*);
     bool DrawBuiltin(GRHI::IRenderPass&,const PreparedDraw&,const FrameView&,const MeshProjection&,
         GRHI::TextureFormat,const std::vector<DirectionalLight>&,const RenderEnvironment::Uniform&,const EnvironmentGPU*,
-        std::size_t firstInstance,std::uint32_t instanceCount,bool depthOnly=false,bool overdraw=false);
+        std::size_t firstInstance,std::uint32_t instanceCount,bool depthOnly=false,bool overdraw=false,bool tinted=false);
     void InvalidateInstanceUploads();
     void ClearInstanceBuffers();
     bool ExtractLights(IScene*,std::vector<DirectionalLight>&);
@@ -666,9 +734,29 @@ private:
     static bool IsSameSkinPose(const DrawObject& object,const SkinnedDrawState& skin,std::span<const Mat4> palette,
         const SkinnedMeshRendererComponent* overrideSkin);
     static bool HasCachedSkinBounds(const MeshGPU& mesh,const SkinnedMeshRendererComponent* overrideSkin);
-    MeshGPU* Mesh(const ResourceReference& reference,bool vegetation=false);
+    MeshGPU* Mesh(const ResourceReference& reference,bool vegetation=false,bool captureSurface=false);
     void PrepareVegetationLODs(const ResourceReference&,MeshGPU&);
     void PrepareMeshGeometry(MeshGPU& mesh);
+    static bool BuildMorphSource(MeshGPU&);
+    static bool CaptureAppearance(DrawObject&,const IMeshRendererComponent&);
+    Material* ResolveAppearance(DrawObject&,std::uint32_t,Material*);
+    void ResolveMorph(DrawObject&,const MeshGPU&,bool measure=false);
+    bool ResolveGeometry(DrawObject&,const MeshGPU&,bool measure=false);
+    bool CaptureSurfaceBase(const MeshGPU&,const MeshRenderData&);
+    bool LoadSurfaceBase(const MeshGPU&,const DrawObject&);
+    bool ResolveSurface(DrawObject&,const MeshGPU&,const std::shared_ptr<MorphShape>& previous,bool measure,std::string&);
+    static Vector3 SurfacePosition(const SurfaceShape&,std::uint32_t);
+    static std::unique_ptr<MorphSource::ExactQuery>& SurfaceQuery(SurfaceShape&);
+    bool RecordShape(GRHI::ICommandBuffer&,const std::shared_ptr<MorphShape>&,MorphSubmission&);
+    bool RecordSurface(GRHI::ICommandBuffer&,const std::shared_ptr<MorphShape>&,MorphSubmission&);
+    std::unique_ptr<GRHI::IComputePipeline> _SurfacePipeline;
+    static Vector3 MorphPosition(const MeshGPU&,const MorphShape*,std::uint32_t);
+    bool RecordMorph(GRHI::ICommandBuffer&,const DrawObject&);
+    bool RecordMorphDraws(GRHI::ICommandBuffer&);
+    std::unique_ptr<GRHI::IComputePipeline> _MorphPipeline;
+    std::optional<MorphSubmission>* _MorphSubmission=nullptr;
+    bool _HasMorphs=false,_HasShaderSkin=false,_AnimatedShadowShader=false;
+    std::uint64_t _MorphPeakBytes=0;
     void ApplyMeshPreviews(std::span<const RenderMeshPreview> previews);
     ColliderMeshWire* ColliderMesh(IColliderComponent& collider,const ResourceReference& reference,bool convex,const Mat4& relative);
     TextureGPU* Texture(const ResourceReference& reference,bool* pending=nullptr);
@@ -686,11 +774,12 @@ private:
     Material* MaterialData(const ResourceReference& reference);
     ShaderGPU* Shader(const ResourceReference& reference);
     bool PrepareShaderMaterial(Material& material,ShaderGPU& shader);
+    bool PrepareSkinnedShader(ShaderGPU&);
     static void SetCoverageBlend(GRHI::GraphicsPipelineDesc&);
     GRHI::IGraphicsPipeline* ShaderPipeline(const ResourceReference&,ShaderGPU&,GRHI::TextureFormat,bool negative,
         const ShaderVertexLayout&,bool depthOnly=false,bool overdraw=false);
-    bool DrawShaderMaterial(GRHI::IRenderPass&,Material&,ShaderGPU&,MeshGPU&,const ResourceReference&,
-        const MeshSection&,const DrawObject&,const MeshProjection&,GRHI::TextureFormat,bool depthOnly=false,bool overdraw=false);
+    bool DrawShaderMaterial(GRHI::IRenderPass&,const Material&,ShaderGPU&,const MeshGPU&,const ResourceReference&,
+        const MeshSection&,const DrawObject&,const MeshProjection&,GRHI::TextureFormat,bool depthOnly=false,bool overdraw=false,bool shadow=false);
     GRHI::IGraphicsPipeline* Pipeline(const PipelineKey& key);
     GRHI::IBuffer* SkinVertexInput(PipelineKey&,const MeshGPU&) const;
     void PreparePackedSkinVertexStream(MeshGPU&);
@@ -723,10 +812,10 @@ private:
     std::optional<std::span<const Mat4>> SkinMatrices(IGameObject& object,const MeshGPU& mesh,
         std::vector<Mat4>& scratch,SkinnedMeshRendererComponent** overrideSkin=nullptr,
         SkinnedMeshRendererComponent* snapshotSkin=nullptr);
-    bool SkinPoseBounds(const MeshGPU& mesh,std::span<const Mat4> matrices,Bounds& bounds);
+    bool SkinPoseBounds(const MeshGPU& mesh,std::span<const Mat4> matrices,Bounds& bounds,const MorphShape* shape=nullptr);
     static bool TryConservativeSkinPoseBounds(const MeshGPU& mesh,std::span<const Mat4> matrices,Bounds& bounds) noexcept;
     bool PosedPositions(IGameObject& object,const MeshGPU& mesh,std::vector<Vector3>& positions);
-    bool PosedPositions(const MeshGPU& mesh,std::span<const Mat4> matrices,std::vector<Vector3>& positions);
+    bool PosedPositions(const MeshGPU& mesh,std::span<const Mat4> matrices,std::vector<Vector3>& positions,const MorphShape* shape=nullptr);
     void SyncRevision();
     void ClearResources();
     void Diagnostic(const std::string& error);
@@ -1004,6 +1093,10 @@ private:
     std::vector<std::uint8_t> _ResidentWritten;
     std::vector<std::uint32_t> _ChangedInstanceTransforms;
     std::vector<InstanceDraw> _ColorInstanceDraws;
+    GRHI::IBuffer* _TintBuffer=nullptr;
+    std::vector<Color> _InstanceTints;
+    bool _TintDirty=false,_HasMaterialOverrides=false;
+    std::uint32_t _TintBatches=0,_TextureSplits=0,_ParameterSplits=0,_ShaderSplits=0;
     InstanceStream _ColorInstances,_StaticShadowInstances,_DynamicShadowInstances,_SpotShadowInstances;
     bool _InstanceTransformsDirty=true,_InstanceFrameSubmitted=true;
     bool _ColorInstanceBatchesKnown=false,_ColorInstancingEnabled=false;

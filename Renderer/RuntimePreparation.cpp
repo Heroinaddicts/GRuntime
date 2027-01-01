@@ -76,7 +76,7 @@ void Renderer::RefreshSkinPoses(const Scene& scene,const RenderFrustum::Frustum&
         const bool matchingStructure=matchingScene&&_ObjectAuthoringBatch==_Runtime._NextAuthoringBatch&&
             scene.HasSameRenderStructure(_ObjectSceneRevision);
         const auto* source=matchingStructure?skin.SnapshotSkin:nullptr;
-        if(!mesh||!source||!skin.SnapshotMesh||source->_SkinPose.empty()||!mesh->HasCompleteSkinBindings()||
+        if(!mesh||mesh->Morph||object.FollowsSurface()||!source||!skin.SnapshotMesh||source->_SkinPose.empty()||!mesh->HasCompleteSkinBindings()||
            source->_SkinPose.size()!=mesh->Data.Bones.size()||
            !_Runtime.IsInScene(source->_OwnerState)) {
             // Complete earlier draws before resource providers, Animator or custom
@@ -101,8 +101,14 @@ void Renderer::RefreshSkinPoses(const Scene& scene,const RenderFrustum::Frustum&
 void Renderer::RefreshSkinPose(SkinnedDrawState& skin,const Scene& scene,bool matchingScene,
     const RenderFrustum::Frustum& frustum) {
     auto& object=_SceneObjects[skin.ObjectIndex];
-    if(!object.Geometry)object.Geometry=Mesh(object.Mesh);
+    if(!object.Geometry)object.Geometry=Mesh(object.Mesh,false,object.FollowsSurface());
     auto* mesh=object.Geometry;
+    const bool shapeChanged=mesh&&(mesh->Morph||object.FollowsSurface())&&!object.MorphResolved;
+    if(shapeChanged&&!ResolveGeometry(object,*mesh,true)) {
+        object.SkinPoseReady=false;
+        _PreparedKnown=false;
+        return;
+    }
     // Check after resource-provider calls. A command batch can retire an
     // object even when it removes the last world renderer before destruction.
     // The enclosing RuntimeOperation defers frees while this pass is running.
@@ -116,7 +122,7 @@ void Renderer::RefreshSkinPose(SkinnedDrawState& skin,const Scene& scene,bool ma
     if(snapshotSkin&&snapshotSkin->_SkinPose.empty())snapshotSkin=nullptr;
     auto* node=snapshotSkin?snapshotSkin->_OwnerState->Object:_Runtime.QueryGameObject(object.ObjectID);
     SkinnedMeshRendererComponent* overrideSkin=nullptr;
-    const auto palette=mesh&&node?SkinMatrices(*node,*mesh,_SkinScratch,&overrideSkin,snapshotSkin):std::nullopt;
+    auto palette=mesh&&node?SkinMatrices(*node,*mesh,_SkinScratch,&overrideSkin,snapshotSkin):std::nullopt;
     auto* component=snapshotSkin?skin.SnapshotMesh:
         (node?dynamic_cast<MeshComponent*>(node->GetComponent<IMeshComponent>()):nullptr);
     if(!snapshotSkin&&matchingStructure&&overrideSkin&&component) {
@@ -125,6 +131,8 @@ void Renderer::RefreshSkinPose(SkinnedDrawState& skin,const Scene& scene,bool ma
         skin.SnapshotSkin=overrideSkin;
         skin.SnapshotMesh=component;
     }
+    if(shapeChanged&&palette&&IsSameSkinPose(object,skin,*palette,overrideSkin)&&
+       !SkinPoseBounds(*mesh,*palette,skin.LocalBounds,object.Shape.get()))palette=std::nullopt;
     ApplySkinPose(skin,component,overrideSkin,palette,frustum);
 }
 
@@ -147,12 +155,12 @@ void Renderer::ApplySkinPose(SkinnedDrawState& skin,MeshComponent* component,Ski
     bool ready=palette.has_value();
     if(ready) {
         if(!IsSameSkinPose(object,skin,*palette,overrideSkin)) {
-            if(HasCachedSkinBounds(*mesh,overrideSkin)) {
+            if(!object.FollowsSurface()&&HasCachedSkinBounds(*mesh,overrideSkin)) {
                 skin.LocalBounds=overrideSkin->_SkinPoseBounds;
             } else {
                 if(usePrepared)skin.LocalBounds=prepared->Local;
-                else ready=SkinPoseBounds(*mesh,*palette,skin.LocalBounds);
-                if(ready&&overrideSkin) {
+                else ready=SkinPoseBounds(*mesh,*palette,skin.LocalBounds,object.Shape.get());
+                if(ready&&overrideSkin&&!object.FollowsSurface()) {
                     overrideSkin->_SkinBoundsMeshIdentity=mesh->SkinBoundsIdentity;
                     overrideSkin->_SkinPoseBounds=skin.LocalBounds;
                 }
@@ -202,7 +210,12 @@ const MaterialRenderData* Renderer::ShadowSectionMaterial(const DrawObject& obje
         if(!material&&terrain.empty()&&!object.MaterialBindings()[section.MaterialSlot].Guid.empty())return nullptr;
     }
     if(!material)return &_DefaultMaterial;
-    if(!material->Data.Shader.Guid.empty())return terrain.size()>1?&_DefaultMaterial:nullptr;
+    if(!material->Data.Shader.Guid.empty()) {
+        if(terrain.size()>1)return &_DefaultMaterial;
+        if(!material->BoundShader||!material->BoundShader->DepthFragment||
+           (material->BoundShader->Data.Passes.front().Vertex.UsesTangent&&object.Geometry->Data.TangentOffset<0)||
+           (object.Skinned&&!material->BoundShader->SkinnedVertex))return nullptr;
+    }
     return &material->Data;
 }
 
@@ -311,6 +324,7 @@ void Renderer::PrepareDraws(const FrameView& view,const Mat4& viewProjection) {
     // DrawObject/material addresses are stable until Extract or SyncRevision
     // invalidates this list. Camera movement rebuilds visibility and transparent sorting.
     _PreparedKnown=false;_PreparedDraws.clear();_ColorInstanceBatchesKnown=false;
+    _HasShaderSkin=false;_HasMorphs=false;_HasMaterialOverrides=false;_AnimatedShadowShader=false;
     const auto visibleBefore=_Statistics.VisibleObjects,skippedBefore=_Statistics.SkippedObjects;
     const auto diagnosticBefore=_Error.size();
     bool missingShaderDefaults=false;
@@ -534,13 +548,19 @@ void Renderer::PrepareDraws(const FrameView& view,const Mat4& viewProjection) {
         }
         if(rebuildOpaqueOrder)object.OpaqueSlots=0;
         if(object.Inactive||(object.Skinned&&!object.SkinPoseReady)) {skip(object);continue;}
-        if(!object.Geometry&&!object.Vegetation)object.Geometry=Mesh(object.Mesh);
+        if(!object.Geometry&&!object.Vegetation)object.Geometry=Mesh(object.Mesh,false,object.FollowsSurface());
         auto* mesh=object.Geometry;
+        if(object.Look&&!object.Look->Values.Materials.empty())_HasMaterialOverrides=true;
+        if(mesh&&(mesh->Morph||object.FollowsSurface())) {
+            if(!object.MorphResolved&&!ResolveGeometry(object,*mesh,true)) {skip(object);continue;}
+            if(object.Shape)_HasMorphs=true;
+        }
         // 更新已加载资源的派生 bounds；不修改节点属性、主相机、Undo 或源场景快照。
         if(!object.Vegetation&&!object.Skinned&&!object.MeshPreview&&!object.BoundsInitialized)if(auto* node=_Runtime.QueryGameObject(object.ObjectID)) {
             if(auto* component=dynamic_cast<MeshComponent*>(node->GetComponent<IMeshComponent>());
                component && component->_Mesh==object.Mesh) {
-                component->_Bounds=mesh?mesh->Data.LocalBounds:Bounds{};
+                component->_Bounds=object.Shape?Bounds{object.Minimum(*mesh)*.5f+object.Maximum(*mesh)*.5f,
+                    object.Maximum(*mesh)*.5f-object.Minimum(*mesh)*.5f}:mesh?mesh->Data.LocalBounds:Bounds{};
                 object.BoundsInitialized=true;
             }
         }
@@ -548,7 +568,7 @@ void Renderer::PrepareDraws(const FrameView& view,const Mat4& viewProjection) {
         bool outside=object.Skinned&&object.SkinOutsideFrustum;
         if(!object.Skinned&&mesh->CullBoundsKnown) {
             if(!object.CullBoxKnown) {
-                object.CullBox=RenderFrustum::Box(mesh->CullMinimum,mesh->CullMaximum,
+                object.CullBox=RenderFrustum::Box(object.Minimum(*mesh),object.Maximum(*mesh),
                     _Space.RelativeModel(object.WorldModel),object.WindPadding);
                 object.CullBoxKnown=true;
             }
@@ -612,10 +632,14 @@ void Renderer::PrepareDraws(const FrameView& view,const Mat4& viewProjection) {
                 cachedMaterial=object.TerrainBase;material=&cachedMaterial->Data;materialReference=&terrain.front();
             } else if(section.MaterialSlot<object.MaterialBindings().size()) {
                 const auto& reference=object.MaterialBindings()[section.MaterialSlot];
-                if(!reference.Guid.empty() || reference.LocalID) {
+                const bool bound=!reference.Guid.empty()||reference.LocalID;
+                if(bound||object.Look) {
                     auto*& cached=object.CachedMaterials()[section.MaterialSlot];
-                    if(!cached)cached=MaterialData(reference);
-                    if(!cached&&terrain.empty()){skipped=true;continue;}
+                    if(!cached) {
+                        auto* original=bound?MaterialData(reference):nullptr;
+                        if(original||!bound)cached=ResolveAppearance(object,section.MaterialSlot,original);
+                    }
+                    if(!cached&&bound&&terrain.empty()){skipped=true;continue;}
                     if(cached){cachedMaterial=cached;material=&cached->Data;materialReference=&reference;}
                 }
             }
@@ -631,7 +655,7 @@ void Renderer::PrepareDraws(const FrameView& view,const Mat4& viewProjection) {
                 cachedMaterial=nullptr;material=&_DefaultMaterial;materialReference=&defaultMaterialReference;
             }
             // The shadow pass still needs the resolved geometry and materials.
-            if(shadowsOnly)continue;
+            if(shadowsOnly&&material->Shader.Guid.empty())continue;
             // The main viewport owns the planar pass and accepts only explicit
             // receivers. Exclude them from its mirrored view.
             if(_PlanarShadowSource&&material->PlanarReflection)continue;
@@ -659,7 +683,6 @@ void Renderer::PrepareDraws(const FrameView& view,const Mat4& viewProjection) {
             if(outside&&builtin){skipped=true;continue;}
             ShaderGPU* shader=nullptr;bool transparent=false;
             if(!builtin) {
-                if(object.Skinned){Diagnostic("User Shader currently supports static meshes; skinned Shader variants are not implemented");skipped=true;continue;}
                 shader=cachedMaterial->BoundShader;
                 const bool needDefaults=!_ResourceCache.ShaderDefaults&&ShaderVertexLayout(mesh->Data).NeedsDefaults();
                 if(!shader||needDefaults) {
@@ -684,7 +707,26 @@ void Renderer::PrepareDraws(const FrameView& view,const Mat4& viewProjection) {
                         }
                     }
                 }
-                transparent=shader->Data.Passes[0].Blend!=ShaderBlendMode::Opaque;
+                const auto& pass=shader->Data.Passes.front();
+                if(pass.Vertex.UsesTangent&&mesh->Data.TangentOffset<0) {
+                    Diagnostic("User Shader requires a tangent stream: "+object.Name);skipped=true;continue;
+                }
+                if(object.Skinned) {
+                    if(pass.SkinnedVertex.Codes.empty()) {
+                        Diagnostic("Missing skinned variant of user Shader: "+material->Shader.Guid);skipped=true;continue;
+                    }
+                    if(!PrepareSkinnedShader(*shader)) {Diagnostic(DeviceError("Create skinned user Shader"));skipped=true;continue;}
+                    _HasShaderSkin=true;
+                }
+                if(object.ShadowMode!=ShadowCastingMode::Off&&shader->DepthFragment&&!_AnimatedShadowShader) {
+                    const auto usesFrame=[](const auto& program) {
+                        return std::any_of(program.Uniforms.begin(),program.Uniforms.end(),
+                            [](const auto& block){return block.Source==ShaderUniformSource::Frame;});
+                    };
+                    _AnimatedShadowShader=usesFrame(pass.Vertex)||usesFrame(shader->Data.Passes[1].Fragment);
+                }
+                if(shadowsOnly)continue;
+                transparent=pass.Blend!=ShaderBlendMode::Opaque;
             }
             VegetationPackets::ColorState* state=nullptr;
             if(object.Vegetation) {
@@ -959,7 +1001,7 @@ void Renderer::PrepareDraws(const FrameView& view,const Mat4& viewProjection) {
                     const auto* obj=draw.Object;
                     // Hash only fields used by the comparator. Equality is
                     // always decided by that comparator, never by the hash.
-                    auto key=draw.CachedMaterial?draw.CachedMaterial->SortRank:0;
+                    auto key=draw.CachedMaterial?draw.CachedMaterial->Root()->SortRank:0;
                     key=(key*131+draw.Mesh->SortRank)*131+draw.Section.FirstIndex;
                     key=(key*131+draw.Section.IndexCount)*131+obj->Layer*4+obj->Negative*2+obj->Skinned;
                     auto slot=static_cast<std::size_t>((key*0x9e3779b97f4a7c15ull)>>32)&(capacity-1);

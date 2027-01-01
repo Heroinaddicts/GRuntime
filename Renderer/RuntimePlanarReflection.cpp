@@ -105,7 +105,8 @@ bool Renderer::ExtractPlanarObjects(const FrameView& view,const Renderer& source
                 return Extract(view,_SceneObjects);
             const auto& current=source._SceneObjects[match->second];
             const bool changedMesh=meshesChanged&&draw.Mesh!=current.Mesh;
-            const bool changedRenderer=renderersChanged&&(draw.Inactive!=current.Inactive||draw.Materials!=current.Materials);
+            const bool changedRenderer=renderersChanged&&(draw.Inactive!=current.Inactive||draw.Materials!=current.Materials||
+                bool(draw.Look)!=bool(current.Look)||(draw.Look&&current.Look&&draw.Look->Values.Revision!=current.Look->Values.Revision));
             if(changedMesh||changedRenderer) {
                 const auto* node=_Runtime.QueryGameObject(draw.ObjectID);
                 if(!node||(changedMesh&&!UpdateDrawMesh(draw,*node))||
@@ -240,6 +241,23 @@ bool Renderer::RenderPlanarReflection(GRHI::ICommandBuffer& command,const FrameV
             capture._SceneLights,reflectedEnvironment,reflections)||
        !capture.DrawWeatherLightning(*scope.Pass,reflected,reflectedProjection.WorldToClip,format))
         return Fail("Planar reflection: "+capture._Error);
+    const auto& reflectedStats=capture._Statistics;
+    _Statistics.SurfaceDispatches+=reflectedStats.SurfaceDispatches;
+    _Statistics.SurfaceCacheHits+=reflectedStats.SurfaceCacheHits;
+    _Statistics.SurfaceVertices+=reflectedStats.SurfaceVertices;
+    _Statistics.SurfaceBindingUploadBytes+=reflectedStats.SurfaceBindingUploadBytes;
+    _Statistics.SurfaceOutputBytes+=reflectedStats.SurfaceOutputBytes;
+    _Statistics.MorphActiveChannels+=reflectedStats.MorphActiveChannels;
+    _Statistics.MorphDirtyInstances+=reflectedStats.MorphDirtyInstances;
+    _Statistics.MorphDispatches+=reflectedStats.MorphDispatches;
+    _Statistics.MorphUniqueShapes+=reflectedStats.MorphUniqueShapes;
+    _Statistics.MorphVertices+=reflectedStats.MorphVertices;
+    _Statistics.MorphCacheHits+=reflectedStats.MorphCacheHits;
+    _Statistics.MorphSourceUploadBytes+=reflectedStats.MorphSourceUploadBytes;
+    _Statistics.MorphWeightUploadBytes+=reflectedStats.MorphWeightUploadBytes;
+    _Statistics.MorphOutputBytes+=reflectedStats.MorphOutputBytes;
+    _Statistics.MorphResolveNanoseconds+=reflectedStats.MorphResolveNanoseconds;
+    _Statistics.MorphPeakOutputBytes=_MorphPeakBytes=std::max(_MorphPeakBytes,_Statistics.MorphOutputBytes);
     _Statistics.PlanarReflectionDrawCalls=capture._Statistics.DrawCalls;
     _Statistics.PlanarReflectionWidth=desiredWidth;_Statistics.PlanarReflectionHeight=desiredHeight;
     _Statistics.RequiresContinuousRendering|=capture._Statistics.RequiresContinuousRendering;

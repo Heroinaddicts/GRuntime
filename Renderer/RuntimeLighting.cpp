@@ -95,7 +95,7 @@ bool Renderer::ExtractLights(IScene* scene,std::vector<DirectionalLight>& lights
 RenderFrustum::Box Renderer::DrawBounds(const DrawObject& object,const MeshGPU& mesh) const {
     if(object.CullBoxKnown)return object.CullBox;
     if(object.Skinned)return {};
-    if(mesh.CullBoundsKnown)return {mesh.CullMinimum,mesh.CullMaximum,_Space.RelativeModel(object.WorldModel),object.WindPadding};
+    if(mesh.CullBoundsKnown)return {object.Minimum(mesh),object.Maximum(mesh),_Space.RelativeModel(object.WorldModel),object.WindPadding};
     const auto& bounds=mesh.Data.LocalBounds;
     return {bounds.Center-bounds.Extents,bounds.Center+bounds.Extents,_Space.RelativeModel(object.WorldModel),object.WindPadding};
 }

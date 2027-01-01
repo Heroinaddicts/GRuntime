@@ -100,6 +100,57 @@ void CheckRetarget() {
     sample(.5,true,0,7);
 }
 
+void CheckMorphSampling() {
+    AnimationClipData clip;
+    clip.Duration=4;
+    clip.MorphTracks={{"face",17,.25f,false,{
+        {.25f,-1,0,0,MorphInterpolation::Step},{1,0,0,2,MorphInterpolation::Hermite},
+        {3,1,-1,0,MorphInterpolation::Linear},{3.5f,0}}}};
+    std::string error;
+    Check(AnimationSampling::PrepareClip(clip,error),"Valid pure morph clip rejected");
+    const auto sample=[&](double t){return AnimationSampling::SampleMorph(clip.MorphTracks.front(),t);};
+    Check(sample(0)==-1&&sample(.99)==-1&&sample(1)==0&&sample(2)==1.25&&sample(3)==1&&
+          sample(3.25)==.5&&sample(4)==0,"Morph endpoint, interpolation or second-based tangent mismatch");
+    auto rejects=[&](auto mutate){
+        auto invalid=clip;mutate(invalid);
+        Check(!AnimationSampling::PrepareClip(invalid,error)&&!error.empty(),"Malformed morph clip accepted");
+    };
+    rejects([](auto& c){c.MorphTracks.clear();});
+    rejects([](auto& c){c.MorphTracks.push_back(c.MorphTracks.front());});
+    rejects([](auto& c){c.MorphTracks[0].Channel=0;});
+    rejects([](auto& c){c.MorphTracks[0].Keys[1].Time=.25f;});
+    rejects([](auto& c){c.MorphTracks[0].Keys.back().Time=5;});
+    rejects([](auto& c){c.MorphTracks[0].Keys[0].Interpolation=MorphInterpolation(3);});
+    rejects([](auto& c){c.MorphTracks[0].Keys[0].InSlope=std::numeric_limits<float>::infinity();});
+    rejects([](auto& c){c.MorphTracks[0].Reference=std::numeric_limits<float>::quiet_NaN();});
+    rejects([](auto& c){c.SourceAvatar=sourceAvatar;});
+    rejects([](auto& c){c.Frames.push_back({});});
+    rejects([](auto& c){c.RootMotion.push_back({});});
+    std::vector<AnimatorMorphContribution> mixed={{"a",1,1,1},{"b",1,0,.5}};
+    AnimationSampling::BlendMorphs(mixed,{{"b",1,1,1},{"a",2,1,.5}},.25);
+    Check(mixed.size()==3&&mixed[0].AbsoluteCoverage==.75&&mixed[0].Offset==.75&&
+          mixed[1].AbsoluteCoverage==.25&&mixed[1].Offset==.625&&
+          mixed[2].AbsoluteCoverage==.25&&mixed[2].Offset==.125,"Sparse fade coverage was applied twice");
+    AnimationClipData curve;curve.Duration=1;
+    curve.MorphTracks={{"face",17,.1f,true,{{0,.1f},{1,.9f}}}};
+    Check(AnimationSampling::PrepareClip(curve,error),"Relative morph rejected");
+    AnimationSampling::SampleMorphs(curve,1.5,true,mixed);
+    MorphBinding route{"face",17,1,17};
+    double factor=1,offset=0;
+    AnimationSampling::AccumulateMorph(mixed.at(0),route,.5,factor,offset);
+    Check(Near(float(.35*factor+offset-.05),.50f),"Relative reference, loop or live delta mismatch");
+    AnimationClipData reference;reference.Duration=1;
+    reference.MorphTracks={{"face",18,0,false,{{0,.9f}}},{"face",17,0,false,{{0,.1f},{1,.3f}}}};
+    Check(AnimationSampling::PrepareClip(reference,error),"Sparse reference rejected");
+    AnimatorLayer layer;layer.BlendingMode=AnimatorLayerBlendingMode::Additive;layer.ReferenceTime=.5f;
+    AnimationSampling::SampleMorphs(curve,1.5,false,mixed,&layer,&reference);
+    Check(mixed.size()==1&&mixed[0].AbsoluteCoverage==0&&Near(float(mixed[0].Offset),.7f),"Reference channel/time mismatch");
+    route.Scale=.5f;route.Bias=.3f;
+    AnimationSampling::AccumulateMorph(mixed[0],route,1,factor,offset);
+    Check(Near(float(offset),.55f),"Relative route did not cancel bias");
+    AnimationSampling::AccumulateMorph({"face",17,.25,.2},route,.5,factor,offset);
+    Check(Near(float(factor),.875f)&&Near(float(offset),.56875f),"Premultiplied absolute mapping mismatch");
+}
 void CheckSampling() {
     Provider source;
     source.Skeleton.Nodes={{"root","",-1,{}},{"untracked","",0,{}},{"joint","",0,{}}};
@@ -232,7 +283,7 @@ void Benchmark() {
 int main(int argc,char** argv) {
     try {
         if(argc==2&&std::string_view(argv[1])=="--benchmark")Benchmark();
-        else if(argc==1) {CheckSampling();CheckLayerEndpoints();CheckRetarget();}
+        else if(argc==1) {CheckSampling();CheckLayerEndpoints();CheckRetarget();CheckMorphSampling();}
         else return 2;
     }catch(const std::exception& e) {
         std::cerr<<e.what()<<'\n';

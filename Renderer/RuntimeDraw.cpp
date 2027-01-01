@@ -7,7 +7,7 @@ namespace GRuntime {
 bool Renderer::DrawBuiltin(GRHI::IRenderPass& pass,const PreparedDraw& draw,const FrameView& view,
     const MeshProjection& projection,GRHI::TextureFormat format,const std::vector<DirectionalLight>& lights,
     const RenderEnvironment::Uniform& environment,const EnvironmentGPU* reflections,
-    std::size_t firstInstance,std::uint32_t instanceCount,bool depthOnly,bool overdraw) {
+    std::size_t firstInstance,std::uint32_t instanceCount,bool depthOnly,bool overdraw,bool tinted) {
     const auto& data=draw.Mesh->Data;
     PipelineKey key;key.Format=format;key.Stride=data.VertexStride;key.Position=data.PositionOffset;key.Normal=data.NormalOffset;
     key.Color=draw.Object->Skinned&&!draw.Mesh->SkinHasNonWhiteVertexColor?-1:data.ColorOffset;
@@ -36,6 +36,7 @@ bool Renderer::DrawBuiltin(GRHI::IRenderPass& pass,const PreparedDraw& draw,cons
             (key.Lit&&(draw.Material->AlphaClip||draw.Material->Billboard));
         key.MappedLit=key.SpatialLighting=key.EnvironmentReflections=false;
     }
+    key.Morph=bool(draw.Object->Shape);key.Tinted=tinted;
     auto* vertices=draw.Object->Skinned?SkinVertexInput(key,*draw.Mesh):draw.Mesh->Buffer;
     auto* pipeline=Pipeline(key);if(!pipeline)return false;
     DrawUniform uniform;
@@ -64,7 +65,7 @@ bool Renderer::DrawBuiltin(GRHI::IRenderPass& pass,const PreparedDraw& draw,cons
         uniform.Normal=draw.Object->Normal;
         uniform.ViewProjection=projection.ObjectToClip(draw.Object->WorldModel);
     }
-    uniform.BaseColor=draw.Material->BaseColor;uniform.TextureST=draw.Material->BaseColorTextureST;
+    uniform.BaseColor=tinted?Color{1,1,1,1}:draw.Material->BaseColor;uniform.TextureST=draw.Material->BaseColorTextureST;
     if(draw.Object->Vegetation) {
         uniform.Wind=_VegetationWind;
         if(key.Lit&&(draw.Material->AlphaClip||draw.Material->Billboard)) {
@@ -89,10 +90,13 @@ bool Renderer::DrawBuiltin(GRHI::IRenderPass& pass,const PreparedDraw& draw,cons
         layer.Mask[draw.TerrainChannel-1]=1;
         uniform.BaseColor={1,1,1,1};
     }
-    pass.SetPipeline(pipeline);pass.SetVertexBuffer(0,vertices,0);
+    pass.SetPipeline(pipeline);
+    if(!key.Morph||key.MorphSlot())pass.SetVertexBuffer(0,vertices,0);
+    if(key.Morph)pass.SetVertexBuffer(key.MorphSlot(),draw.Object->Shape->Output.get(),0);
+    if(key.Tinted)pass.SetVertexBuffer(key.TintSlot(),_TintBuffer,0);
     const auto instanceBase=key.Instanced?BindResidentInstances(pass,*draw.Object,_ColorInstances,firstInstance):0u;
-    auto* skinIndices=draw.Object->Skinned?draw.Mesh->SkinColorIndices.get():nullptr;
-    if(draw.Object->Skinned&&!draw.Transparent&&draw.Mesh->SkinOrderedColorIndices)
+    auto* skinIndices=draw.Object->Skinned&&!key.Morph?draw.Mesh->SkinColorIndices.get():nullptr;
+    if(draw.Object->Skinned&&!key.Morph&&!draw.Transparent&&draw.Mesh->SkinOrderedColorIndices)
         skinIndices=draw.Mesh->SkinOrderedColorIndices.get();
     pass.SetIndexBuffer(skinIndices?skinIndices:draw.Mesh->Buffer,GRHI::IndexFormat::UInt32,
         skinIndices?0:static_cast<std::size_t>(data.IndexOffset));

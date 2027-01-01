@@ -10,10 +10,16 @@ namespace GRuntime {
 void Runtime::SetResourceProvider(IRuntimeResourceProvider* provider){
     if(provider==_AnimationResources.GetProvider()||IsExecuting())return;
     for(const auto& entry:_Nodes)if(auto* animator=entry.second->Object->GetComponent<IAnimatorComponent>()){
-        if(auto* builtin=dynamic_cast<AnimatorComponent*>(animator))builtin->StopInternal();
+        if(auto* builtin=dynamic_cast<AnimatorComponent*>(animator)){
+            // Stop normally republishes adjustments. A provider boundary
+            // invalidates their handles even if the provider address is reused.
+            builtin->_Joints.reset();
+            builtin->StopInternal();
+        }
         else animator->Stop();
     }
     CancelRenderPreloads();
+    ResetAppearanceCache();
     _AnimationResources.SetProvider(provider);
 }
 IGameObject* Runtime::InstantiateModel(IScene* scene,const ResourceReference& reference,IGameObject* parent,std::string& error){
@@ -42,6 +48,7 @@ IGameObject* Runtime::InstantiateModel(IScene* scene,const ResourceReference& re
             if(!created)throw std::runtime_error("Model node hierarchy has a cycle");
         }
         IAnimatorComponent* animator=nullptr;
+        std::vector<MorphBinding> morphs;
         if(!model.Skeleton.Guid.empty()){
             animator=root->AddComponent<IAnimatorComponent>();if(!animator)throw std::runtime_error("Cannot create model Animator");
             animator->SetSkeleton(model.Skeleton);if(!model.Avatar.Guid.empty())animator->SetAvatar(model.Avatar);std::vector<AnimationNodeBinding> bindings;
@@ -56,11 +63,21 @@ IGameObject* Runtime::InstantiateModel(IScene* scene,const ResourceReference& re
             auto* mesh=geometry->AddComponent<IMeshComponent>();auto* renderer=geometry->AddComponent<IMeshRendererComponent>();
             if(!mesh||!renderer)throw std::runtime_error("Cannot create model mesh components");mesh->SetMesh(data.Mesh);if(!renderer->SetMaterials(data.Materials))throw std::runtime_error("Cannot bind model materials");
             MeshRenderData prepared;if(!provider->LoadMesh(data.Mesh,prepared,error))throw std::runtime_error(error);
+            for(const auto& channel:prepared.MorphChannels)
+                morphs.push_back({data.Path,channel.ID,geometry->GetInstanceID(),channel.ID});
             if(!prepared.Bones.empty()){
                 if(!animator)throw std::runtime_error("Skinned model has no Skeleton resource");
                 auto* skin=geometry->AddComponent<ISkinnedMeshRendererComponent>();if(!skin||!skin->SetAnimatorObjectID(root->GetInstanceID()))throw std::runtime_error("Cannot bind model SkinnedMeshRenderer");
                 for(const auto& bone:prepared.Bones){std::uint64_t id;if(!animator->ResolveBone(bone.NodePath,id))throw std::runtime_error("Model mesh bone path is missing: "+bone.NodePath);}
             }
+        }
+        if(!morphs.empty()){
+            if(!animator){
+                animator=root->AddComponent<IAnimatorComponent>();
+                if(!animator)throw std::runtime_error("Cannot create model morph Animator");
+                if(!model.Animations.empty())animator->SetDefaultClip(model.Animations.front());
+            }
+            if(!animator->SetMorphBindings(morphs))throw std::runtime_error("Cannot bind model morph channels: "+animator->GetLastError());
         }
         constructionOpen=false;
         if(!EndConstruction(error))throw std::runtime_error(error.empty()?"Cannot finish model initialization":error);

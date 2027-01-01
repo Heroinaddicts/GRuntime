@@ -12,21 +12,35 @@ AnimatorComponent::AnimatorComponent(IGameObject* object):BuiltinComponent<IAnim
     _Owner(dynamic_cast<ObjectAccess&>(*object).State().Owner){}
 void AnimatorComponent::ClearPoses(bool retainClipPose){
     if(!retainClipPose){
+        ClearMorphs();
         for(auto id:_Applied){auto* object=Owner().QueryGameObject(id);if(object)if(auto* transform=dynamic_cast<TransformComponent*>(object->GetTransform()))transform->ClearEvaluatedPose(_GameObject->GetInstanceID());}
         _Applied.clear();
         if(auto* transform=dynamic_cast<TransformComponent*>(_GameObject->GetTransform()))transform->ClearEvaluatedPose(_GameObject->GetInstanceID());
     }
-    _Pose.clear();for(auto& layer:_Layers){layer.Pose.clear();layer.FrozenPose.clear();layer.PoseCoverage.clear();layer.FrozenCoverage.clear();layer.Frozen=false;}
+    _ControllerPublished=false;
+    _Pose.clear();for(auto& layer:_Layers){layer.Pose.clear();layer.FrozenPose.clear();layer.PoseCoverage.clear();layer.FrozenCoverage.clear();layer.Morphs.clear();layer.FrozenMorphs.clear();layer.Frozen=false;}
     _RootMotionDelta={};_AccumulatedMotion={};
 }
-void AnimatorComponent::OnRelease(IGRuntime*){_ClipPlayback={};ClearPoses();Owner().ForgetAnimatorReferences(_GameObject->GetInstanceID());}
+void AnimatorComponent::OnRelease(IGRuntime*){_ClipPlayback={};_Joints.reset();ClearPoses();UnregisterMorphBindings();Owner().ForgetAnimatorReferences(_GameObject->GetInstanceID());}
 void AnimatorComponent::ForgetObject(std::uint64_t id){
+    bool lost=false,required=false;
+    for(auto& route:_MorphBindings)if(route.ObjectID==id){route.ObjectID=0;lost=true;required|=!route.Optional;}
+    if(lost)++_MorphRevision;
     bool changed=false;for(auto& binding:_Bindings)if(binding.ObjectID==id){binding.ObjectID=0;changed=true;}
-    if(changed){StopInternal();_Error="Animator skeleton node was deleted";NotifyComponentChanged(_GameObject,this);}
+    if(changed)_Joints.reset();
+    if(changed||required){StopInternal();_Error=changed?"Animator skeleton node was deleted":"Required Animator morph target was deleted";}
+    if(changed||lost)NotifyComponentChanged(_GameObject,this);
 }
-void AnimatorComponent::ConfigurationChanged(){_ClipPlayback={};for(auto& goal:_IKGoals)goal={};_LookAt={};++_SignalVersion;_Layers.clear();ClearPoses();_Generation=0;_SkeletonData=nullptr;_ControllerData=nullptr;_Playing=false;_Stopped=false;_Error.clear();NotifyComponentChanged(_GameObject,this);}
-void AnimatorComponent::SetAvatar(const ResourceReference& ref){if(!Same(_Avatar,ref)){_Avatar=ref;ConfigurationChanged();}}
-void AnimatorComponent::SetSkeleton(const ResourceReference& ref){if(!Same(_Skeleton,ref)){_Skeleton=ref;ConfigurationChanged();}}
+void AnimatorComponent::ConfigurationChanged(){
+    _ClipPlayback={};for(auto& goal:_IKGoals)goal={};_LookAt={};
+    ++_SignalVersion;_Layers.clear();ClearPoses();
+    _Generation=0;_SkeletonData=nullptr;_ControllerData=nullptr;_AvatarData=nullptr;
+    _Playing=false;_Stopped=false;_Error.clear();
+    if(_Joints)RefreshJointPose();
+    NotifyComponentChanged(_GameObject,this);
+}
+void AnimatorComponent::SetAvatar(const ResourceReference& ref){if(!Same(_Avatar,ref)){_Joints.reset();_Avatar=ref;ConfigurationChanged();}}
+void AnimatorComponent::SetSkeleton(const ResourceReference& ref){if(!Same(_Skeleton,ref)){_Joints.reset();_Skeleton=ref;ConfigurationChanged();}}
 void AnimatorComponent::SetController(const ResourceReference& ref){if(!Same(_Controller,ref)){_Controller=ref;ConfigurationChanged();}}
 void AnimatorComponent::SetDefaultClip(const ResourceReference& ref){if(!Same(_DefaultClip,ref)){_DefaultClip=ref;ConfigurationChanged();}}
 bool AnimatorComponent::SetNodeBindings(const std::vector<AnimationNodeBinding>& bindings){
@@ -36,7 +50,9 @@ bool AnimatorComponent::SetNodeBindings(const std::vector<AnimationNodeBinding>&
     bool same=bindings.size()==_Bindings.size();if(same)for(std::size_t i=0;i<bindings.size();++i)if(bindings[i].Path!=_Bindings[i].Path||bindings[i].ObjectID!=_Bindings[i].ObjectID){same=false;break;}
     if(same)return true;
     auto next=bindings;
+    _Joints.reset();
     ClearPoses();
+    for(const auto& route:_MorphBindings)if(route.ObjectID)ids.insert(route.ObjectID);
     Owner().SetAnimationBindingOwners(_GameObject->GetInstanceID(),_Bindings,ids);
     _Bindings.swap(next);
     ConfigurationChanged();
@@ -93,8 +109,19 @@ bool AnimatorComponent::Ensure(){
     if(!Owner().IsInScene(Owner().Find(_GameObject))){_Error="Animator is not attached to a live scene";return false;}
     auto& resources=Owner().GetAnimationResources();const auto generation=resources.GetGeneration();
     if(_Generation==generation&&_SkeletonData&&_ControllerData)return true;
-    ++_SignalVersion;_Layers.clear();ClearPoses(_ClipPlayback.Active);_SkeletonData=nullptr;_ControllerData=nullptr;_Error.clear();
-    _SkeletonData=resources.Skeleton(_Skeleton,_Error);if(!_SkeletonData)return false;
+    const bool referencePose=_Joints&&!_Joints->Adjustments.empty()&&!_ControllerPublished;
+    ++_SignalVersion;_Layers.clear();ClearPoses(_ClipPlayback.Active||referencePose);_SkeletonData=nullptr;_ControllerData=nullptr;_Error.clear();
+    if(_Skeleton.Guid.empty()){
+        if(_Skeleton.LocalID||!_Avatar.Guid.empty()||_Avatar.LocalID||_RootMotionMode!=RootMotionMode::Disabled){
+            _Error="Avatar or root motion requires a Skeleton";return false;
+        }
+        // The layer evaluator accepts zero transform channels. No resource,
+        // fabricated node or transform binding is needed for a morph-only graph.
+        static const SkeletonData empty;
+        _SkeletonData=&empty;
+    }else{
+        _SkeletonData=resources.Skeleton(_Skeleton,_Error);if(!_SkeletonData)return false;
+    }
     _AvatarData=nullptr;if(!_Avatar.Guid.empty()){_AvatarData=resources.Avatar(_Avatar,_Error);if(!_AvatarData||_AvatarData->Skeleton!=_Skeleton){_Error="Target Avatar does not match Animator Skeleton";return false;}}
     if(!_Controller.Guid.empty())_ControllerData=resources.Controller(_Controller,_Error);
     else {if(_DefaultClip.Guid.empty()){_Error="Animator requires a Controller or DefaultClip";return false;}
@@ -163,22 +190,25 @@ bool AnimatorComponent::SetLayerWeight(std::uint32_t index,float weight){
         return true;
     };
     if(_Layers[index].Weight==weight)return report();
+    PlaybackEdit edit(*this);
     std::vector<std::pair<double,double>> before;for(std::uint32_t i=0;i<_Layers.size();++i)before.push_back({Duration(i,_Layers[i].Current),_Layers[i].Next>=0?Duration(i,_Layers[i].Next):0});
     ++_SignalVersion;_Layers[index].Weight=weight;_RootMotionDelta={};
     for(std::uint32_t i=0;i<_Layers.size();++i){if(before[i].first>0)_Layers[i].Time=_Layers[i].Time/before[i].first*Duration(i,_Layers[i].Current);if(before[i].second>0)_Layers[i].NextTime=_Layers[i].NextTime/before[i].second*Duration(i,_Layers[i].Next);}
-    PlaybackChanged();return ApplyPose()&&report();
+    if(!ApplyPose())return false;
+    edit.Accept();PlaybackChanged();return report();
 }
 bool AnimatorComponent::Play(const std::string& name,float normalized,std::uint32_t index){
     if(_Owner.IsDispatchingAnimatorOperation()||!std::isfinite(normalized)||normalized<0||!Ensure()||index>=_Layers.size())return false;
     const auto requested=index;
-    StopClipInternal();index=SourceLayer(index);const int state=StateIndex(index,name);if(state<0){_Error="Animator state does not exist: "+name;return false;}
+    index=SourceLayer(index);const int state=StateIndex(index,name);if(state<0){_Error="Animator state does not exist: "+name;return false;}
     const double duration=Duration(index,state);if(duration<0)return false;
     std::vector<TransformPose> checked;if(!StatePose(index,state,normalized*duration,checked))return false;
+    PlaybackEdit edit(*this,true);
     ++_SignalVersion;for(std::uint32_t i=0;i<_Layers.size();++i)if(SourceLayer(i)==index)ExitStates(i);auto& layer=_Layers[index];layer.Current=state;layer.Next=-1;layer.Time=normalized*duration;
     _Playing=true;_Stopped=false;layer.Frozen=false;_Error.clear();
     SynchronizeLayers(index);
-    if(!ApplyPose()){_Playing=false;ClearPoses();return false;}
-    EnterState(index,layer.Current);PlaybackChanged();
+    if(!ApplyPose()){_Playing=false;return false;}
+    edit.Accept();EnterState(index,layer.Current);PlaybackChanged();
     _Owner.ReportAnimatorOperation(*this,AnimatorOperationKind::Play,[&](auto& op){
         op.Name=name;op.LayerIndex=requested;op.NormalizedTime=normalized;
     });
@@ -210,15 +240,24 @@ void AnimatorComponent::StopInternal(){
     }
     for(auto& goal:_IKGoals)goal={};_LookAt={};
     ++_SignalVersion;for(std::uint32_t i=0;i<_Layers.size();++i){ExitStates(i);auto& layer=_Layers[i];layer.Time=0;layer.Next=-1;layer.Frozen=false;}
-    _Playing=false;_Stopped=true;ClearPoses();PlaybackChanged();
+    _Playing=false;_Stopped=true;ClearPoses();if(_Joints)RefreshJointPose();PlaybackChanged();
 }
 bool AnimatorComponent::Seek(float seconds,std::uint32_t index){
     if(_Owner.IsDispatchingAnimatorOperation()||!std::isfinite(seconds)||seconds<0||!Ensure()||index>=_Layers.size())return false;
     const auto requested=index;
-    index=SourceLayer(index);++_SignalVersion;auto& layer=_Layers[index];if(layer.Next>=0)ExitState(index,layer.Next);layer.StartMarkers.clear();_RootMotionDelta={};layer.Time=seconds;layer.Next=-1;layer.Frozen=false;
-    for(std::uint32_t i=0;i<_Layers.size();++i)if(SourceLayer(i)==index)_Layers[i].StartMarkers.clear();
-    SynchronizeLayers(index);PlaybackChanged();
+    PlaybackEdit edit(*this);
+    index=SourceLayer(index);++_SignalVersion;_RootMotionDelta={};
+    // Seeking abandons the transition silently. SynchronizeLayers normally
+    // queues enter/exit markers, which would replay gameplay on a scrub.
+    const int current=_Layers[index].Current;
+    for(std::uint32_t i=0;i<_Layers.size();++i)if(SourceLayer(i)==index){
+        auto& layer=_Layers[i];layer.Current=current;layer.Time=seconds;
+        layer.Next=-1;layer.NextTime=0;layer.Frozen=false;
+        layer.TransitionElapsed=layer.TransitionSeconds=0;
+        layer.StartMarkers.clear();layer.EnteredStates.clear();layer.EnteredStates.insert(current);
+    }
     if(!ApplyPose())return false;
+    edit.Accept();PlaybackChanged();
     _Owner.ReportAnimatorOperation(*this,AnimatorOperationKind::Seek,[&](auto& op){op.Seconds=seconds;op.LayerIndex=requested;});
     return true;
 }
@@ -229,7 +268,8 @@ AnimatorPlaybackState AnimatorComponent::GetPlaybackState(std::uint32_t index)co
     const auto source=SourceLayer(index);
     const auto& states=_ControllerData->Layers[source].States;
     result.LayerIndex=index;result.LayerWeight=layer.Weight;
-    result.Playing=_Playing;result.Stopped=!_Playing&&_Pose.empty();
+    result.Playing=_Playing;result.Stopped=!_Playing&&!_ControllerPublished;
+    result.MorphLayout=CaptureMorphLayout();
     result.Speed=_Speed;result.AnimatorLoop=_Loop;
     if(index==0)for(const auto& p:_ControllerData->Parameters)
         result.Parameters.push_back({p.Name,p.Type,_Parameters.at(p.Name)});
@@ -247,6 +287,10 @@ AnimatorPlaybackState AnimatorComponent::GetPlaybackState(std::uint32_t index)co
         const auto duration=const_cast<AnimatorComponent*>(this)->Duration(index,layer.Next);
         if(duration>0){result.NextDuration=float(duration);result.NextNormalizedTime=float(layer.NextTime/duration);}
         result.TransitionSeconds=layer.TransitionSeconds;result.TransitionElapsed=layer.TransitionElapsed;
+        if(layer.Frozen)for(std::uint32_t i=0;i<_Layers.size();++i)if(SourceLayer(i)==source) {
+            const auto& item=_Layers[i];
+            result.FrozenLayers.push_back({i,item.FrozenPose,item.FrozenCoverage,item.FrozenMorphs});
+        }
         if(layer.TransitionSeconds>0)result.TransitionWeight=std::clamp(layer.TransitionElapsed/layer.TransitionSeconds,0.f,1.f);
     }
     return result;

@@ -273,13 +273,23 @@ void Runtime::UnregisterListener(IRuntimeListener* listener) {
     }
 }
 void Runtime::DispatchEvents() {
+    // Providers and graphics caches are owner-thread objects. Advance only
+    // scenes that have work, before taking the fixed callback batch.
+    if (_HasRenderPreparation) {
+        _HasRenderPreparation=false;
+        RuntimeOperation operation(*this);
+        for (auto* scene : _Scenes)
+            if (!scene->_PendingRenderChanges.empty()) scene->ProgressRenderChanges();
+    }
+    decltype(_RenderChangeEvents) changes;
+    changes.swap(_RenderChangeEvents);
     // 固定本轮批次；回调产生的新通知保留到下一次 Update，避免无限递归派发。
     std::deque<EventRecord> batch;
     batch.swap(_Events);
     struct NodeListener {std::uint64_t ID;IRuntimeListener* Pointer;std::uint64_t AfterSequence;};
     std::vector<NodeListener> nodeListeners;
     const auto lastListener=_NextListener;
-    if(!batch.empty()) {
+    if(!batch.empty() || !changes.empty()) {
         nodeListeners.reserve(_Listeners.size());
         for(const auto& [id,listener]:_Listeners)
             nodeListeners.push_back({id,listener.Pointer,listener.AfterSequence});
@@ -312,6 +322,17 @@ void Runtime::DispatchEvents() {
             try {target->OnSceneNodeEvent(record.Event);} catch (...) {}
         }
         if(record.BuiltinTransform)record.Event.ComponentType.swap(transformType);
+    }
+    for (const auto& [sequence,event] : changes) {
+        auto* scene=Find(event.Ticket.Scene);
+        if (!IsInScene(scene)) continue;
+        RuntimeOperation operation(*this);
+        for (const auto& listener : nodeListeners) {
+            if (sequence<=listener.AfterSequence) continue;
+            const auto it=_Listeners.find(listener.ID);
+            if (it==_Listeners.end()) continue;
+            try { it->second.Pointer->OnRenderChangeEvent(event); } catch (...) {}
+        }
     }
     // Snapshot identities before calling listeners; callbacks may unsubscribe or
     // request deferred destruction. Clear first so newly invalidated poses wait
